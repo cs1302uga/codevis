@@ -262,10 +262,10 @@ def describe_step(
     )
     if active_frame is not None:
         raw_title = (
-            f"Memory diagram at {active_frame.method_name}:{active_frame.line}"
+            f"Memory map at {active_frame.method_name}:{active_frame.line}"
         )
     else:
-        raw_title = f"Memory diagram (step {step.step_number})"
+        raw_title = f"Memory map (step {step.step_number})"
     title = _sanitize_xml_text(raw_title)
 
     sections: list[DescriptionSection] = []
@@ -319,7 +319,7 @@ def describe_step(
         ]
         summary = _sanitize_xml_text(" ".join(summary_parts))
     else:
-        summary = "Empty memory diagram."
+        summary = "Empty memory map."
 
     return DiagramDescription(
         title=title,

@@ -1,58 +1,84 @@
 # `cs1302-pycodevis` (`pycodevis`)
 
-Accessible, cross-platform SVG memory diagram visualizer for Java programs in
-Python 3.14.
+Memory map visualizer for Java programs in Python 3.14. It traces Java
+source files or reads `cs1302-tracer` JSON traces and renders accessible SVG
+diagrams, with optional PNG, WebP, and JPEG output.
 
-## Features (v0.1.0 PoC)
+## Demo
 
-- **Cross-Platform Font Metrics**: Bundles the OFL-1.1
-  [Recursive Sans and Mono](https://www.recursive.design/) variable font
-  (`Recursive_VF_1.085.ttf`) and shapes text via `uharfbuzz` + `fontTools` so
-  diagram measurements match across macOS, Linux, and Windows.
-- **Accessible SVG Output**: Generates standalone XML 1.0–safe SVGs via stdlib
-  `xml.etree.ElementTree` with `role="img"`, `aria-labelledby`,
-  `aria-describedby`, `<title>`, cycle-safe `<desc>`, structured
-  `<metadata data-description="1">` JSON, theme-scoped CSS, `@media print`,
-  and `textLength` + `lengthAdjust="spacingAndGlyphs"`.
-- **Full Java Tracing + Modern Trace Input**: Provisions JDK 21+ and builds
-  pinned `cs1302-tracer` (`main` commit `91c34ec`), supports one-shot tracing,
-  executable breakpoint discovery, persistent `batch-trace` worker pools, and
-  SHA-256 disk trace caching, as well as direct modern-format JSON trace input.
-- **Swappable Deep Modules**:
-  - **Output Formats** (`OutputRenderer`): `svg` (core), plus optional `[raster]`
-    formats `png`, `webp` (lossless by default), and `jpeg` (`4:4:4`)
-  - **Layouts** (`LayoutAlgorithm`): `row-packing`, `layered`
-  - **Routers** (`RoutingAlgorithm`): `orthogonal`, `curved`
-  - **Themes & Color Modes** (`Theme`, `ColorMode`): `default`, `high-contrast`
-    across `light`, `dark`, `auto`, and `adaptive`
+Rendering [`Example.java`](docs/assets/Example.java) with the CLI (recorded
+from [`docs/assets/cli-demo.tape`](docs/assets/cli-demo.tape)):
 
-## Installation & Development
+![Terminal screencast running pycodevis render Example.java -o example.svg](docs/assets/cli-demo.gif)
 
-Requires Python 3.14+ and [`uv`](https://docs.astral.sh/uv/):
+Outputted SVG ([`docs/assets/example.svg`](docs/assets/example.svg)):
+
+![Memory map generated for Example.java showing main:10, Example$Person, String, and int[] objects](docs/assets/example.svg)
+
+## How it works
+
+Text metrics come from the bundled
+[Recursive Sans and Mono](https://www.recursive.design/) variable font
+(`Recursive_VF_1.085.ttf`) shaped with `uharfbuzz` and `fontTools`, so box
+sizes and baselines match across macOS, Linux, and Windows.
+
+SVG output is built with the standard library's `xml.etree.ElementTree`. Each
+SVG is XML 1.0–safe and embeds theme-scoped CSS, `@media print` rules, and
+`textLength` (`lengthAdjust="spacingAndGlyphs"`), along with accessibility
+metadata: `role="img"`, `aria-labelledby`, `aria-describedby`, `<title>`, a
+cycle-safe `<desc>`, and structured `<metadata data-description="1">` JSON.
+When the optional `[raster]` extra is installed, `pycodevis` also writes PNG,
+WebP (lossless by default), and JPEG (`4:4:4`) images carrying the same title
+and description as UTF-8 metadata.
+
+For `.java` inputs, `pycodevis` provisions JDK 21+ and builds a pinned
+`cs1302-tracer` (`main` commit `91c34ec`). It supports one-shot tracing,
+executable breakpoint discovery, persistent `batch-trace` worker pools, and
+SHA-256 disk trace caching, in addition to accepting modern-format trace JSON
+directly.
+
+## Built-in registries
+
+Output, layout, routing, and theme stages are backed by registries so callers
+can swap or register custom implementations:
+
+| Stage | Protocol | Built-ins |
+|---|---|---|
+| Output formats | `OutputRenderer` | `svg` (core); `png`, `webp`, `jpeg` (`[raster]`) |
+| Layouts | `LayoutAlgorithm` | `row-packing`, `layered` |
+| Routers | `RoutingAlgorithm` | `orthogonal`, `curved` |
+| Themes | `Theme` | `default`, `high-contrast` |
+
+SVG output supports `light`, `dark`, `auto`, and `adaptive` color modes;
+raster outputs render in `light` or `dark`.
+
+## Installation and development
+
+Requires Python 3.14+ and [`uv`](https://docs.astral.sh/uv/). The development
+environment includes the optional `[raster]` extra:
 
 ```bash
 uv sync
 ```
 
-For optional raster support (`PNG`, `WebP`, `JPEG`) when installing as a
-package:
+When installing as a package with PNG, WebP, and JPEG support:
 
 ```bash
 pip install 'cs1302-pycodevis[raster]'
 ```
 
-Verify formatting, Google-style linting, static typing, and tests:
+Check formatting, linting, types, and tests:
 
 ```bash
 uv run ruff format --check .
 uv run ruff check .
-uv check
+uv run ty check .
 uv run pytest
 ```
 
-## CLI Quickstart
+## CLI quickstart
 
-List built-in layouts, routers, themes, and color modes:
+List registered output formats, layouts, routers, themes, and color modes:
 
 ```bash
 uv run pycodevis list
@@ -67,14 +93,14 @@ uv run pycodevis render Example.java -a -o steps.png --layout layered --router c
 uv run pycodevis render trace.json --string-style compact -o diagram.jpg --quality 92
 ```
 
-Emit lossless modern JSON or discover executable breakpoint lines:
+Emit modern trace JSON or list executable breakpoint lines:
 
 ```bash
 uv run pycodevis trace Example.java -o trace.json
 uv run pycodevis breakpoints Example.java
 ```
 
-## Python API Quickstart
+## Python API
 
 ```python
 import pycodevis
@@ -92,8 +118,8 @@ svg_text = result.text
 result.save("demo.svg")
 ```
 
-For cheap palette, color-mode, or output-format swaps without re-running layout
-or routing:
+Build a routed scene once to reuse layout and routing across themes, color
+modes, or output formats:
 
 ```python
 trace = pycodevis.parse_modern_trace(json_text)
@@ -110,8 +136,8 @@ dark_webp = pycodevis.render_scene_step(
 dark_webp.save("diagram.webp")
 ```
 
-## Licensing & Attribution
+## Licensing
 
-- Source code is licensed under the MIT License (see `LICENSE`).
-- Bundled font `Recursive_VF_1.085.ttf` is licensed under the SIL Open Font
-  License 1.1 (see `src/pycodevis/assets/LICENSE-OFL.txt`).
+- Source code: MIT License (`LICENSE`).
+- Bundled font `Recursive_VF_1.085.ttf`: SIL Open Font License 1.1
+  (`src/pycodevis/assets/LICENSE-OFL.txt`).

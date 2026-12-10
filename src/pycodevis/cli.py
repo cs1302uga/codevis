@@ -186,7 +186,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pycodevis",
         description=(
-            "Generate accessible SVG, PNG, WebP, and JPEG memory diagrams "
+            "Generate accessible SVG, PNG, WebP, and JPEG memory maps "
             "from Java source files or modern cs1302-tracer JSON traces."
         ),
     )

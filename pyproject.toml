@@ -1,7 +1,7 @@
 [project]
 name = "cs1302-pycodevis"
 version = "0.1.0"
-description = "Accessible SVG memory diagram visualizer for Java programs."
+description = "Accessible SVG memory map visualizer for Java programs."
 readme = "README.md"
 license = "MIT"
 license-files = [
