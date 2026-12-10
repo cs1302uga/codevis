@@ -76,3 +76,7 @@ class RoutingError(PyCodeVisError):
 
 class RegistryError(PyCodeVisError):
     """Raised when adapter registration or lookup fails."""
+
+
+class ValidationError(PyCodeVisError, ValueError):
+    """Raised when public API options or inputs fail validation."""
