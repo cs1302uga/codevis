@@ -1,0 +1,6 @@
+[tracer]
+repo = "https://github.com/cs1302uga/cs1302-tracer.git"
+archive_url_template = "https://github.com/cs1302uga/cs1302-tracer/archive/{commit}.tar.gz"
+commit = "087ff44ff5e3dd2d92d78d1cfc5e9a6671963a07"
+# Canonical SHA-256 of extracted source tree (used when git is unavailable).
+tree_sha256 = ""
