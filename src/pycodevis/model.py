@@ -17,6 +17,214 @@ from pycodevis import errors
 
 type StringStyle = Literal["default", "compact", "inline"]
 type ArrayOrientation = Literal["horizontal", "vertical"]
+type BreakpointLike = int | str
+
+_JAVA_MAX_INT = 2_147_483_647
+_ASCII_POSITIVE_INT_RE = re.compile(r"^[0-9]+$")
+
+
+@dataclass(frozen=True)
+class _BreakpointSpec:
+    """Internal normalized breakpoint selector (line or ``file:line``)."""
+
+    file: str | None
+    line: int
+
+    def format(self) -> str:
+        """Return canonical string representation for tracer CLI and caches."""
+        if self.file is None:
+            return str(self.line)
+        return f"{self.file}:{self.line}"
+
+
+def _normalize_step_file(file_path: str | None) -> str | None:
+    """Normalize trace file path to POSIX form without leading ``./``.
+
+    Returns:
+        Normalized POSIX file path, or ``None``.
+    """
+    if file_path is None:
+        return None
+    norm = file_path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _parse_ascii_line_number(
+    raw: str, *, allow_neg_one: bool, spec: str
+) -> int:
+    """Parse a strict ASCII Java ``int`` line number.
+
+    Returns:
+        Parsed 1-based line number (or ``-1`` when permitted).
+
+    Raises:
+        ValidationError: If ``raw`` is not a valid ASCII integer in range.
+    """
+    if allow_neg_one and raw == "-1":
+        return -1
+    if not _ASCII_POSITIVE_INT_RE.fullmatch(raw):
+        raise errors.ValidationError(
+            f"Invalid breakpoint line number in {spec!r}."
+        )
+    line = int(raw)
+    if line < 1 or line > _JAVA_MAX_INT:
+        raise errors.ValidationError(
+            f"Breakpoint line must be in 1..{_JAVA_MAX_INT}"
+            f"{' or -1' if allow_neg_one else ''}; got {spec!r}."
+        )
+    return line
+
+
+def parse_breakpoint_spec(spec: BreakpointLike) -> _BreakpointSpec:
+    """Validate and parse an ``int`` or ``str`` breakpoint selector.
+
+    File-qualified selectors match against canonical package-based source paths
+    emitted by ``cs1302-tracer`` (for example, ``a/demo/Helper.java:4`` or any
+    path-segment suffix such as ``demo/Helper.java:4`` or ``Helper.java:4``).
+
+    Accepts:
+    - Positive 1-based Java ``int`` line numbers (``5`` or ``"5"``) matching
+      any file.
+    - Unqualified final-step sentinel ``-1`` (or ``"-1"``).
+    - Bare filenames (``"Helper.java:5"``) or package-path suffixes
+      (``"demo/Helper.java:5"``, ``"a/demo/Helper.java:5"``).
+
+    Args:
+        spec: Integer line number or breakpoint spec string.
+
+    Returns:
+        Normalized ``_BreakpointSpec``.
+
+    Raises:
+        ValidationError: If ``spec`` is malformed, ``bool``, ``0``, exceeds
+            Java ``int`` range, or uses an unsafe or non-``.java`` file
+            selector.
+    """
+    if isinstance(spec, bool):
+        raise errors.ValidationError(
+            f"Breakpoint must be int or str, not bool ({spec!r})."
+        )
+    if isinstance(spec, int):
+        if spec == -1 or 1 <= spec <= _JAVA_MAX_INT:
+            return _BreakpointSpec(file=None, line=spec)
+        raise errors.ValidationError(
+            f"Breakpoint line must be in 1..{_JAVA_MAX_INT} or -1; "
+            f"got {spec!r}."
+        )
+    if not isinstance(spec, str):
+        raise errors.ValidationError(
+            f"Breakpoint must be int or str; got {type(spec).__name__}."
+        )
+
+    cleaned = spec.strip()
+    if not cleaned:
+        raise errors.ValidationError(
+            "Breakpoint specification must not be empty."
+        )
+    if ":" not in cleaned:
+        line = _parse_ascii_line_number(cleaned, allow_neg_one=True, spec=spec)
+        return _BreakpointSpec(file=None, line=line)
+
+    raw_file_part, raw_line_part = cleaned.rsplit(":", 1)
+    raw_file = raw_file_part.strip()
+    raw_line = raw_line_part.strip()
+    if not raw_file:
+        raise errors.ValidationError(
+            f"Invalid breakpoint file prefix in {spec!r}."
+        )
+    if ":" in raw_file:
+        raise errors.ValidationError(
+            f"Breakpoint file path must not contain ':': {spec!r}."
+        )
+    if any(
+        ord(ch) < 32 or ord(ch) == 127 or ch in "\u0085\u2028\u2029"
+        for ch in raw_file
+    ):
+        raise errors.ValidationError(
+            f"Breakpoint file path contains disallowed characters: {spec!r}."
+        )
+    norm_file = raw_file.replace("\\", "/")
+    if norm_file.startswith("/") or "//" in norm_file:
+        raise errors.ValidationError(
+            f"Breakpoint file path must be relative: {spec!r}."
+        )
+    segments = norm_file.split("/")
+    if any(seg in {"", ".", ".."} for seg in segments):
+        raise errors.ValidationError(
+            f"Breakpoint file path contains invalid segments: {spec!r}."
+        )
+    if not norm_file.endswith(".java") or segments[-1] == ".java":
+        raise errors.ValidationError(
+            f"Breakpoint file path must end with a non-empty '.java' "
+            f"filename: {spec!r}."
+        )
+    line = _parse_ascii_line_number(raw_line, allow_neg_one=False, spec=spec)
+    return _BreakpointSpec(file=norm_file, line=line)
+
+
+def normalize_breakpoints(
+    breakpoints: Sequence[BreakpointLike],
+) -> tuple[str, ...]:
+    """Validate, deduplicate, and canonically sort breakpoint specifications.
+
+    Args:
+        breakpoints: Non-empty sequence of ``int`` or ``str`` breakpoint
+            selectors (must not be a bare ``str`` or ``bytes``).
+
+    Returns:
+        Sorted tuple of canonical breakpoint strings (e.g. ``("5", "Helper.java:5")``).
+
+    Raises:
+        ValidationError: If ``breakpoints`` is a bare ``str``/``bytes``, empty,
+            or contains any invalid selector.
+    """
+    if isinstance(breakpoints, (str, bytes, bytearray)):
+        raise errors.ValidationError(
+            "breakpoints must be a sequence of int/str selectors, not a bare "
+            f"{type(breakpoints).__name__}; pass [{breakpoints!r}]."
+        )
+    if not breakpoints:
+        raise errors.ValidationError(
+            "breakpoints sequence must be non-empty (pass None for default)."
+        )
+    specs = {parse_breakpoint_spec(bp) for bp in breakpoints}
+    ordered = sorted(
+        specs,
+        key=lambda s: (0 if s.file is None else 1, s.file or "", s.line),
+    )
+    return tuple(s.format() for s in ordered)
+
+
+def step_has_multiple_files(step: Step | PreparedStep) -> bool:
+    """Return whether ``step`` belongs to a multi-file trace or call stack."""
+    if step.is_multi_file:
+        return True
+    files = {
+        norm for f in step.call_stack if (norm := _normalize_step_file(f.file))
+    }
+    return len(files) > 1
+
+
+def format_frame_location(
+    frame: StackFrame,
+    *,
+    include_file: bool,
+) -> str:
+    """Format a frame header/location label as ``method:line`` or ``file:method:line``.
+
+    Args:
+        frame: Stack frame to format.
+        include_file: Prefix with ``frame.file`` when present.
+
+    Returns:
+        Formatted location string.
+    """
+    if include_file and frame.file:
+        return f"{frame.file}:{frame.method_name}:{frame.line}"
+    return f"{frame.method_name}:{frame.line}"
+
 
 _TERMINAL_SKIP_EVENTS = frozenset((
     "raw_input",
@@ -546,6 +754,7 @@ class Step:
     call_stack: tuple[StackFrame, ...]
     statics: tuple[Variable, ...]
     heap: tuple[tuple[str, HeapObject], ...]
+    is_multi_file: bool = False
 
     def heap_map(self) -> dict[str, HeapObject]:
         """Return a fresh dictionary lookup view of ``heap``.
@@ -561,16 +770,27 @@ class Trace:
     """Parsed modern trace document.
 
     Attributes:
-        code: Original Java source string.
+        code: Original Java source string (or raw encoded bundle text).
         steps: Ordered tuple of rendered snapshots.
         stdin: Guest standard input string.
         entry_file: Optional entry source filename.
+        sources: Ordered ``(relative_path, source_text)`` pairs emitted by the
+            tracer when present.
     """
 
     code: str
     steps: tuple[Step, ...]
     stdin: str = ""
     entry_file: str | None = None
+    sources: tuple[tuple[str, str], ...] = ()
+
+    def sources_map(self) -> dict[str, str]:
+        """Return a fresh dictionary lookup view of ``sources``.
+
+        Returns:
+            Dictionary mapping relative source filenames to source text.
+        """
+        return dict(self.sources)
 
 
 @dataclass(frozen=True)
@@ -594,6 +814,7 @@ class PreparedStep:
     statics: tuple[Variable, ...]
     heap: tuple[tuple[str, HeapObject], ...]
     include_types: bool
+    is_multi_file: bool = False
 
     def heap_map(self) -> dict[str, HeapObject]:
         """Return a fresh dictionary lookup view of ``heap``.
@@ -987,12 +1208,18 @@ def parse_modern_trace(raw: str | Mapping[str, Any]) -> Trace:
     elif isinstance(data.get("breakpoints"), Mapping):
         bp_map = data["breakpoints"]
 
-        def _bp_sort_key(item: tuple[Any, Any]) -> tuple[int, int, str]:
+        def _bp_sort_key(item: tuple[Any, Any]) -> tuple[int, str, int]:
             key_str = str(item[0])
             try:
-                return (0, int(key_str), key_str)
+                return (0, "", int(key_str))
             except ValueError:
-                return (1, 0, key_str)
+                if ":" in key_str:
+                    f_part, l_part = key_str.rsplit(":", 1)
+                    try:
+                        return (1, f_part, int(l_part))
+                    except ValueError:
+                        pass
+                return (2, key_str, 0)
 
         for _bp_key, bp_val in sorted(bp_map.items(), key=_bp_sort_key):
             if isinstance(bp_val, list):
@@ -1003,6 +1230,13 @@ def parse_modern_trace(raw: str | Mapping[str, Any]) -> Trace:
                 raise errors.TraceParseError(
                     f"Invalid breakpoint value type: {type(bp_val).__name__}."
                 )
+        if raw_steps and all(
+            isinstance(s, Mapping)
+            and isinstance(s.get("step"), int)
+            and not isinstance(s.get("step"), bool)
+            for s in raw_steps
+        ):
+            raw_steps.sort(key=lambda s: int(s["step"]))
     else:
         raise errors.TraceParseError(
             "Modern trace must contain a 'steps' list or 'breakpoints' object."
@@ -1014,30 +1248,105 @@ def parse_modern_trace(raw: str | Mapping[str, Any]) -> Trace:
     while parsed_steps and parsed_steps[-1].event in _TERMINAL_SKIP_EVENTS:
         parsed_steps.pop()
 
+    raw_sources = data.get("sources")
+    parsed_sources: tuple[tuple[str, str], ...] = ()
+    if raw_sources is not None:
+        if not isinstance(raw_sources, Mapping):
+            raise errors.TraceParseError(
+                "Trace 'sources' field must be an object mapping paths to strings."
+            )
+        src_pairs: list[tuple[str, str]] = []
+        for s_key, s_val in raw_sources.items():
+            if not isinstance(s_key, str) or not isinstance(s_val, str):
+                raise errors.TraceParseError(
+                    "Trace 'sources' entries must map strings to strings."
+                )
+            src_pairs.append((s_key, s_val))
+        parsed_sources = tuple(src_pairs)
+
     entry_file = data.get("entryFile")
+    all_trace_files: set[str] = {
+        norm for key, _ in parsed_sources if (norm := _normalize_step_file(key))
+    }
+    if entry_file is not None and (
+        entry_norm := _normalize_step_file(str(entry_file))
+    ):
+        all_trace_files.add(entry_norm)
+    for st in parsed_steps:
+        if st_norm := _normalize_step_file(st.file):
+            all_trace_files.add(st_norm)
+        for fr in st.call_stack:
+            if fr_norm := _normalize_step_file(fr.file):
+                all_trace_files.add(fr_norm)
+    trace_is_multi_file = len(all_trace_files) > 1
+    if trace_is_multi_file:
+        parsed_steps = [
+            Step(
+                step_number=st.step_number,
+                line=st.line,
+                file=st.file,
+                event=st.event,
+                method=st.method,
+                call_stack=st.call_stack,
+                statics=st.statics,
+                heap=st.heap,
+                is_multi_file=True,
+            )
+            for st in parsed_steps
+        ]
+
     return Trace(
         code=str(data.get("code") or ""),
         steps=tuple(parsed_steps),
         stdin=str(data.get("stdin") or ""),
         entry_file=str(entry_file) if entry_file is not None else None,
+        sources=parsed_sources,
     )
+
+
+def _breakpoint_matches_step(
+    spec: _BreakpointSpec,
+    step: Step,
+    *,
+    is_last_step: bool,
+) -> bool:
+    """Return whether ``step`` matches ``spec`` using tracer matching rules."""
+    if spec.file is None and spec.line == -1:
+        return is_last_step
+    if step.line != spec.line:
+        return False
+    if spec.file is None:
+        return True
+    step_file = _normalize_step_file(step.file)
+    if step_file is None:
+        return False
+    return step_file == spec.file or step_file.endswith(f"/{spec.file}")
 
 
 def select_steps(
     trace: Trace,
     *,
-    breakpoints: Sequence[int] | None = None,
+    breakpoints: Sequence[BreakpointLike] | None = None,
     all_steps: bool = False,
 ) -> tuple[Step, ...]:
     """Select one or more steps from ``trace`` according to breakpoint rules.
 
+    Mirrors ``cs1302-tracer`` matching rules:
+    - Unqualified ``5`` matches line 5 in every file.
+    - Bare ``"Helper.java:5"`` or suffix ``"demo/Helper.java:5"`` matches any
+      canonical source path equal to or ending with ``/<spec>``.
+    - Unqualified ``-1`` matches the final step.
+    - Retains steps matching at least one requested breakpoint (unreached
+      branch breakpoints are allowed as long as at least one matches).
+
     Args:
         trace: Parsed ``Trace`` document.
-        breakpoints: Optional sequence of 1-based line numbers to select.
+        breakpoints: Optional non-empty sequence of ``int`` or ``str``
+            breakpoint specs.
         all_steps: When ``True``, retain every matching step (or every step in
             ``trace`` when ``breakpoints`` is ``None``). When ``False`` and
             ``breakpoints`` is specified, retain the last occurrence of each
-            requested line in execution order.
+            matched ``(file, line)`` location in execution order.
 
     Returns:
         Non-empty tuple of selected ``Step`` objects.
@@ -1045,6 +1354,8 @@ def select_steps(
     Raises:
         TraceParseError: If ``trace`` has no steps or no steps match
             ``breakpoints``.
+        ValidationError: If ``breakpoints`` is a bare ``str``/``bytes``, empty,
+            or contains any invalid selector.
     """
     if not trace.steps:
         raise errors.TraceParseError("Trace contains no renderable steps.")
@@ -1052,22 +1363,37 @@ def select_steps(
     if breakpoints is None:
         return trace.steps if all_steps else (trace.steps[-1],)
 
-    wanted = set(breakpoints)
-    if not wanted:
-        raise errors.TraceParseError("Empty breakpoints selection.")
+    normalized = normalize_breakpoints(breakpoints)
+    specs = tuple(parse_breakpoint_spec(bp) for bp in normalized)
 
+    last_idx = len(trace.steps) - 1
     if all_steps:
-        matched = tuple(s for s in trace.steps if s.line in wanted)
+        matched = tuple(
+            step
+            for idx, step in enumerate(trace.steps)
+            if any(
+                _breakpoint_matches_step(
+                    spec, step, is_last_step=(idx == last_idx)
+                )
+                for spec in specs
+            )
+        )
     else:
-        last_index: dict[int, int] = {}
+        last_by_loc: dict[tuple[str | None, int], int] = {}
         for idx, step in enumerate(trace.steps):
-            if step.line in wanted:
-                last_index[step.line] = idx
-        matched = tuple(trace.steps[idx] for idx in sorted(last_index.values()))
+            is_last = idx == last_idx
+            if any(
+                _breakpoint_matches_step(spec, step, is_last_step=is_last)
+                for spec in specs
+            ):
+                last_by_loc[_normalize_step_file(step.file), step.line] = idx
+        matched = tuple(
+            trace.steps[idx] for idx in sorted(last_by_loc.values())
+        )
 
     if not matched:
         raise errors.TraceParseError(
-            f"No trace steps matched breakpoints {sorted(wanted)}."
+            f"No trace steps matched breakpoints {list(normalized)}."
         )
     return matched
 
@@ -1474,4 +1800,5 @@ def prepare_step(step: Step, options: ModelOptions) -> PreparedStep:
         statics=out_statics,
         heap=tuple(out_heap),
         include_types=options.include_types,
+        is_multi_file=step.is_multi_file,
     )

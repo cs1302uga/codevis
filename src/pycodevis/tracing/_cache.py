@@ -12,9 +12,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from pycodevis import model
 from pycodevis.tracing import _provision
 
-_CACHE_SCHEMA_VERSION = 1
+_CACHE_SCHEMA_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -37,7 +38,7 @@ def build_trace_cache_key(
     *,
     source: str,
     toolchain: _provision.Toolchain,
-    breakpoints: Sequence[int] | None,
+    breakpoints: Sequence[model.BreakpointLike] | None,
     all_breakpoints: bool,
     accumulate_breakpoints: bool,
     class_path: Sequence[Path | str],
@@ -88,12 +89,14 @@ def build_trace_cache_key(
         "tracer_commit": toolchain.tracer_commit,
         "tracer_jar_sha256": toolchain.tracer_jar_sha256,
         "breakpoints": (
-            sorted(set(breakpoints)) if breakpoints is not None else None
+            list(model.normalize_breakpoints(breakpoints))
+            if breakpoints is not None
+            else None
         ),
         "all_breakpoints": bool(all_breakpoints),
         "accumulate_breakpoints": bool(accumulate_breakpoints),
         "class_path": [str(entry) for entry in class_path],
-        "stdin": stdin,
+        "stdin": stdin or None,
         "stdin_file_sha256": stdin_file_sha,
         "type_style": type_style,
         "remove_main_args": bool(remove_main_args),
@@ -226,7 +229,11 @@ class TraceCache:
             return None
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(record, dict) or record.get("key") != key:
+            if (
+                not isinstance(record, dict)
+                or record.get("schema") != _CACHE_SCHEMA_VERSION
+                or record.get("key") != key
+            ):
                 return None
             trace_obj = record.get("trace")
             expected_sha = record.get("sha256")

@@ -347,7 +347,7 @@ def iter_scene_steps(
 def iter_trace_steps(
     trace: model.Trace,
     *,
-    breakpoints: Sequence[int] | None = None,
+    breakpoints: Sequence[model.BreakpointLike] | None = None,
     all_steps: bool = False,
     config: RenderConfig | None = None,
 ) -> Iterator[output_mod.RenderedDiagram]:
@@ -355,7 +355,7 @@ def iter_trace_steps(
 
     Args:
         trace: Parsed modern ``Trace``.
-        breakpoints: Optional 1-based line numbers to select.
+        breakpoints: Optional ``int`` or ``str`` breakpoint specs to select.
         all_steps: Select every step in chronological order.
         config: Optional ``RenderConfig``.
 
@@ -381,7 +381,7 @@ def iter_trace_steps(
 def render_trace_steps(
     trace: model.Trace,
     *,
-    breakpoints: Sequence[int] | None = None,
+    breakpoints: Sequence[model.BreakpointLike] | None = None,
     all_steps: bool = False,
     config: RenderConfig | None = None,
 ) -> tuple[output_mod.RenderedDiagram, ...]:
@@ -393,7 +393,7 @@ def render_trace_steps(
 
     Args:
         trace: Parsed modern ``Trace``.
-        breakpoints: Optional 1-based line numbers to select.
+        breakpoints: Optional ``int`` or ``str`` breakpoint specs to select.
         all_steps: Select every step in chronological order.
         config: Optional ``RenderConfig``.
 
@@ -450,24 +450,10 @@ def render_trace(
     )
 
 
-def _read_java_source(source: str | Path) -> str:
-    """Return Java source text from either a ``Path`` or inline source string.
-
-    Args:
-        source: ``Path`` to a ``.java`` file or raw Java source string.
-
-    Returns:
-        UTF-8 Java source text.
-    """
-    if isinstance(source, Path):
-        return source.read_text(encoding="utf-8")
-    return source
-
-
 def trace_java(
-    source: str | Path,
+    source: tracing.JavaSource,
     *,
-    breakpoints: Sequence[int] | None = None,
+    breakpoints: Sequence[model.BreakpointLike] | None = None,
     all_breakpoints: bool = False,
     accumulate_breakpoints: bool = False,
     options: TraceOptions | None = None,
@@ -475,8 +461,10 @@ def trace_java(
     """Compile, trace, and parse Java source into an immutable ``Trace``.
 
     Args:
-        source: Path to a ``.java`` file or inline Java source string.
-        breakpoints: Optional 1-based breakpoint line numbers.
+        source: Inline Java source string, single ``Path``, filename-to-source
+            ``Mapping[str, str]``, or non-empty ``Sequence[Path]``.
+        breakpoints: Optional ``int`` or ``str`` breakpoint specs (e.g. ``5``,
+            ``"Helper.java:5"``, ``"pkg/Helper.java:5"``).
         all_breakpoints: Capture every reachable executable breakpoint.
         accumulate_breakpoints: Accumulate repeated hits at breakpoint lines.
         options: Optional ``TraceOptions``.
@@ -486,7 +474,7 @@ def trace_java(
     """
     opts = options if options is not None else TraceOptions()
     raw = tracing.trace_java_raw(
-        _read_java_source(source),
+        source,
         toolchain=opts.toolchain,
         cache=opts.cache,
         breakpoints=breakpoints,
@@ -507,9 +495,9 @@ def trace_java(
 
 
 def iter_java_steps(
-    source: str | Path,
+    source: tracing.JavaSource,
     *,
-    breakpoints: Sequence[int] | None = None,
+    breakpoints: Sequence[model.BreakpointLike] | None = None,
     all_breakpoints: bool = False,
     accumulate_breakpoints: bool = False,
     trace_options: TraceOptions | None = None,
@@ -518,8 +506,9 @@ def iter_java_steps(
     """Trace Java source and stream all captured steps one diagram at a time.
 
     Args:
-        source: Path to a ``.java`` file or inline Java source string.
-        breakpoints: Optional 1-based breakpoint line numbers.
+        source: Inline Java source string, single ``Path``, filename-to-source
+            ``Mapping[str, str]``, or non-empty ``Sequence[Path]``.
+        breakpoints: Optional ``int`` or ``str`` breakpoint specs.
         all_breakpoints: Capture every reachable executable breakpoint.
         accumulate_breakpoints: Accumulate repeated hits at breakpoint lines.
         trace_options: Optional ``TraceOptions``.
@@ -535,22 +524,19 @@ def iter_java_steps(
         accumulate_breakpoints=accumulate_breakpoints,
         options=trace_options,
     )
-    multi = (
-        all_breakpoints
-        or accumulate_breakpoints
-        or (breakpoints is not None and len(set(breakpoints)) > 1)
-    )
+    keep_all = bool(all_breakpoints or accumulate_breakpoints)
     yield from iter_trace_steps(
         trace,
-        all_steps=multi,
+        breakpoints=breakpoints,
+        all_steps=keep_all,
         config=render_config,
     )
 
 
 def render_java_steps(
-    source: str | Path,
+    source: tracing.JavaSource,
     *,
-    breakpoints: Sequence[int] | None = None,
+    breakpoints: Sequence[model.BreakpointLike] | None = None,
     all_breakpoints: bool = False,
     accumulate_breakpoints: bool = False,
     trace_options: TraceOptions | None = None,
@@ -559,8 +545,9 @@ def render_java_steps(
     """Trace Java source and render all captured steps.
 
     Args:
-        source: Path to a ``.java`` file or inline Java source string.
-        breakpoints: Optional 1-based breakpoint line numbers.
+        source: Inline Java source string, single ``Path``, filename-to-source
+            ``Mapping[str, str]``, or non-empty ``Sequence[Path]``.
+        breakpoints: Optional ``int`` or ``str`` breakpoint specs.
         all_breakpoints: Capture every reachable executable breakpoint.
         accumulate_breakpoints: Accumulate repeated hits at breakpoint lines.
         trace_options: Optional ``TraceOptions``.
@@ -582,23 +569,29 @@ def render_java_steps(
 
 
 def render_java(
-    source: str | Path,
+    source: tracing.JavaSource,
     *,
-    breakpoint: int | None = None,
+    breakpoint: model.BreakpointLike | None = None,
     trace_options: TraceOptions | None = None,
     render_config: RenderConfig | None = None,
 ) -> output_mod.RenderedDiagram:
     """Trace Java source and render a single snapshot.
 
     Args:
-        source: Path to a ``.java`` file or inline Java source string.
-        breakpoint: Optional 1-based breakpoint line number; defaults to the
-            final execution snapshot.
+        source: Inline Java source string, single ``Path``, filename-to-source
+            ``Mapping[str, str]``, or non-empty ``Sequence[Path]``.
+        breakpoint: Optional ``int`` or ``str`` breakpoint spec (e.g. ``5``,
+            ``"Helper.java:5"``); defaults to the final execution snapshot.
         trace_options: Optional ``TraceOptions``.
         render_config: Optional ``RenderConfig``.
 
     Returns:
         Encoded ``RenderedDiagram``.
+
+    Raises:
+        ValidationError: If ``breakpoint`` matches multiple distinct source
+            locations across files (pass a file-qualified breakpoint or use
+            ``render_java_steps``).
     """
     bps = (breakpoint,) if breakpoint is not None else None
     trace = trace_java(
@@ -606,4 +599,30 @@ def render_java(
         breakpoints=bps,
         options=trace_options,
     )
-    return render_trace(trace, step_index=-1, config=render_config)
+    if breakpoint is None:
+        return render_trace(trace, step_index=-1, config=render_config)
+    selected = model.select_steps(trace, breakpoints=bps, all_steps=False)
+    if len(selected) > 1:
+        locs = ", ".join(
+            f"{s.file}:{s.line}" if s.file else str(s.line) for s in selected
+        )
+        suggestion = (
+            f"{selected[0].file}:{selected[0].line}"
+            if selected[0].file
+            else str(selected[0].line)
+        )
+        raise errors.ValidationError(
+            f"Breakpoint {breakpoint!r} matched multiple source locations "
+            f"({locs}); pass a file-qualified breakpoint (e.g. {suggestion!r}) "
+            "or use render_java_steps()."
+        )
+    cfg = render_config if render_config is not None else RenderConfig()
+    scene = build_routed_scene(selected, cfg)
+    return render_scene_step(
+        scene,
+        0,
+        theme=cfg.theme,
+        options=cfg.output,
+        theme_registry=cfg.theme_registry,
+        output_registry=cfg.output_registry,
+    )

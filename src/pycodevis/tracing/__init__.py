@@ -31,17 +31,24 @@ from pycodevis.tracing._runner import (
     trace_java_raw,
     validate_timeout_secs,
 )
+from pycodevis.tracing._sources import (
+    JavaSource,
+    coerce_java_source,
+    make_source_bundle,
+)
 
 __all__ = [
     "BatchTraceJob",
     "BatchTracerClient",
     "BreakpointInfo",
+    "JavaSource",
     "PruneResult",
     "Toolchain",
     "TraceCache",
     "TracerPin",
     "build_trace_cache_key",
     "canonical_tree_sha256",
+    "coerce_java_source",
     "default_cache_dir",
     "discover_or_install_jdk",
     "ensure_toolchain",
@@ -49,6 +56,7 @@ __all__ = [
     "jdk_executable",
     "list_breakpoints",
     "load_tracer_pin",
+    "make_source_bundle",
     "prune_trace_cache",
     "sanitize_java_env",
     "sha256_file",

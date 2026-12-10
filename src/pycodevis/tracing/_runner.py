@@ -8,8 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from pycodevis import errors
-from pycodevis.tracing import _cache, _env, _provision
+from pycodevis import errors, model
+from pycodevis.tracing import _cache, _env, _provision, _sources
 
 
 @dataclass(frozen=True)
@@ -86,11 +86,11 @@ def _raise_from_envelope(
 
 
 def trace_java_raw(
-    source: str,
+    source: _sources.JavaSource,
     *,
     toolchain: _provision.Toolchain | None = None,
     cache: _cache.TraceCache | None = None,
-    breakpoints: Sequence[int] | None = None,
+    breakpoints: Sequence[model.BreakpointLike] | None = None,
     all_breakpoints: bool = False,
     accumulate_breakpoints: bool = False,
     class_path: Sequence[Path | str] = (),
@@ -111,10 +111,12 @@ def trace_java_raw(
     ``.partial_trace`` populated.
 
     Args:
-        source: Java source text to compile and trace.
+        source: Java source string, single ``Path``, filename-to-source
+            ``Mapping``, or non-empty ``Sequence[Path]``.
         toolchain: Optional pre-provisioned ``Toolchain``.
         cache: Optional ``TraceCache`` checked and populated on success.
-        breakpoints: Optional sequence of 1-based breakpoint line numbers.
+        breakpoints: Optional sequence of ``int`` or ``str`` breakpoint specs
+            (e.g. ``5``, ``"Helper.java:5"``, ``"pkg/Helper.java:5"``).
         all_breakpoints: Capture every reached executable breakpoint in order.
         accumulate_breakpoints: Accumulate repeated hits per breakpoint line.
         class_path: Optional classpath entries forwarded via ``--class-path``.
@@ -135,12 +137,19 @@ def trace_java_raw(
     Raises:
         ValueError: If both ``stdin`` and ``stdin_file`` are supplied or if
             ``timeout_secs`` is invalid.
-        TraceError: If tracing fails, times out, or terminates with a guest
-            exception or budget stop.
+        ValidationError: If ``source`` or any breakpoint spec is invalid.
+        TraceError: If tracing fails, times out, matches zero requested
+            breakpoints, or terminates with a guest exception or budget stop.
     """
     if stdin is not None and stdin_file is not None:
         raise ValueError("Cannot specify both stdin and stdin_file.")
     timeout_ms = validate_timeout_secs(timeout_secs)
+    source_str = _sources.coerce_java_source(source)
+    normalized_bps: tuple[str, ...] | None = (
+        model.normalize_breakpoints(breakpoints)
+        if breakpoints is not None
+        else None
+    )
     resolved_tc = (
         toolchain if toolchain is not None else _provision.ensure_toolchain()
     )
@@ -158,9 +167,9 @@ def trace_java_raw(
             cli_args.append(f"--timeout-ms={timeout_ms}")
         if all_breakpoints:
             cli_args.append("--all-breakpoints")
-        if breakpoints is not None:
-            for line in sorted(set(breakpoints)):
-                cli_args.extend(["-b", str(line)])
+        if normalized_bps is not None:
+            for spec in normalized_bps:
+                cli_args.extend(["-b", spec])
         if accumulate_breakpoints:
             cli_args.append("--accumulate-breakpoints")
         if remove_main_args:
@@ -189,7 +198,7 @@ def trace_java_raw(
         try:
             proc = subprocess.run(
                 cmd,
-                input=source,
+                input=source_str,
                 capture_output=True,
                 text=True,
                 timeout=proc_timeout,
@@ -244,15 +253,33 @@ def trace_java_raw(
                 returncode=proc.returncode,
                 batch_result=envelope,
             )
+        if (
+            normalized_bps
+            and isinstance(trace_obj.get("steps"), list)
+            and len(trace_obj["steps"]) == 0
+        ):
+            raw_sources = trace_obj.get("sources")
+            avail = ""
+            if isinstance(raw_sources, dict) and raw_sources:
+                avail = f" (available sources: {sorted(raw_sources)})"
+            raise errors.TraceError(
+                f"No execution steps matched breakpoints "
+                f"{list(normalized_bps)}{avail}.",
+                stdout=str(envelope.get("stdout", "")),
+                stderr=str(envelope.get("stderr", "") or proc.stderr),
+                returncode=proc.returncode,
+                batch_result=envelope,
+                partial_trace=trace_obj,
+            )
         return trace_obj
 
     if cache is None:
         return _execute()
 
     cache_key = _cache.build_trace_cache_key(
-        source=source,
+        source=source_str,
         toolchain=resolved_tc,
-        breakpoints=breakpoints,
+        breakpoints=normalized_bps,
         all_breakpoints=all_breakpoints,
         accumulate_breakpoints=accumulate_breakpoints,
         class_path=class_path,
@@ -269,7 +296,7 @@ def trace_java_raw(
 
 
 def list_breakpoints(
-    source: str,
+    source: _sources.JavaSource,
     *,
     toolchain: _provision.Toolchain | None = None,
     class_path: Sequence[Path | str] = (),
@@ -278,7 +305,8 @@ def list_breakpoints(
     """List executable breakpoint lines for ``source`` via ``code-tracer.jar``.
 
     Args:
-        source: Java source text to inspect.
+        source: Java source string, single ``Path``, filename-to-source
+            ``Mapping``, or non-empty ``Sequence[Path]``.
         toolchain: Optional pre-provisioned ``Toolchain``.
         class_path: Optional classpath entries forwarded via ``--class-path``.
         timeout_secs: Subprocess timeout in seconds, or ``None`` for unlimited.
@@ -288,9 +316,11 @@ def list_breakpoints(
 
     Raises:
         ValueError: If ``timeout_secs`` is invalid.
+        ValidationError: If ``source`` is invalid.
         TraceError: If breakpoint discovery fails or times out.
     """
     validate_timeout_secs(timeout_secs)
+    source_str = _sources.coerce_java_source(source)
     resolved_tc = (
         toolchain if toolchain is not None else _provision.ensure_toolchain()
     )
@@ -310,7 +340,7 @@ def list_breakpoints(
     try:
         proc = subprocess.run(
             cmd,
-            input=source,
+            input=source_str,
             capture_output=True,
             text=True,
             timeout=timeout_secs,

@@ -54,6 +54,25 @@ def _parse_array_orientation_override(
     return (obj_id, orient)
 
 
+def _parse_cli_breakpoint(raw: str) -> str:
+    """Validate and canonicalize a CLI ``-b/--breakpoint`` selector.
+
+    Args:
+        raw: CLI string such as ``"12"``, ``"Helper.java:5"``, or
+            ``"pkg/Helper.java:5"``.
+
+    Returns:
+        Canonical breakpoint string.
+
+    Raises:
+        argparse.ArgumentTypeError: If ``raw`` is not a valid breakpoint spec.
+    """
+    try:
+        return model.parse_breakpoint_spec(raw).format()
+    except errors.ValidationError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def _add_tracing_flags(parser: argparse.ArgumentParser) -> None:
     """Attach Java tracing options shared by ``render`` and ``trace``.
 
@@ -65,9 +84,12 @@ def _add_tracing_flags(parser: argparse.ArgumentParser) -> None:
         "--breakpoint",
         dest="breakpoints",
         action="append",
-        type=int,
+        type=_parse_cli_breakpoint,
         default=None,
-        help="1-based Java breakpoint line number (repeatable).",
+        help=(
+            "Breakpoint selector: 1-based line (e.g. 12), File.java:line, "
+            "or pkg/File.java:line (repeatable)."
+        ),
     )
     parser.add_argument(
         "-a",
@@ -198,8 +220,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Render a Java source file or modern trace JSON to SVG/PNG/WebP/JPEG.",
     )
     p_render.add_argument(
-        "input",
-        help="Input .java file, .json modern trace, or '-' for stdin.",
+        "inputs",
+        nargs="+",
+        help=(
+            "One or more .java files (provide all Java source files needed by "
+            "the example), a single .json modern trace, or '-' for stdin."
+        ),
     )
     p_render.add_argument(
         "--input-format",
@@ -363,11 +389,15 @@ def build_parser() -> argparse.ArgumentParser:
     # trace subcommand
     p_trace = sub.add_parser(
         "trace",
-        help="Trace a Java source file and emit lossless modern JSON.",
+        help="Trace one or more Java source files and emit lossless modern JSON.",
     )
     p_trace.add_argument(
-        "source",
-        help="Input .java file path or '-' for stdin.",
+        "sources",
+        nargs="+",
+        help=(
+            "One or more .java source files (provide all Java source files "
+            "needed by the example) or '-' for stdin."
+        ),
     )
     p_trace.add_argument(
         "-o",
@@ -381,11 +411,15 @@ def build_parser() -> argparse.ArgumentParser:
     # breakpoints subcommand
     p_bp = sub.add_parser(
         "breakpoints",
-        help="List executable breakpoint lines in a Java source file.",
+        help="List executable breakpoint lines in one or more Java source files.",
     )
     p_bp.add_argument(
-        "source",
-        help="Input .java file path or '-' for stdin.",
+        "sources",
+        nargs="+",
+        help=(
+            "One or more .java source files (provide all Java source files "
+            "needed by the example) or '-' for stdin."
+        ),
     )
     p_bp.add_argument(
         "--json",
@@ -441,37 +475,63 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _detect_input_format(
-    input_spec: str,
+    input_specs: Sequence[str],
     explicit: str | None,
 ) -> Literal["java", "json"]:
-    """Determine whether ``input_spec`` is Java source or modern trace JSON.
+    """Determine whether ``input_specs`` are Java source(s) or a JSON trace.
 
     Args:
-        input_spec: File path or ``"-"``.
+        input_specs: Non-empty sequence of file paths or ``"-"``.
         explicit: Optional ``--input-format`` flag value.
 
     Returns:
         ``"java"`` or ``"json"``.
 
     Raises:
-        ValidationError: If stdin lacks ``--input-format`` or the extension is
-            unrecognized.
+        ValidationError: If stdin is combined with files, multiple JSON inputs
+            are given, Java and JSON extensions are mixed, or format cannot be
+            inferred.
     """
-    if explicit in {"java", "json"}:
-        return explicit
-    if input_spec == "-":
+    if "-" in input_specs and len(input_specs) > 1:
+        raise errors.ValidationError(
+            "'-' (stdin) cannot be combined with file path inputs."
+        )
+    if explicit == "json":
+        if len(input_specs) > 1:
+            raise errors.ValidationError(
+                "JSON rendering accepts only a single input file."
+            )
+        return "json"
+    if explicit == "java":
+        return "java"
+    if input_specs == ["-"]:
         raise errors.ValidationError(
             "Reading from stdin ('-') requires --input-format java|json."
         )
-    suffix = Path(input_spec).suffix.lower()
-    if suffix == ".java":
-        return "java"
-    if suffix == ".json":
-        return "json"
-    raise errors.ValidationError(
-        f"Cannot infer input format from {input_spec!r}; pass "
-        "--input-format java|json."
-    )
+    if len(input_specs) == 1:
+        spec = input_specs[0]
+        suffix = Path(spec).suffix.lower()
+        if suffix == ".java":
+            return "java"
+        if suffix == ".json":
+            return "json"
+        raise errors.ValidationError(
+            f"Cannot infer input format from {spec!r}; pass "
+            "--input-format java|json."
+        )
+
+    suffixes = {Path(spec).suffix.lower() for spec in input_specs}
+    if ".json" in suffixes:
+        raise errors.ValidationError(
+            "Multiple inputs must all be .java source files "
+            "(JSON rendering accepts only a single file)."
+        )
+    if suffixes != {".java"}:
+        raise errors.ValidationError(
+            "Cannot infer input format for multiple files; pass .java files "
+            "or --input-format java."
+        )
+    return "java"
 
 
 def _check_no_java_only_flags_on_json(args: argparse.Namespace) -> None:
@@ -733,6 +793,28 @@ def _read_input_text(spec: str) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def _read_java_cli_sources(specs: Sequence[str]) -> str:
+    """Read one or more Java CLI inputs into a single tracer source string.
+
+    Args:
+        specs: Non-empty sequence of ``.java`` file paths or ``["-"]``.
+
+    Returns:
+        Single-file Java source text or encoded multi-file source bundle.
+
+    Raises:
+        ValidationError: If ``"-"`` is mixed with files or any input file is
+            missing or invalid.
+    """
+    if "-" in specs:
+        if len(specs) > 1:
+            raise errors.ValidationError(
+                "'-' (stdin) cannot be combined with file path inputs."
+            )
+        return sys.stdin.read()
+    return tracing.coerce_java_source([Path(spec) for spec in specs])
+
+
 def _handle_render(args: argparse.Namespace) -> int:
     """Execute the ``pycodevis render`` subcommand.
 
@@ -746,10 +828,10 @@ def _handle_render(args: argparse.Namespace) -> int:
         ValidationError: If CLI flags conflict or multi-step output targets
             stdout.
     """
-    fmt = _detect_input_format(args.input, args.input_format)
+    fmt = _detect_input_format(args.inputs, args.input_format)
     if fmt == "json":
         _check_no_java_only_flags_on_json(args)
-    elif args.input == "-" and args.guest_stdin is not None:
+    elif args.inputs == ["-"] and args.guest_stdin is not None:
         raise errors.ValidationError(
             "Cannot read Java source from '-' and supply --stdin at once."
         )
@@ -824,8 +906,8 @@ def _handle_render(args: argparse.Namespace) -> int:
         theme=args.theme,
     )
 
-    raw_text = _read_input_text(args.input)
     if fmt == "json":
+        raw_text = _read_input_text(args.inputs[0])
         trace = model.parse_modern_trace(raw_text)
         selected = model.select_steps(
             trace,
@@ -833,6 +915,7 @@ def _handle_render(args: argparse.Namespace) -> int:
             all_steps=bool(args.all_breakpoints),
         )
     else:
+        raw_text = _read_java_cli_sources(args.inputs)
         tc, cache_obj = _build_toolchain_and_cache(
             jdk=args.jdk,
             tracer_jar=args.tracer_jar,
@@ -864,7 +947,11 @@ def _handle_render(args: argparse.Namespace) -> int:
             accumulate_breakpoints=bool(args.accumulate_breakpoints),
             options=trace_opts,
         )
-        selected = model.select_steps(trace, all_steps=multi_requested)
+        selected = model.select_steps(
+            trace,
+            breakpoints=args.breakpoints,
+            all_steps=bool(args.all_breakpoints or args.accumulate_breakpoints),
+        )
 
     scene = pipeline.build_routed_scene(selected, render_cfg)
     _write_scene_outputs(scene, render_cfg=render_cfg, output_path=args.output)
@@ -883,11 +970,11 @@ def _handle_trace(args: argparse.Namespace) -> int:
     Raises:
         ValidationError: If stdin source conflicts with ``--stdin``.
     """
-    if args.source == "-" and args.guest_stdin is not None:
+    if args.sources == ["-"] and args.guest_stdin is not None:
         raise errors.ValidationError(
             "Cannot read Java source from '-' and supply --stdin at once."
         )
-    source_text = _read_input_text(args.source)
+    source_text = _read_java_cli_sources(args.sources)
     tc, cache_obj = _build_toolchain_and_cache(
         jdk=args.jdk,
         tracer_jar=args.tracer_jar,
@@ -934,7 +1021,7 @@ def _handle_breakpoints(args: argparse.Namespace) -> int:
     Returns:
         Process exit status code.
     """
-    source_text = _read_input_text(args.source)
+    source_text = _read_java_cli_sources(args.sources)
     tc = tracing.ensure_toolchain(
         jdk_home=args.jdk,
         tracer_jar=args.tracer_jar,
@@ -960,8 +1047,9 @@ def _handle_breakpoints(args: argparse.Namespace) -> int:
         )
     else:
         for bp in bps:
+            loc = f"{bp.file}:{bp.line}" if bp.file else str(bp.line)
             suffix = f" ({bp.method})" if bp.method else ""
-            sys.stdout.write(f"{bp.line}{suffix}\n")
+            sys.stdout.write(f"{loc}{suffix}\n")
     return 0
 
 

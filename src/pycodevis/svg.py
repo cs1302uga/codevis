@@ -256,14 +256,14 @@ def describe_step(
         Frozen ``DiagramDescription`` with XML-safe title, summary, and
         sections.
     """
+    multi_file = model.step_has_multiple_files(step)
     active_frame = next(
         (f for f in reversed(step.call_stack) if f.is_highlighted),
         step.call_stack[-1] if step.call_stack else None,
     )
     if active_frame is not None:
-        raw_title = (
-            f"Memory map at {active_frame.method_name}:{active_frame.line}"
-        )
+        loc = model.format_frame_location(active_frame, include_file=multi_file)
+        raw_title = f"Memory map at {loc}"
     else:
         raw_title = f"Memory map (step {step.step_number})"
     title = _sanitize_xml_text(raw_title)
@@ -282,16 +282,15 @@ def describe_step(
         frame_items: list[str] = []
         for frame in step.call_stack:
             marker = " (active)" if frame.is_highlighted else ""
+            loc = model.format_frame_location(frame, include_file=multi_file)
             if frame.locals:
                 vars_text = "; ".join(
                     _describe_var(v, include_types=include_types)
                     for v in frame.locals
                 )
-                line_text = (
-                    f"{frame.method_name}:{frame.line}{marker}: {vars_text}"
-                )
+                line_text = f"{loc}{marker}: {vars_text}"
             else:
-                line_text = f"{frame.method_name}:{frame.line}{marker}: (empty)"
+                line_text = f"{loc}{marker}: (empty)"
             frame_items.append(_sanitize_xml_text(line_text))
         sections.append(
             DescriptionSection(title="Call stack", items=tuple(frame_items))

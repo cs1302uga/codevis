@@ -11,8 +11,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Self
 
-from pycodevis import errors
-from pycodevis.tracing import _cache, _env, _provision, _runner
+from pycodevis import errors, model
+from pycodevis.tracing import _cache, _env, _provision, _runner, _sources
 
 
 @dataclass(frozen=True)
@@ -20,10 +20,13 @@ class BatchTraceJob:
     """Configuration for one modern-format job sent to ``BatchTracerClient``.
 
     Attributes:
-        source: Java source text to compile and trace.
+        source: Java source string, single ``Path``, filename-to-source
+            ``Mapping[str, str]``, or non-empty ``Sequence[Path]`` (snapshotted
+            to an immutable ``str`` at construction).
         id: Optional request identifier; auto-generated when empty.
         stdin: Guest standard input text.
-        breakpoints: Optional breakpoint line numbers.
+        breakpoints: Optional breakpoint specs (``int`` or ``str``; normalized
+            to canonical strings at construction).
         all_breakpoints: Capture every reached breakpoint chronologically.
         accumulate_breakpoints: Accumulate repeated hits per breakpoint line.
         class_path: Optional classpath entries forwarded per job.
@@ -37,10 +40,10 @@ class BatchTraceJob:
         inspection: Tracer inspection policy (``"TRUSTED"`` or ``"FIELDS"``).
     """
 
-    source: str
+    source: _sources.JavaSource
     id: str = ""
     stdin: str = ""
-    breakpoints: tuple[int, ...] | None = None
+    breakpoints: tuple[model.BreakpointLike, ...] | None = None
     all_breakpoints: bool = True
     accumulate_breakpoints: bool = False
     class_path: tuple[str, ...] = ()
@@ -52,6 +55,20 @@ class BatchTraceJob:
     max_snapshots: int = 1000
     inspection: Literal["TRUSTED", "FIELDS"] = "TRUSTED"
 
+    def __post_init__(self) -> None:
+        """Snapshot ``source`` and normalize ``breakpoints`` for immutability."""
+        object.__setattr__(
+            self,
+            "source",
+            _sources.coerce_java_source(self.source),
+        )
+        if self.breakpoints is not None:
+            object.__setattr__(
+                self,
+                "breakpoints",
+                model.normalize_breakpoints(self.breakpoints),
+            )
+
     def to_request_dict(self, request_id: str) -> dict[str, Any]:
         """Serialize this job into a ``code-tracer batch-trace`` JSON request.
 
@@ -62,6 +79,7 @@ class BatchTraceJob:
             JSON-serializable request dictionary.
         """
         timeout_ms = _runner.validate_timeout_secs(self.timeout_secs)
+        assert isinstance(self.source, str)
         req: dict[str, Any] = {
             "id": request_id,
             "source": self.source,
@@ -140,7 +158,11 @@ class BatchTracerClient:
         self._stderr_lines: list[str] = []
         self._pending: dict[
             str,
-            tuple[concurrent.futures.Future[dict[str, Any]], str | None],
+            tuple[
+                concurrent.futures.Future[dict[str, Any]],
+                str | None,
+                tuple[str, ...] | None,
+            ],
         ] = {}
         self._closed = False
         atexit.register(self.close)
@@ -259,7 +281,7 @@ class BatchTracerClient:
                     stderr_snapshot = "\n".join(self._stderr_lines)
                 if entry is None:
                     continue
-                future, cache_key = entry
+                future, cache_key, requested_bps = entry
                 if future.done():
                     continue
                 result = msg.get("result")
@@ -299,6 +321,28 @@ class BatchTracerClient:
                         )
                     )
                     continue
+                if (
+                    requested_bps
+                    and isinstance(trace_obj.get("steps"), list)
+                    and len(trace_obj["steps"]) == 0
+                ):
+                    raw_sources = trace_obj.get("sources")
+                    avail = ""
+                    if isinstance(raw_sources, dict) and raw_sources:
+                        avail = f" (available sources: {sorted(raw_sources)})"
+                    future.set_exception(
+                        errors.TraceError(
+                            f"No execution steps matched breakpoints "
+                            f"{list(requested_bps)}{avail}.",
+                            stdout=str(result.get("stdout", "")),
+                            stderr=str(
+                                result.get("stderr", "") or stderr_snapshot
+                            ),
+                            batch_result=result,
+                            partial_trace=trace_obj,
+                        )
+                    )
+                    continue
                 if self._cache is not None and cache_key is not None:
                     self._cache.put(cache_key, trace_obj)
                 future.set_result(trace_obj)
@@ -315,7 +359,7 @@ class BatchTracerClient:
             stderr_snapshot = "\n".join(self._stderr_lines)
             orphans = list(self._pending.items())
             self._pending.clear()
-        for req_id, (future, _cache_key) in orphans:
+        for req_id, (future, _cache_key, _bps) in orphans:
             if not future.done():
                 future.set_exception(
                     errors.TraceError(
@@ -334,7 +378,7 @@ class BatchTracerClient:
             self._pending.clear()
         if proc is not None:
             _env.terminate_process_tree(proc)
-        for req_id, (future, _cache_key) in orphans:
+        for req_id, (future, _cache_key, _bps) in orphans:
             if not future.done():
                 future.set_exception(
                     errors.TraceError(
@@ -361,13 +405,19 @@ class BatchTracerClient:
             RuntimeError: If the client has been closed.
         """
         _runner.validate_timeout_secs(job.timeout_secs)
+        assert isinstance(job.source, str)
+        normalized_bps = (
+            tuple(str(b) for b in job.breakpoints)
+            if job.breakpoints is not None
+            else None
+        )
         tc = self._resolved_toolchain()
         cache_key: str | None = None
         if self._cache is not None:
             cache_key = _cache.build_trace_cache_key(
                 source=job.source,
                 toolchain=tc,
-                breakpoints=job.breakpoints,
+                breakpoints=normalized_bps,
                 all_breakpoints=job.all_breakpoints,
                 accumulate_breakpoints=job.accumulate_breakpoints,
                 class_path=job.class_path,
@@ -398,7 +448,7 @@ class BatchTracerClient:
             future: concurrent.futures.Future[dict[str, Any]] = (
                 concurrent.futures.Future()
             )
-            self._pending[req_id] = (future, cache_key)
+            self._pending[req_id] = (future, cache_key, normalized_bps)
 
         payload = json.dumps(job.to_request_dict(req_id)) + "\n"
         try:
@@ -470,7 +520,7 @@ class BatchTracerClient:
                     proc.stdin.close()
             _env.terminate_process_tree(proc)
 
-        for req_id, (future, _cache_key) in orphans:
+        for req_id, (future, _cache_key, _bps) in orphans:
             if not future.done():
                 future.set_exception(
                     errors.TraceError(

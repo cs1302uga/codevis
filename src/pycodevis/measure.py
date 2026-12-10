@@ -1382,8 +1382,9 @@ def measure_steps(
                     engine=engine,
                 )
             )
+        multi_file = model.step_has_multiple_files(step)
         for frame in step.call_stack:
-            header = f"{frame.method_name}:{frame.line}"
+            header = model.format_frame_location(frame, include_file=multi_file)
             stack_boxes.append(
                 _measure_var_table_box(
                     box_id=f"frame:{frame.call_id}",
