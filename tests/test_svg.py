@@ -297,3 +297,36 @@ def test_routed_scene_theme_swap_reuses_layout_and_rejects_typo_mismatch() -> (
     )
     with pytest.raises(errors.ValidationError):
         pipeline.render_scene_step(scene, 0, theme=bad_theme)
+
+
+def test_same_theme_different_color_modes_emit_disjoint_css_selectors() -> None:
+    """Light, dark, auto, and adaptive SVGs of one theme never collide in CSS."""
+    trace = _load_fixture("modern_person_087ff44.json")
+    scene = pipeline.build_routed_scene(trace.steps[-1:])
+
+    s_light = pipeline.render_scene_step(
+        scene, 0, theme="default", options=svg.SvgOptions(color_mode="light")
+    )
+    s_dark = pipeline.render_scene_step(
+        scene, 0, theme="default", options=svg.SvgOptions(color_mode="dark")
+    )
+    s_auto = pipeline.render_scene_step(
+        scene, 0, theme="default", options=svg.SvgOptions(color_mode="auto")
+    )
+    s_adapt = pipeline.render_scene_step(
+        scene, 0, theme="default", options=svg.SvgOptions(color_mode="adaptive")
+    )
+
+    assert (
+        '[data-codevis-palette="default"][data-codevis-theme="light"]'
+        in s_light
+    )
+    assert (
+        '[data-codevis-palette="default"][data-codevis-theme="dark"]' in s_dark
+    )
+    assert (
+        '[data-codevis-palette="default"][data-codevis-theme="auto"]' in s_auto
+    )
+    assert (
+        '[data-codevis-palette="default"]:not([data-codevis-theme])' in s_adapt
+    )

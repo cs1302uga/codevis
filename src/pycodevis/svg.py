@@ -359,7 +359,12 @@ def _build_theme_css(
         CSS stylesheet text scoped strictly to ``data-codevis-palette``.
     """
     pal = _css_escape_attr_value(theme.name)
-    sel = f'svg[data-codevis-palette="{pal}"]'
+    mode_sel = (
+        ":not([data-codevis-theme])"
+        if color_mode == "adaptive"
+        else f'[data-codevis-theme="{color_mode}"]'
+    )
+    sel = f'svg[data-codevis-palette="{pal}"]{mode_sel}'
     light_vars = _css_vars_block(theme.light)
     dark_vars = _css_vars_block(theme.dark)
 
