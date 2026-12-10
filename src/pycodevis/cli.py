@@ -228,6 +228,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Registered connector router name (default: orthogonal).",
     )
     p_render.add_argument(
+        "--no-join-arrows",
+        action="store_true",
+        help=(
+            "Disable same-side arrow joining for built-in orthogonal and "
+            "curved routers."
+        ),
+    )
+    p_render.add_argument(
         "--theme",
         default="default",
         help="Registered theme name (default: default).",
@@ -568,6 +576,13 @@ def _handle_render(args: argparse.Namespace) -> int:
         if args.strip_type_prefixes is not None
         else ("java.lang.",)
     )
+    router_spec: str | routing.RoutingAlgorithm = args.router
+    if args.no_join_arrows:
+        if args.router == "orthogonal":
+            router_spec = routing.OrthogonalRouter(join_arrows=False)
+        elif args.router == "curved":
+            router_spec = routing.CurvedRouter(join_arrows=False)
+
     render_cfg = pipeline.RenderConfig(
         model_options=model.ModelOptions(
             string_style=args.string_style,
@@ -589,7 +604,7 @@ def _handle_render(args: argparse.Namespace) -> int:
             lang=args.lang,
         ),
         layout=args.layout,
-        router=args.router,
+        router=router_spec,
         theme=args.theme,
     )
 
