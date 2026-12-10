@@ -11,7 +11,6 @@ from pycodevis import layout, measure
 from pycodevis.routing import _base, _geometry
 
 BEND_PENALTY = 18.0
-SHAFT_PENALTY = 48.0
 DIFF_TARGET_SHAFT_PENALTY = 400.0
 CROSSING_PENALTY = 120.0
 MAX_ASTAR_EXPANSIONS = 10_000
@@ -731,6 +730,13 @@ class _LocalGridCache:
         self._diag_bounds = diag_bounds
         self._stats = stats
         self._base_cache: dict[tuple[int, ...], _BaseGrid] = {}
+        self._raw_base: _BaseGrid | None = None
+
+    def raw_base_grid(self) -> _BaseGrid:
+        """Return lazily cached unpadded-obstacle base grid for fallbacks."""
+        if self._raw_base is None:
+            self._raw_base = _rasterize_base_grid(self._raw, self._diag_bounds)
+        return self._raw_base
 
     def obstacles_for(
         self,
@@ -1645,35 +1651,196 @@ def solve_orthogonal_astar(
     return None
 
 
+def _exterior_perimeter_paths(
+    esc_side: str,
+    esc_pt: measure.Point,
+    ent_side: str,
+    ent_pt: measure.Point,
+    left_x: float,
+    top_y: float,
+    right_x: float,
+    bottom_y: float,
+) -> list[tuple[measure.Point, ...]]:
+    """Return 1 or 2 orthogonal corner sequences connecting two perimeter points."""
+    if esc_side == ent_side:
+        return [(esc_pt, ent_pt)]
+    corners = {
+        "TL": measure.Point(left_x, top_y),
+        "TR": measure.Point(right_x, top_y),
+        "BR": measure.Point(right_x, bottom_y),
+        "BL": measure.Point(left_x, bottom_y),
+    }
+    adj: dict[tuple[str, str], tuple[str, ...]] = {
+        ("R", "B"): ("BR",),
+        ("B", "R"): ("BR",),
+        ("R", "T"): ("TR",),
+        ("T", "R"): ("TR",),
+        ("L", "B"): ("BL",),
+        ("B", "L"): ("BL",),
+        ("L", "T"): ("TL",),
+        ("T", "L"): ("TL",),
+    }
+    pair = (esc_side, ent_side)
+    if pair in adj:
+        return [(esc_pt, *(corners[k] for k in adj[pair]), ent_pt)]
+    # Opposite sides: try both clockwise and counter-clockwise around perimeter.
+    if pair == ("R", "L"):
+        return [
+            (esc_pt, corners["BR"], corners["BL"], ent_pt),
+            (esc_pt, corners["TR"], corners["TL"], ent_pt),
+        ]
+    if pair == ("L", "R"):
+        return [
+            (esc_pt, corners["BL"], corners["BR"], ent_pt),
+            (esc_pt, corners["TL"], corners["TR"], ent_pt),
+        ]
+    if pair == ("T", "B"):
+        return [
+            (esc_pt, corners["TR"], corners["BR"], ent_pt),
+            (esc_pt, corners["TL"], corners["BL"], ent_pt),
+        ]
+    return [
+        (esc_pt, corners["BR"], corners["TR"], ent_pt),
+        (esc_pt, corners["BL"], corners["TL"], ent_pt),
+    ]
+
+
+def _reverses_into_tip(
+    pts: Sequence[measure.Point],
+    tip_pt: measure.Point | None,
+) -> bool:
+    """Return whether ``pts`` ends with a 180-degree reversal into ``tip_pt``."""
+    if tip_pt is None or len(pts) < 2:
+        return False
+    prev_pt, end_pt = pts[-2], pts[-1]
+    dx1 = end_pt.x - prev_pt.x
+    dy1 = end_pt.y - prev_pt.y
+    dx2 = tip_pt.x - end_pt.x
+    dy2 = tip_pt.y - end_pt.y
+    return dx1 * dx2 + dy1 * dy2 < -1e-6
+
+
 def _exterior_lane_fallback(
     stub_pt: measure.Point,
     approach_pt: measure.Point,
     diagram_bounds: measure.Rect,
     lane_index: int,
+    *,
+    obstacles: Sequence[measure.Rect] = (),
+    tip_pt: measure.Point | None = None,
+    raw_base: _BaseGrid | None = None,
 ) -> tuple[measure.Point, ...]:
-    """Route around the exterior bottom/right perimeter on a dedicated lane.
+    """Route around the exterior perimeter on a dedicated obstacle-safe lane.
 
     Args:
         stub_pt: Source exit coordinate.
         approach_pt: Target approach coordinate.
         diagram_bounds: Global bounding box of all diagram boxes.
         lane_index: Dedicated fallback lane index (0, 1, 2, ...).
+        obstacles: Optional unpadded obstacle rectangles to avoid on exit and
+            entry legs.
+        tip_pt: Optional arrowhead tip used to prevent 180-degree reversals at
+            ``approach_pt``.
+        raw_base: Optional pre-rasterized unpadded base grid for boxed-in
+            obstacle-only A* fallback.
 
     Returns:
-        Simplified exterior orthogonal polyline from ``stub_pt`` to
+        Simplified obstacle-safe orthogonal polyline from ``stub_pt`` to
         ``approach_pt``.
     """
     stride = _geometry.SHAFT_CLEARANCE + _geometry.STROKE_WIDTH
     offset = _geometry.EXTERIOR_MARGIN + lane_index * stride
+    left_x = diagram_bounds.left - offset
     right_x = diagram_bounds.right + offset
+    top_y = diagram_bounds.top - offset
     bottom_y = diagram_bounds.bottom + offset
-    return _geometry.simplify_polyline((
+    default_path = _geometry.simplify_polyline((
         stub_pt,
         measure.Point(right_x, stub_pt.y),
         measure.Point(right_x, bottom_y),
         measure.Point(approach_pt.x, bottom_y),
         approach_pt,
     ))
+    if not obstacles:
+        return default_path
+
+    def _is_clear(pts: Sequence[measure.Point]) -> bool:
+        return not any(
+            _segment_hits_any(pts[i], pts[i + 1], obstacles)
+            for i in range(len(pts) - 1)
+        )
+
+    if _is_clear(default_path) and not _reverses_into_tip(default_path, tip_pt):
+        return default_path
+
+    escapes: list[tuple[str, measure.Point]] = [
+        (side, pt)
+        for side, pt in (
+            ("R", measure.Point(right_x, stub_pt.y)),
+            ("B", measure.Point(stub_pt.x, bottom_y)),
+            ("T", measure.Point(stub_pt.x, top_y)),
+            ("L", measure.Point(left_x, stub_pt.y)),
+        )
+        if not _segment_hits_any(stub_pt, pt, obstacles)
+    ]
+    entries: list[tuple[str, measure.Point]] = [
+        (side, pt)
+        for side, pt in (
+            ("B", measure.Point(approach_pt.x, bottom_y)),
+            ("T", measure.Point(approach_pt.x, top_y)),
+            ("R", measure.Point(right_x, approach_pt.y)),
+            ("L", measure.Point(left_x, approach_pt.y)),
+        )
+        if not _segment_hits_any(pt, approach_pt, obstacles)
+    ]
+
+    best_path: tuple[measure.Point, ...] | None = None
+    best_len = math.inf
+    for esc_side, esc_pt in escapes:
+        for ent_side, ent_pt in entries:
+            for perim in _exterior_perimeter_paths(
+                esc_side,
+                esc_pt,
+                ent_side,
+                ent_pt,
+                left_x,
+                top_y,
+                right_x,
+                bottom_y,
+            ):
+                cand = _geometry.simplify_polyline((
+                    stub_pt,
+                    *perim,
+                    approach_pt,
+                ))
+                if _reverses_into_tip(cand, tip_pt):
+                    continue
+                if not _is_clear(cand):
+                    continue
+                cand_len = _polyline_length(cand)
+                if cand_len < best_len:
+                    best_len = cand_len
+                    best_path = cand
+    if best_path is not None:
+        return best_path
+
+    # Boxed-in fallback: run unpadded obstacle-only A* (zero shaft/crossing
+    # penalties so Manhattan heuristic guides search cleanly around obstacles).
+    base = (
+        raw_base
+        if raw_base is not None
+        else _rasterize_base_grid(tuple(obstacles), diagram_bounds)
+    )
+    spliced = _splice_endpoints(base, stub_pt, approach_pt)
+    astar_path = _solve_orthogonal_astar_fast(
+        spliced,
+        shaft_penalty=0.0,
+        crossing_penalty=0.0,
+        seg_index=None,
+    )
+    if astar_path is not None and not _reverses_into_tip(astar_path, tip_pt):
+        return astar_path
+    return default_path
 
 
 def _expanded_obstacles_for(
@@ -1704,17 +1871,43 @@ def _expanded_obstacles_for(
     return out
 
 
+def _stub_step_clear(
+    start_x: float,
+    cand_x: float,
+    y: float,
+    obstacles: Sequence[measure.Rect],
+) -> bool:
+    """Return whether horizontal stub ``start_x -> cand_x`` stays clear of boxes."""
+    if not obstacles:
+        return True
+    lo = min(start_x, cand_x)
+    hi = max(start_x, cand_x)
+    for obs in obstacles:
+        if (
+            obs.top - 0.5 <= y <= obs.bottom + 0.5
+            and hi >= obs.left - 1.0
+            and lo <= obs.right + 1.0
+        ):
+            return False
+    return True
+
+
 def _clear_stub_x(
     stub: measure.Point,
     target_id: str,
     existing: Sequence[_RoutedSegmentRecord],
+    obstacles: Sequence[measure.Rect] = (),
 ) -> measure.Point:
     """Stagger ``stub.x`` outward if another target occupies that vertical line.
+
+    Stops advancing if the next stagger step would enter or pass within
+    ``1.0 px`` of any obstacle rectangle in ``obstacles``.
 
     Args:
         stub: Initial source exit coordinate.
         target_id: Destination heap box ID.
         existing: Previously committed shaft segments.
+        obstacles: Optional third-party box rectangles the stub must not enter.
 
     Returns:
         Cleared exit stub coordinate.
@@ -1736,7 +1929,10 @@ def _clear_stub_x(
                     break
         if not conflict:
             break
-        cur_x += BUS_SPLIT_STEP
+        next_x = cur_x + BUS_SPLIT_STEP
+        if not _stub_step_clear(stub.x, next_x, stub.y, obstacles):
+            break
+        cur_x = next_x
     return measure.Point(cur_x, stub.y)
 
 
@@ -2212,8 +2408,14 @@ class OrthogonalRouter:
             for m in plan.members:
                 meta = port_meta[m.id]
                 dot = meta.dot
+                non_owner_obs = [
+                    pb.bounds for pb in all_boxes if pb.box.id != m.owner_id
+                ]
                 stub = _clear_stub_x(
-                    meta.stub, plan.target_id, seg_index.records
+                    meta.stub,
+                    plan.target_id,
+                    seg_index.records,
+                    obstacles=non_owner_obs,
                 )
                 obs_other = [
                     pb.bounds
@@ -2407,8 +2609,14 @@ class OrthogonalRouter:
                 continue
             meta = port_meta[port.id]
             dot = meta.dot
+            non_owner_obs = [
+                pb.bounds for pb in all_boxes if pb.box.id != port.owner_id
+            ]
             stub_pt = _clear_stub_x(
-                meta.stub, port.target_id, seg_index.records
+                meta.stub,
+                port.target_id,
+                seg_index.records,
+                obstacles=non_owner_obs,
             )
             approach_pt, tip_pt = port_arrival[port.id]
             unexp_key, exp_obs = grid_cache.obstacles_for(stub_pt, approach_pt)
@@ -2446,6 +2654,9 @@ class OrthogonalRouter:
                     approach_pt,
                     diag_bounds,
                     fallback_lane,
+                    obstacles=raw_obstacles,
+                    tip_pt=tip_pt,
+                    raw_base=grid_cache.raw_base_grid(),
                 )
                 fallback_lane += 1
                 if _stats is not None:

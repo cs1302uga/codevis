@@ -456,18 +456,13 @@ def test_synthetic_topologies_invariants_and_complexity_ceilings(
     )
 
     # Hard geometric & SVG invariants (H1, H2, H3, H5, H6, H8, H9).
-    # T4 intentionally saturates _clear_stub_x (10 + 6*8 = 58px > HEAP_COLUMN_GAP_X=56),
-    # which in pre-existing production code places 2 stubs inside heap col 0
-    # (and triggers exterior fallback on 6 edges); Phase 1 preserves this
-    # bit-identically per Q1/Q5.
-    if topo_name != "T4":
-        assert rep.h1_box_hits == 0
-        assert stats.exterior_fallback_count == 0
+    assert rep.h1_box_hits == 0
     assert rep.h2_curve_clips == 0
     assert rep.h3_approach_violations == 0
     assert rep.h5_trunk_violations == 0
     assert rep.h6_bounds_violations == 0
     assert rep.h8_svg_violations == 0
+    assert stats.exterior_fallback_count == 0
 
     # Deterministic complexity ceilings (no wall-clock flakiness)
     assert stats.bvg_base_builds == stats.distinct_unexpanded_keys
@@ -559,3 +554,94 @@ def test_singleton_concurrent_thread_safety() -> None:
 
     for i, got in enumerate(results):
         assert got == expected[i % 4]
+
+
+# ---------------------------------------------------------------------------
+# 5. Q5 Hardening: obstacle-safe exterior fallback, _clear_stub_x, dead const
+# ---------------------------------------------------------------------------
+
+
+def test_dead_shaft_penalty_constant_removed() -> None:
+    """Verify unused SHAFT_PENALTY constant is no longer defined."""
+    assert not hasattr(_orthogonal, "SHAFT_PENALTY")
+
+
+def test_clear_stub_x_stops_before_entering_obstacle() -> None:
+    """_clear_stub_x must never advance into or across a third-party box."""
+    stub = measure.Point(100.0, 50.0)
+    # 6 vertical segments from another target occupying x = 100..140
+    existing = [
+        _orthogonal._RoutedSegmentRecord(
+            p1=measure.Point(100.0 + k * 8.0, 10.0),
+            p2=measure.Point(100.0 + k * 8.0, 120.0),
+            target_id="heap:other",
+            target_tip=measure.Point(200.0, 50.0),
+        )
+        for k in range(6)
+    ]
+    # Adjacent heap box starts at x = 122.0, y = 30..80
+    obstacles = (measure.Rect(122.0, 30.0, 80.0, 50.0),)
+    cleared = _orthogonal._clear_stub_x(
+        stub, "heap:target", existing, obstacles=obstacles
+    )
+    # Must stop strictly before obstacles[0].left - 1.0 (= 121.0)
+    assert cleared.x <= 121.0
+    assert not _geometry.point_in_rect(cleared, obstacles[0], eps=0.0)
+    assert not _geometry.segment_intersects_rect(
+        stub, cleared, obstacles[0], eps=0.0
+    )
+
+
+def test_exterior_lane_fallback_avoids_obstacles_and_hairpins() -> None:
+    """Exterior fallback avoids obstacles on exit/rise legs and boxed-in starts."""
+    bounds = measure.Rect(0.0, 0.0, 300.0, 200.0)
+
+    def _assert_clear_and_no_hairpin(
+        path: tuple[measure.Point, ...],
+        obstacles: tuple[measure.Rect, ...],
+        tip_pt: measure.Point,
+    ) -> None:
+        assert len(path) >= 2
+        for i in range(len(path) - 1):
+            a, b = path[i], path[i + 1]
+            for obs in obstacles:
+                assert not _geometry.segment_intersects_rect(
+                    a, b, obs, eps=0.25
+                )
+        assert not _orthogonal._reverses_into_tip(path, tip_pt)
+
+    # Case 1: Box blocks the right exit leg and another blocks the bottom rise.
+    obs_legs = (
+        measure.Rect(120.0, 40.0, 60.0, 40.0),  # blocks right ray from (60, 60)
+        measure.Rect(
+            180.0, 130.0, 60.0, 50.0
+        ),  # blocks bottom ray to (210, 100)
+    )
+    tip1 = measure.Point(222.0, 100.0)
+    p1 = _orthogonal._exterior_lane_fallback(
+        measure.Point(60.0, 60.0),
+        measure.Point(210.0, 100.0),
+        bounds,
+        0,
+        obstacles=obs_legs,
+        tip_pt=tip1,
+    )
+    _assert_clear_and_no_hairpin(p1, obs_legs, tip1)
+
+    # Case 2: Stub boxed in on all 4 cardinal rays with an open dogleg gap.
+    obs_boxed = (
+        measure.Rect(110.0, 30.0, 30.0, 80.0),  # right wall
+        measure.Rect(10.0, 30.0, 30.0, 80.0),  # left wall
+        measure.Rect(45.0, 10.0, 60.0, 20.0),  # top wall (5px gap on sides)
+        measure.Rect(45.0, 110.0, 60.0, 20.0),  # bottom wall (5px gap on sides)
+    )
+    tip2 = measure.Point(262.0, 70.0)
+    p2 = _orthogonal._exterior_lane_fallback(
+        measure.Point(75.0, 70.0),
+        measure.Point(250.0, 70.0),
+        bounds,
+        0,
+        obstacles=obs_boxed,
+        tip_pt=tip2,
+    )
+    _assert_clear_and_no_hairpin(p2, obs_boxed, tip2)
