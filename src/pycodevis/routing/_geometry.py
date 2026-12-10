@@ -226,15 +226,39 @@ def segment_intersects_rect(
     Returns:
         ``True`` if the segment passes through ``rect``'s interior.
     """
-    left = rect.left + eps
-    right = rect.right - eps
-    top = rect.top + eps
-    bottom = rect.bottom - eps
+    left = rect.x + eps
+    right = rect.x + rect.width - eps
+    top = rect.y + eps
+    bottom = rect.y + rect.height - eps
     if left >= right or top >= bottom:
         return False
 
     dx = p2.x - p1.x
     dy = p2.y - p1.y
+    adx = abs(dx)
+    ady = abs(dy)
+    # Guard band around boundaries so ULP-borderline cases execute exact
+    # Liang-Barsky division semantics identically to the general path.
+    guard = 1e-9
+    if ady < 1e-12:
+        if adx < 1e-12:
+            return left <= p1.x <= right and top <= p1.y <= bottom
+        if p1.y < top or p1.y > bottom:
+            return False
+        lo_x, hi_x = (p1.x, p2.x) if dx > 0.0 else (p2.x, p1.x)
+        if hi_x < left - guard or lo_x > right + guard:
+            return False
+        if hi_x > left + guard and lo_x < right - guard:
+            return True
+    elif adx < 1e-12:
+        if p1.x < left or p1.x > right:
+            return False
+        lo_y, hi_y = (p1.y, p2.y) if dy > 0.0 else (p2.y, p1.y)
+        if hi_y < top - guard or lo_y > bottom + guard:
+            return False
+        if hi_y > top + guard and lo_y < bottom - guard:
+            return True
+
     t0 = 0.0
     t1 = 1.0
 
@@ -277,8 +301,8 @@ def point_in_rect(
         ``True`` if ``pt`` is inside ``rect``.
     """
     return (
-        rect.left + eps < pt.x < rect.right - eps
-        and rect.top + eps < pt.y < rect.bottom - eps
+        rect.x + eps < pt.x < rect.x + rect.width - eps
+        and rect.y + eps < pt.y < rect.y + rect.height - eps
     )
 
 
@@ -308,6 +332,19 @@ def point_to_segment_distance(
     return math.hypot(pt.x - proj_x, pt.y - proj_y)
 
 
+def _orient(p: measure.Point, q: measure.Point, r: measure.Point) -> float:
+    """Return 2D cross product orientation of ordered triple ``(p, q, r)``."""
+    return (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x)
+
+
+def _on_seg(p: measure.Point, q: measure.Point, r: measure.Point) -> bool:
+    """Return whether collinear point ``q`` lies within segment ``p->r``."""
+    return (
+        min(p.x, r.x) - 1e-9 <= q.x <= max(p.x, r.x) + 1e-9
+        and min(p.y, r.y) - 1e-9 <= q.y <= max(p.y, r.y) + 1e-9
+    )
+
+
 def _segments_intersect(
     a1: measure.Point,
     a2: measure.Point,
@@ -315,16 +352,6 @@ def _segments_intersect(
     b2: measure.Point,
 ) -> bool:
     """Return whether two closed 2D segments intersect."""
-
-    def _orient(p: measure.Point, q: measure.Point, r: measure.Point) -> float:
-        return (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x)
-
-    def _on_seg(p: measure.Point, q: measure.Point, r: measure.Point) -> bool:
-        return (
-            min(p.x, r.x) - 1e-9 <= q.x <= max(p.x, r.x) + 1e-9
-            and min(p.y, r.y) - 1e-9 <= q.y <= max(p.y, r.y) + 1e-9
-        )
-
     o1 = _orient(a1, a2, b1)
     o2 = _orient(a1, a2, b2)
     o3 = _orient(b1, b2, a1)
@@ -393,6 +420,16 @@ def segments_are_near_parallel(
     """
     ax, ay = a2.x - a1.x, a2.y - a1.y
     bx, by = b2.x - b1.x, b2.y - b1.y
+    a_h = not ay
+    a_v = not ax
+    b_h = not by
+    b_v = not bx
+    if (a_h or a_v) and (b_h or b_v) and 0.0 < max_angle_rad <= math.pi / 2.0:
+        la = abs(ax) if a_h else abs(ay)
+        lb = abs(bx) if b_h else abs(by)
+        if la < 1e-6 or lb < 1e-6:
+            return False
+        return (a_h and b_h) or (a_v and b_v)
     la = math.hypot(ax, ay)
     lb = math.hypot(bx, by)
     if la < 1e-6 or lb < 1e-6:

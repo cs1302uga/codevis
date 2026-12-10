@@ -1,5 +1,6 @@
 """Orthogonal visibility-graph A* connector router with snapped merge buses."""
 
+import bisect
 import heapq
 import itertools
 import math
@@ -21,6 +22,1024 @@ BUS_SPLIT_STEP = 8.0
 MIN_PERP_STEM = 12.0
 ELBOW_RADIUS = 8.0
 ARROW_RETRACT = _geometry.ARROW_LENGTH * 0.55
+
+
+@dataclass
+class _RouteStats:
+    """Optional zero-overhead diagnostics collected during ``route()``."""
+
+    bvg_base_builds: int = 0
+    bvg_spliced_calls: int = 0
+    distinct_unexpanded_keys: int = 0
+    astar_calls: int = 0
+    astar_pops_unique: int = 0
+    astar_stale_pops_skipped: int = 0
+    astar_neighbor_evals: int = 0
+    astar_edge_pen_queries: int = 0
+    astar_unique_dir_edges: int = 0
+    astar_cap_hits: int = 0
+    exterior_fallback_count: int = 0
+    fast_hits: int = 0
+    fast_misses: int = 0
+
+    def as_dict(self) -> dict[str, int]:
+        """Return counters as a plain dictionary."""
+        return {
+            "bvg_base_builds": self.bvg_base_builds,
+            "bvg_spliced_calls": self.bvg_spliced_calls,
+            "distinct_unexpanded_keys": self.distinct_unexpanded_keys,
+            "astar_calls": self.astar_calls,
+            "astar_pops_unique": self.astar_pops_unique,
+            "astar_stale_pops_skipped": self.astar_stale_pops_skipped,
+            "astar_neighbor_evals": self.astar_neighbor_evals,
+            "astar_edge_pen_queries": self.astar_edge_pen_queries,
+            "astar_unique_dir_edges": self.astar_unique_dir_edges,
+            "astar_cap_hits": self.astar_cap_hits,
+            "exterior_fallback_count": self.exterior_fallback_count,
+            "fast_hits": self.fast_hits,
+            "fast_misses": self.fast_misses,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class _AxisSeg:
+    """Normalized axis-aligned committed segment indexed in ``_SegmentIndex``."""
+
+    lo: float
+    hi: float
+    fixed: float
+    target_id: str
+    rec_alias_ok: bool
+    rec: _RoutedSegmentRecord
+
+
+class _SegmentIndex:
+    """Per-``route()`` spatial index over committed shaft segments.
+
+    Partitions exact horizontal (``p1.y == p2.y``) and exact vertical
+    (``p1.x == p2.x``) segments into ``6.0 px`` coordinate buckets while
+    routing any non-axis-aligned segments through ``diag_segs``. Every distance
+    query uses a conservative ``1e-6`` guard band around routing thresholds,
+    falling back to ``_geometry.segment_to_segment_distance`` near boundaries
+    for 100% ULP parity.
+    """
+
+    def __init__(self) -> None:
+        self.records: list[_RoutedSegmentRecord] = []
+        self._bin_size: float = _geometry.SHAFT_CLEARANCE
+        self._h_buckets: dict[int, list[_AxisSeg]] = {}
+        self._v_buckets: dict[int, list[_AxisSeg]] = {}
+        self._h_keys: list[int] = []
+        self._v_keys: list[int] = []
+        self._diag_segs: list[_RoutedSegmentRecord] = []
+
+    def __bool__(self) -> bool:
+        return bool(self.records)
+
+    def add(self, rec: _RoutedSegmentRecord) -> None:
+        """Append ``rec`` and index it into its exact orientation bucket."""
+        self.records.append(rec)
+        p1, p2 = rec.p1, rec.p2
+        bin_size = self._bin_size
+        alias_ok = (
+            math.hypot(p2.x - rec.target_tip.x, p2.y - rec.target_tip.y)
+            <= _geometry.ALIAS_CORRIDOR_PX
+        )
+        if p1.y == p2.y:
+            lo, hi = (p1.x, p2.x) if p1.x <= p2.x else (p2.x, p1.x)
+            b = math.floor(p1.y / bin_size)
+            bucket = self._h_buckets.get(b)
+            if bucket is None:
+                self._h_buckets[b] = [
+                    _AxisSeg(lo, hi, p1.y, rec.target_id, alias_ok, rec)
+                ]
+                bisect.insort(self._h_keys, b)
+            else:
+                bucket.append(
+                    _AxisSeg(lo, hi, p1.y, rec.target_id, alias_ok, rec)
+                )
+        elif p1.x == p2.x:
+            lo, hi = (p1.y, p2.y) if p1.y <= p2.y else (p2.y, p1.y)
+            b = math.floor(p1.x / bin_size)
+            bucket = self._v_buckets.get(b)
+            if bucket is None:
+                self._v_buckets[b] = [
+                    _AxisSeg(lo, hi, p1.x, rec.target_id, alias_ok, rec)
+                ]
+                bisect.insort(self._v_keys, b)
+            else:
+                bucket.append(
+                    _AxisSeg(lo, hi, p1.x, rec.target_id, alias_ok, rec)
+                )
+        else:
+            self._diag_segs.append(rec)
+
+    def has_shaft_conflict_hv(
+        self,
+        *,
+        is_h: bool,
+        fixed: float,
+        lo: float,
+        hi: float,
+        p1: measure.Point,
+        p2: measure.Point,
+        target_id: str,
+        target_tip: measure.Point,
+    ) -> bool:
+        """Return whether exact H/V segment ``p1->p2`` conflicts with shafts."""
+        if not self.records:
+            return False
+        if hi - lo < 1e-6:
+            return False
+        clearance = _geometry.SHAFT_CLEARANCE
+        clearance_sq = clearance * clearance
+        thresh = clearance - 1e-3
+        bin_size = self._bin_size
+        p2_alias_ok = (
+            math.hypot(p2.x - target_tip.x, p2.y - target_tip.y)
+            <= _geometry.ALIAS_CORRIDOR_PX
+        )
+        buckets = self._h_buckets if is_h else self._v_buckets
+        keys = self._h_keys if is_h else self._v_keys
+        b_lo = math.floor((fixed - clearance) / bin_size)
+        b_hi = math.floor((fixed + clearance) / bin_size) + 1
+        k_lo = bisect.bisect_left(keys, b_lo)
+        k_hi = bisect.bisect_left(keys, b_hi)
+        for k_idx in range(k_lo, k_hi):
+            for seg in buckets[keys[k_idx]]:
+                d_perp = abs(fixed - seg.fixed)
+                if d_perp > clearance:
+                    continue
+                d_para = (
+                    lo - seg.hi
+                    if lo > seg.hi
+                    else (seg.lo - hi if seg.lo > hi else 0.0)
+                )
+                if d_para > clearance:
+                    continue
+                if d_para * d_para + d_perp * d_perp > clearance_sq:
+                    continue
+                if seg.hi - seg.lo < 1e-6:
+                    continue
+                dist = math.hypot(d_para, d_perp)
+                if abs(dist - thresh) < 1e-6:
+                    dist = _geometry.segment_to_segment_distance(
+                        p1, p2, seg.rec.p1, seg.rec.p2
+                    )
+                if dist >= thresh:
+                    continue
+                if (
+                    seg.target_id == target_id
+                    and p2_alias_ok
+                    and seg.rec_alias_ok
+                ):
+                    continue
+                return True
+        if self._diag_segs:
+            return _segment_conflicts_with_shafts(
+                p1,
+                p2,
+                target_id=target_id,
+                target_tip=target_tip,
+                existing=self._diag_segs,
+            )
+        return False
+
+    def has_shaft_conflict(
+        self,
+        p1: measure.Point,
+        p2: measure.Point,
+        *,
+        target_id: str,
+        target_tip: measure.Point,
+    ) -> bool:
+        """Check parallel shaft clearance for any segment ``p1->p2``.
+
+        Returns:
+            ``True`` when ``p1->p2`` violates parallel shaft clearance.
+        """
+        if not self.records:
+            return False
+        if p1.y == p2.y:
+            lo, hi = (p1.x, p2.x) if p1.x <= p2.x else (p2.x, p1.x)
+            return self.has_shaft_conflict_hv(
+                is_h=True,
+                fixed=p1.y,
+                lo=lo,
+                hi=hi,
+                p1=p1,
+                p2=p2,
+                target_id=target_id,
+                target_tip=target_tip,
+            )
+        if p1.x == p2.x:
+            lo, hi = (p1.y, p2.y) if p1.y <= p2.y else (p2.y, p1.y)
+            return self.has_shaft_conflict_hv(
+                is_h=False,
+                fixed=p1.x,
+                lo=lo,
+                hi=hi,
+                p1=p1,
+                p2=p2,
+                target_id=target_id,
+                target_tip=target_tip,
+            )
+        return _segment_conflicts_with_shafts(
+            p1,
+            p2,
+            target_id=target_id,
+            target_tip=target_tip,
+            existing=self.records,
+        )
+
+    def count_crossings_hv(
+        self,
+        *,
+        is_h: bool,
+        fixed: float,
+        lo: float,
+        hi: float,
+        p1: measure.Point,
+        p2: measure.Point,
+        target_id: str,
+    ) -> int:
+        """Count different-target intersections for exact H/V ``p1->p2``.
+
+        Returns:
+            Number of intersecting different-target committed segments.
+        """
+        if not self.records:
+            return 0
+        count = 0
+        same_buckets = self._h_buckets if is_h else self._v_buckets
+        same_keys = self._h_keys if is_h else self._v_keys
+        cross_buckets = self._v_buckets if is_h else self._h_buckets
+        cross_keys = self._v_keys if is_h else self._h_keys
+        bin_size = self._bin_size
+
+        sb_lo = math.floor((fixed - 1e-3) / bin_size)
+        sb_hi = math.floor((fixed + 1e-3) / bin_size) + 1
+        sk_lo = bisect.bisect_left(same_keys, sb_lo)
+        sk_hi = bisect.bisect_left(same_keys, sb_hi)
+        for k_idx in range(sk_lo, sk_hi):
+            for seg in same_buckets[same_keys[k_idx]]:
+                if seg.target_id == target_id:
+                    continue
+                d_perp = abs(fixed - seg.fixed)
+                if d_perp > 2e-3:
+                    continue
+                d_para = (
+                    lo - seg.hi
+                    if lo > seg.hi
+                    else (seg.lo - hi if seg.lo > hi else 0.0)
+                )
+                if d_para > 2e-3:
+                    continue
+                dist = math.hypot(d_para, d_perp)
+                if abs(dist - 1e-3) < 1e-6:
+                    dist = _geometry.segment_to_segment_distance(
+                        p1, p2, seg.rec.p1, seg.rec.p2
+                    )
+                if dist < 1e-3:
+                    count += 1
+
+        cb_lo = math.floor((lo - 1e-3) / bin_size)
+        cb_hi = math.floor((hi + 1e-3) / bin_size) + 1
+        ck_lo = bisect.bisect_left(cross_keys, cb_lo)
+        ck_hi = bisect.bisect_left(cross_keys, cb_hi)
+        for k_idx in range(ck_lo, ck_hi):
+            for seg in cross_buckets[cross_keys[k_idx]]:
+                if seg.target_id == target_id:
+                    continue
+                d_along = (
+                    lo - seg.fixed
+                    if seg.fixed < lo
+                    else (seg.fixed - hi if seg.fixed > hi else 0.0)
+                )
+                if d_along > 2e-3:
+                    continue
+                d_cross = (
+                    seg.lo - fixed
+                    if fixed < seg.lo
+                    else (fixed - seg.hi if fixed > seg.hi else 0.0)
+                )
+                if d_cross > 2e-3:
+                    continue
+                dist = math.hypot(d_along, d_cross)
+                if abs(dist - 1e-3) < 1e-6:
+                    dist = _geometry.segment_to_segment_distance(
+                        p1, p2, seg.rec.p1, seg.rec.p2
+                    )
+                if dist < 1e-3:
+                    count += 1
+
+        if self._diag_segs:
+            count += _seg_crosses_diff_target(
+                p1, p2, self._diag_segs, target_id
+            )
+        return count
+
+    def count_diff_target_crossings(
+        self,
+        p1: measure.Point,
+        p2: measure.Point,
+        target_id: str,
+    ) -> int:
+        """Count different-target intersections for any segment ``p1->p2``.
+
+        Returns:
+            Number of intersecting different-target committed segments.
+        """
+        if not self.records:
+            return 0
+        if p1.y == p2.y:
+            lo, hi = (p1.x, p2.x) if p1.x <= p2.x else (p2.x, p1.x)
+            return self.count_crossings_hv(
+                is_h=True,
+                fixed=p1.y,
+                lo=lo,
+                hi=hi,
+                p1=p1,
+                p2=p2,
+                target_id=target_id,
+            )
+        if p1.x == p2.x:
+            lo, hi = (p1.y, p2.y) if p1.y <= p2.y else (p2.y, p1.y)
+            return self.count_crossings_hv(
+                is_h=False,
+                fixed=p1.x,
+                lo=lo,
+                hi=hi,
+                p1=p1,
+                p2=p2,
+                target_id=target_id,
+            )
+        return _seg_crosses_diff_target(p1, p2, self.records, target_id)
+
+
+@dataclass(frozen=True, slots=True)
+class _BaseGrid:
+    """Cached 2D difference-array visibility base grid for one obstacle set."""
+
+    xs: tuple[float, ...]
+    ys: tuple[float, ...]
+    x_to_idx: dict[float, int]
+    y_to_idx: dict[float, int]
+    obstacles: tuple[measure.Rect, ...]
+    obs_bounds_eps: tuple[tuple[float, float, float, float], ...]
+    blocked_node: bytearray
+    blocked_h: bytearray
+    blocked_v: bytearray
+
+
+@dataclass(frozen=True, slots=True)
+class _SplicedGrid:
+    """Flat-indexed visibility grid with exact unquantized start/goal spliced."""
+
+    xs: tuple[float, ...]
+    ys: tuple[float, ...]
+    gx: int
+    gy: int
+    blocked_node: bytearray
+    blocked_h: bytearray
+    blocked_v: bytearray
+    start_idx: int
+    goal_idx: int
+
+
+def _rasterize_base_grid(
+    obstacles: tuple[measure.Rect, ...],
+    diag_bounds: measure.Rect,
+) -> _BaseGrid:
+    """Build a 2D difference-array base visibility grid in O(B log G + Gx*Gy).
+
+    Returns:
+        Pre-rasterized ``_BaseGrid`` for ``obstacles``.
+    """
+    margin = _geometry.EXTERIOR_MARGIN
+    eps = 1e-6
+    xs_set: set[float] = {
+        _geometry.quantize_coord(diag_bounds.left - margin),
+        _geometry.quantize_coord(diag_bounds.right + margin),
+    }
+    ys_set: set[float] = {
+        _geometry.quantize_coord(diag_bounds.top - margin),
+        _geometry.quantize_coord(diag_bounds.bottom + margin),
+    }
+    obs_bounds_eps: list[tuple[float, float, float, float]] = []
+    for obs in obstacles:
+        ox0 = obs.x
+        ox1 = obs.x + obs.width
+        oy0 = obs.y
+        oy1 = obs.y + obs.height
+        xs_set.add(_geometry.quantize_coord(ox0))
+        xs_set.add(_geometry.quantize_coord(ox1))
+        ys_set.add(_geometry.quantize_coord(oy0))
+        ys_set.add(_geometry.quantize_coord(oy1))
+        le = ox0 + eps
+        re = ox1 - eps
+        te = oy0 + eps
+        be = oy1 - eps
+        if le < re and te < be:
+            obs_bounds_eps.append((le, re, te, be))
+
+    xs = tuple(sorted(xs_set))
+    ys = tuple(sorted(ys_set))
+    gx = len(xs)
+    gy = len(ys)
+
+    def _stamp_2d(
+        rows: int,
+        cols: int,
+        rects: list[tuple[int, int, int, int]],
+    ) -> bytearray:
+        if rows <= 0 or cols <= 0:
+            return bytearray()
+        stride = cols + 1
+        diff = [0] * ((rows + 1) * stride)
+        for r0, r1, c0, c1 in rects:
+            if r0 >= r1 or c0 >= c1:
+                continue
+            off0 = r0 * stride
+            off1 = r1 * stride
+            diff[off0 + c0] += 1
+            diff[off0 + c1] -= 1
+            diff[off1 + c0] -= 1
+            diff[off1 + c1] += 1
+        out = bytearray(rows * cols)
+        prev_row = [0] * cols
+        for r in range(rows):
+            acc = 0
+            row_off = r * stride
+            out_off = r * cols
+            for c in range(cols):
+                acc += diff[row_off + c]
+                val = prev_row[c] + acc
+                prev_row[c] = val
+                if val > 0:
+                    out[out_off + c] = 1
+        return out
+
+    node_rects: list[tuple[int, int, int, int]] = []
+    h_rects: list[tuple[int, int, int, int]] = []
+    v_rects: list[tuple[int, int, int, int]] = []
+
+    for le, re, te, be in obs_bounds_eps:
+        # Strict point_in_rect: le < x < re and te < y < be
+        nx0 = bisect.bisect_right(xs, le)
+        nx1 = bisect.bisect_left(xs, re)
+        ny0 = bisect.bisect_right(ys, te)
+        ny1 = bisect.bisect_left(ys, be)
+        if nx0 < nx1 and ny0 < ny1:
+            node_rects.append((ny0, ny1, nx0, nx1))
+
+        # Closed H-edge overlap: te <= y <= be and xs[xi+1] >= le and xs[xi] <= re
+        ey0 = bisect.bisect_left(ys, te)
+        ey1 = bisect.bisect_right(ys, be)
+        hx0 = max(0, bisect.bisect_left(xs, le) - 1)
+        hx1 = min(gx - 1, bisect.bisect_right(xs, re))
+        if ey0 < ey1 and hx0 < hx1:
+            h_rects.append((ey0, ey1, hx0, hx1))
+
+        # Closed V-edge overlap: le <= x <= re and ys[yi+1] >= te and ys[yi] <= be
+        ex0 = bisect.bisect_left(xs, le)
+        ex1 = bisect.bisect_right(xs, re)
+        vy0 = max(0, bisect.bisect_left(ys, te) - 1)
+        vy1 = min(gy - 1, bisect.bisect_right(ys, be))
+        if ex0 < ex1 and vy0 < vy1:
+            v_rects.append((vy0, vy1, ex0, ex1))
+
+    blocked_node = _stamp_2d(gy, gx, node_rects)
+    blocked_h = _stamp_2d(gy, gx - 1, h_rects)
+    blocked_v = _stamp_2d(gy - 1, gx, v_rects)
+
+    return _BaseGrid(
+        xs=xs,
+        ys=ys,
+        x_to_idx={x: i for i, x in enumerate(xs)},
+        y_to_idx={y: i for i, y in enumerate(ys)},
+        obstacles=obstacles,
+        obs_bounds_eps=tuple(obs_bounds_eps),
+        blocked_node=blocked_node,
+        blocked_h=blocked_h,
+        blocked_v=blocked_v,
+    )
+
+
+def _splice_endpoints(
+    base: _BaseGrid,
+    start: measure.Point,
+    goal: measure.Point,
+) -> _SplicedGrid:
+    """Splice exact unquantized ``start`` and ``goal`` into ``base``.
+
+    Returns:
+        Flat-indexed ``_SplicedGrid`` containing ``start`` and ``goal``.
+
+    Raises:
+        ValueError: If ``start`` or ``goal`` has non-finite coordinates.
+    """
+    base_xs = base.xs
+    base_ys = base.ys
+    base_gx = len(base_xs)
+
+    xs_list = list(base_xs)
+    if start.x not in base.x_to_idx:
+        bisect.insort(xs_list, start.x)
+    if goal.x not in base.x_to_idx and goal.x != start.x:
+        bisect.insort(xs_list, goal.x)
+    ys_list = list(base_ys)
+    if start.y not in base.y_to_idx:
+        bisect.insort(ys_list, start.y)
+    if goal.y not in base.y_to_idx and goal.y != start.y:
+        bisect.insort(ys_list, goal.y)
+
+    xs = tuple(xs_list)
+    ys = tuple(ys_list)
+    gx = len(xs)
+    gy = len(ys)
+
+    old_xi = [base.x_to_idx.get(x, -1) for x in xs]
+    old_yi = [base.y_to_idx.get(y, -1) for y in ys]
+
+    obs_eps = base.obs_bounds_eps
+    obstacles = base.obstacles
+
+    # 1) Node walkability: O(1) copy for base cells, exact check on spliced lines
+    blocked_node = bytearray(gy * gx)
+    base_bn = base.blocked_node
+    for yi in range(gy):
+        oyi = old_yi[yi]
+        row_off = yi * gx
+        if oyi >= 0:
+            base_row_off = oyi * base_gx
+            for xi in range(gx):
+                oxi = old_xi[xi]
+                if oxi >= 0:
+                    blocked_node[row_off + xi] = base_bn[base_row_off + oxi]
+                else:
+                    x = xs[xi]
+                    y = ys[yi]
+                    for le, re, te, be in obs_eps:
+                        if le < x < re and te < y < be:
+                            blocked_node[row_off + xi] = 1
+                            break
+        else:
+            y = ys[yi]
+            row_obs = [(le, re) for le, re, te, be in obs_eps if te < y < be]
+            if row_obs:
+                for xi in range(gx):
+                    x = xs[xi]
+                    for le, re in row_obs:
+                        if le < x < re:
+                            blocked_node[row_off + xi] = 1
+                            break
+
+    # Exact endpoint survival matching build_visibility_graph (:429-435)
+    start_idx = -1
+    goal_idx = -1
+    sx, sy = start.x, start.y
+    gx_pt, gy_pt = goal.x, goal.y
+    for yi, y in enumerate(ys):
+        near_sy = abs(y - sy) < 1e-9
+        near_gy = abs(y - gy_pt) < 1e-9
+        if not (near_sy or near_gy):
+            continue
+        row_off = yi * gx
+        for xi, x in enumerate(xs):
+            if (near_sy and abs(x - sx) < 1e-9) or (
+                near_gy and abs(x - gx_pt) < 1e-9
+            ):
+                blocked_node[row_off + xi] = 0
+            if x == sx and y == sy:
+                start_idx = row_off + xi
+            if x == gx_pt and y == gy_pt:
+                goal_idx = row_off + xi
+
+    if start_idx < 0 or goal_idx < 0:
+        raise ValueError(
+            "Start or goal coordinate could not be indexed in visibility grid."
+        )
+
+    # 2) H-edge walkability
+    h_cols = gx - 1
+    base_h_cols = base_gx - 1
+    blocked_h = bytearray(gy * h_cols)
+    base_bh = base.blocked_h
+    for yi in range(gy):
+        oyi = old_yi[yi]
+        y = ys[yi]
+        h_row_off = yi * h_cols
+        if oyi >= 0:
+            base_h_off = oyi * base_h_cols
+            row_obs_full: list[measure.Rect] | None = None
+            for xi in range(h_cols):
+                oxi0 = old_xi[xi]
+                oxi1 = old_xi[xi + 1]
+                if oxi0 >= 0 and oxi1 == oxi0 + 1:
+                    blocked_h[h_row_off + xi] = base_bh[base_h_off + oxi0]
+                else:
+                    if row_obs_full is None:
+                        row_obs_full = [
+                            obs
+                            for obs in obstacles
+                            if obs.y + 1e-6 <= y <= obs.y + obs.height - 1e-6
+                        ]
+                    if row_obs_full:
+                        pu = measure.Point(xs[xi], y)
+                        pv = measure.Point(xs[xi + 1], y)
+                        if _segment_hits_any(pu, pv, row_obs_full):
+                            blocked_h[h_row_off + xi] = 1
+        else:
+            row_obs_full = [
+                obs
+                for obs in obstacles
+                if obs.y + 1e-6 <= y <= obs.y + obs.height - 1e-6
+            ]
+            if row_obs_full:
+                for xi in range(h_cols):
+                    pu = measure.Point(xs[xi], y)
+                    pv = measure.Point(xs[xi + 1], y)
+                    if _segment_hits_any(pu, pv, row_obs_full):
+                        blocked_h[h_row_off + xi] = 1
+
+    # 3) V-edge walkability
+    v_rows = gy - 1
+    blocked_v = bytearray(v_rows * gx)
+    base_bv = base.blocked_v
+    for xi in range(gx):
+        oxi = old_xi[xi]
+        x = xs[xi]
+        if oxi >= 0:
+            col_obs_full: list[measure.Rect] | None = None
+            for yi in range(v_rows):
+                oyi0 = old_yi[yi]
+                oyi1 = old_yi[yi + 1]
+                if oyi0 >= 0 and oyi1 == oyi0 + 1:
+                    blocked_v[yi * gx + xi] = base_bv[oyi0 * base_gx + oxi]
+                else:
+                    if col_obs_full is None:
+                        col_obs_full = [
+                            obs
+                            for obs in obstacles
+                            if obs.x + 1e-6 <= x <= obs.x + obs.width - 1e-6
+                        ]
+                    if col_obs_full:
+                        pu = measure.Point(x, ys[yi])
+                        pv = measure.Point(x, ys[yi + 1])
+                        if _segment_hits_any(pu, pv, col_obs_full):
+                            blocked_v[yi * gx + xi] = 1
+        else:
+            col_obs_full = [
+                obs
+                for obs in obstacles
+                if obs.x + 1e-6 <= x <= obs.x + obs.width - 1e-6
+            ]
+            if col_obs_full:
+                for yi in range(v_rows):
+                    pu = measure.Point(x, ys[yi])
+                    pv = measure.Point(x, ys[yi + 1])
+                    if _segment_hits_any(pu, pv, col_obs_full):
+                        blocked_v[yi * gx + xi] = 1
+
+    return _SplicedGrid(
+        xs=xs,
+        ys=ys,
+        gx=gx,
+        gy=gy,
+        blocked_node=blocked_node,
+        blocked_h=blocked_h,
+        blocked_v=blocked_v,
+        start_idx=start_idx,
+        goal_idx=goal_idx,
+    )
+
+
+class _LocalGridCache:
+    """Strictly per-``route()`` obstacle and base visibility-grid cache."""
+
+    def __init__(
+        self,
+        all_boxes: Sequence[layout.PlacedBox],
+        diag_bounds: measure.Rect,
+        stats: _RouteStats | None = None,
+    ) -> None:
+        self._raw = tuple(pb.bounds for pb in all_boxes)
+        self._exp = tuple(
+            pb.bounds.expand(_geometry.OBSTACLE_PAD) for pb in all_boxes
+        )
+        self._diag_bounds = diag_bounds
+        self._stats = stats
+        self._base_cache: dict[tuple[int, ...], _BaseGrid] = {}
+
+    def obstacles_for(
+        self,
+        start: measure.Point,
+        goal: measure.Point,
+    ) -> tuple[tuple[int, ...], tuple[measure.Rect, ...]]:
+        """Return ``(unexpanded_key, obstacles)`` matching ``_expanded_obstacles_for``."""
+        unexp_idxs: list[int] = []
+        sx, sy = start.x, start.y
+        gx, gy = goal.x, goal.y
+        eps = 1e-6
+        for i, exp in enumerate(self._exp):
+            le = exp.x + eps
+            re = exp.x + exp.width - eps
+            te = exp.y + eps
+            be = exp.y + exp.height - eps
+            if (le < sx < re and te < sy < be) or (
+                le < gx < re and te < gy < be
+            ):
+                unexp_idxs.append(i)
+        key = tuple(unexp_idxs)
+        if not key:
+            return key, self._exp
+        key_set = set(key)
+        obs = tuple(
+            self._raw[i] if i in key_set else self._exp[i]
+            for i in range(len(self._exp))
+        )
+        return key, obs
+
+    def spliced_grid(
+        self,
+        key: tuple[int, ...],
+        obstacles: tuple[measure.Rect, ...],
+        start: measure.Point,
+        goal: measure.Point,
+    ) -> _SplicedGrid:
+        """Return a spliced flat visibility grid for ``(start, goal)``."""
+        base = self._base_cache.get(key)
+        if base is None:
+            base = _rasterize_base_grid(obstacles, self._diag_bounds)
+            self._base_cache[key] = base
+            if self._stats is not None:
+                self._stats.bvg_base_builds += 1
+                self._stats.distinct_unexpanded_keys = len(self._base_cache)
+        if self._stats is not None:
+            self._stats.bvg_spliced_calls += 1
+        return _splice_endpoints(base, start, goal)
+
+
+def _solve_orthogonal_astar_fast(
+    grid: _SplicedGrid,
+    *,
+    bend_penalty: float = BEND_PENALTY,
+    shaft_penalty: float = DIFF_TARGET_SHAFT_PENALTY,
+    crossing_penalty: float = CROSSING_PENALTY,
+    max_expansions: int = MAX_ASTAR_EXPANSIONS,
+    target_id: str = "",
+    target_tip: measure.Point | None = None,
+    seg_index: _SegmentIndex | None = None,
+    stats: _RouteStats | None = None,
+) -> tuple[measure.Point, ...] | None:
+    """Flat-integer A* matching ``solve_orthogonal_astar`` bit-for-bit.
+
+    Iterates valid neighbor directions in exact order ``(1, 0, 3, 2)``
+    (``-x, +x, -y, +y``) so ``itertools.count()`` heap tie-breaking matches
+    ``build_visibility_graph``. Uses a closed set (valid under non-negative
+    penalties and grid Euclidean lengths ``>= ΔManhattan``; counts only unique
+    non-stale pops toward ``max_expansions``, incremented before goal check)
+    and a fresh per-call directed-edge penalty cache.
+
+    Returns:
+        Simplified shortest-cost polyline, or ``None`` if unreachable/capped.
+
+    Raises:
+        ValueError: If any penalty is negative.
+    """
+    if bend_penalty < 0.0 or shaft_penalty < 0.0 or crossing_penalty < 0.0:
+        raise ValueError(
+            "Fast orthogonal A* requires non-negative bend, shaft, and "
+            "crossing penalties."
+        )
+    if stats is not None:
+        stats.astar_calls += 1
+
+    xs = grid.xs
+    ys = grid.ys
+    gx = grid.gx
+    gy = grid.gy
+    h_cols = gx - 1
+    blocked_node = grid.blocked_node
+    blocked_h = grid.blocked_h
+    blocked_v = grid.blocked_v
+    start_idx = grid.start_idx
+    goal_idx = grid.goal_idx
+
+    goal_x = xs[goal_idx % gx]
+    goal_y = ys[goal_idx // gx]
+    tip = (
+        target_tip if target_tip is not None else measure.Point(goal_x, goal_y)
+    )
+
+    num_nodes = gx * gy
+    num_states = num_nodes * 5
+    closed = bytearray(num_states)
+    g_score = [math.inf] * num_states
+    parent = [-1] * num_states
+
+    has_existing = seg_index is not None and bool(seg_index)
+    shaft_cache: list[float | None] | None = (
+        [None] * (num_nodes * 4) if has_existing else None
+    )
+    cross_h_cache: list[float | None] | None = (
+        [None] * (gy * h_cols)
+        if has_existing and crossing_penalty > 0.0
+        else None
+    )
+    cross_v_cache: list[float | None] | None = (
+        [None] * ((gy - 1) * gx)
+        if has_existing and crossing_penalty > 0.0
+        else None
+    )
+
+    start_state = start_idx * 5  # prev_dir == -1 -> offset 0
+    g_score[start_state] = 0.0
+    counter = itertools.count()
+    sx = xs[start_idx % gx]
+    sy = ys[start_idx // gx]
+    open_heap: list[tuple[float, int, int]] = [
+        (abs(sx - goal_x) + abs(sy - goal_y), next(counter), start_state)
+    ]
+
+    heappop = heapq.heappop
+    heappush = heapq.heappush
+
+    expansions = 0
+    while open_heap and expansions < max_expansions:
+        _f, _tie, state = heappop(open_heap)
+        if closed[state]:
+            if stats is not None:
+                stats.astar_stale_pops_skipped += 1
+            continue
+        closed[state] = 1
+        expansions += 1
+        if stats is not None:
+            stats.astar_pops_unique += 1
+
+        u = state // 5
+        prev_dir = (state % 5) - 1
+        if u == goal_idx:
+            rev: list[measure.Point] = []
+            cur = state
+            while cur != -1:
+                cn = cur // 5
+                rev.append(measure.Point(xs[cn % gx], ys[cn // gx]))
+                cur = parent[cur]
+            rev.reverse()
+            return _geometry.simplify_polyline(rev)
+
+        cur_g = g_score[state]
+        yi, xi = divmod(u, gx)
+        ux = xs[xi]
+        uy = ys[yi]
+        h_row_off = yi * h_cols
+        u_dir_base = u * 4
+
+        # Exact neighbor iteration order (1=-x, 0=+x, 3=-y, 2=+y) matching
+        # build_visibility_graph (:451-466).
+        for edge_dir in (1, 0, 3, 2):
+            if edge_dir == 1:
+                if xi == 0:
+                    continue
+                v = u - 1
+                if blocked_node[v] or blocked_h[h_row_off + xi - 1]:
+                    continue
+                vx = xs[xi - 1]
+                vy = uy
+                length = abs(vx - ux)
+                is_h = True
+                undir_idx = h_row_off + xi - 1
+            elif edge_dir == 0:
+                if xi + 1 >= gx:
+                    continue
+                v = u + 1
+                if blocked_node[v] or blocked_h[h_row_off + xi]:
+                    continue
+                vx = xs[xi + 1]
+                vy = uy
+                length = abs(vx - ux)
+                is_h = True
+                undir_idx = h_row_off + xi
+            elif edge_dir == 3:
+                if yi == 0:
+                    continue
+                v = u - gx
+                if blocked_node[v] or blocked_v[(yi - 1) * gx + xi]:
+                    continue
+                vx = ux
+                vy = ys[yi - 1]
+                length = abs(vy - uy)
+                is_h = False
+                undir_idx = (yi - 1) * gx + xi
+            else:
+                if yi + 1 >= gy:
+                    continue
+                v = u + gx
+                if blocked_node[v] or blocked_v[yi * gx + xi]:
+                    continue
+                vx = ux
+                vy = ys[yi + 1]
+                length = abs(vy - uy)
+                is_h = False
+                undir_idx = yi * gx + xi
+
+            if stats is not None:
+                stats.astar_neighbor_evals += 1
+            turn_cost = (
+                bend_penalty if prev_dir != -1 and prev_dir != edge_dir else 0.0
+            )
+            shaft_cost = 0.0
+            cross_cost = 0.0
+            if has_existing and seg_index is not None:
+                assert shaft_cache is not None
+                dkey = u_dir_base + edge_dir
+                sc = shaft_cache[dkey]
+                if sc is None:
+                    pu = measure.Point(ux, uy)
+                    pv = measure.Point(vx, vy)
+                    if is_h:
+                        lo, hi = (ux, vx) if ux <= vx else (vx, ux)
+                        hit = seg_index.has_shaft_conflict_hv(
+                            is_h=True,
+                            fixed=uy,
+                            lo=lo,
+                            hi=hi,
+                            p1=pu,
+                            p2=pv,
+                            target_id=target_id,
+                            target_tip=tip,
+                        )
+                    else:
+                        lo, hi = (uy, vy) if uy <= vy else (vy, uy)
+                        hit = seg_index.has_shaft_conflict_hv(
+                            is_h=False,
+                            fixed=ux,
+                            lo=lo,
+                            hi=hi,
+                            p1=pu,
+                            p2=pv,
+                            target_id=target_id,
+                            target_tip=tip,
+                        )
+                    sc = shaft_penalty if hit else 0.0
+                    shaft_cache[dkey] = sc
+                    if stats is not None:
+                        stats.astar_edge_pen_queries += 1
+                        stats.astar_unique_dir_edges += 1
+                shaft_cost = sc
+
+                if crossing_penalty > 0.0:
+                    ccache = cross_h_cache if is_h else cross_v_cache
+                    assert ccache is not None
+                    cc = ccache[undir_idx]
+                    if cc is None:
+                        pu = measure.Point(ux, uy)
+                        pv = measure.Point(vx, vy)
+                        if is_h:
+                            lo, hi = (ux, vx) if ux <= vx else (vx, ux)
+                            cnt = seg_index.count_crossings_hv(
+                                is_h=True,
+                                fixed=uy,
+                                lo=lo,
+                                hi=hi,
+                                p1=pu,
+                                p2=pv,
+                                target_id=target_id,
+                            )
+                        else:
+                            lo, hi = (uy, vy) if uy <= vy else (vy, uy)
+                            cnt = seg_index.count_crossings_hv(
+                                is_h=False,
+                                fixed=ux,
+                                lo=lo,
+                                hi=hi,
+                                p1=pu,
+                                p2=pv,
+                                target_id=target_id,
+                            )
+                        cc = crossing_penalty * cnt
+                        ccache[undir_idx] = cc
+                    cross_cost = cc
+
+            cand_g = cur_g + length + turn_cost + shaft_cost + cross_cost
+            nxt = v * 5 + (edge_dir + 1)
+            if cand_g < g_score[nxt]:
+                g_score[nxt] = cand_g
+                parent[nxt] = state
+                heappush(
+                    open_heap,
+                    (
+                        cand_g + (abs(vx - goal_x) + abs(vy - goal_y)),
+                        next(counter),
+                        nxt,
+                    ),
+                )
+
+    if stats is not None and open_heap:
+        stats.astar_cap_hits += 1
+    return None
 
 
 @dataclass(frozen=True)
@@ -288,7 +1307,7 @@ def _polyline_clear(
     return True
 
 
-def _try_fast_candidates(
+def _try_fast_candidates_both(
     stub_pt: measure.Point,
     approach_pt: measure.Point,
     obstacles: Sequence[measure.Rect],
@@ -296,26 +1315,12 @@ def _try_fast_candidates(
     target_id: str,
     target_tip: measure.Point,
     existing: Sequence[_RoutedSegmentRecord],
-    allow_crossings: bool = False,
-) -> tuple[measure.Point, ...] | None:
-    """Score 0-bend, 1-bend, and dogleg 2-bend orthogonal candidates.
-
-    Prefers zero different-target crossings, then fewest bends, then shortest
-    length. When ``allow_crossings`` is ``False`` and every clear candidate
-    crosses a different-target arrow, returns ``None`` so crossing-aware A*
-    can search for a non-crossing detour.
-
-    Args:
-        stub_pt: Unquantized point just outside the source box.
-        approach_pt: Unquantized point just outside the target arrival side.
-        obstacles: Expanded obstacle rectangles.
-        target_id: Destination heap box ID.
-        target_tip: Destination boundary tip.
-        existing: Previously routed segment records.
-        allow_crossings: Accept crossing candidates when ``True``.
+    seg_index: _SegmentIndex | None = None,
+) -> tuple[tuple[measure.Point, ...] | None, tuple[measure.Point, ...] | None]:
+    """Evaluate fast candidates once for both crossing modes.
 
     Returns:
-        Best clear polyline from ``stub_pt`` to ``approach_pt``, or ``None``.
+        Pair ``(best_zero_cross, best_any)`` of candidate polylines.
     """
     candidates: list[tuple[measure.Point, ...]] = []
     if abs(stub_pt.y - approach_pt.y) <= 1e-6:
@@ -347,25 +1352,87 @@ def _try_fast_candidates(
     best: tuple[tuple[int, int, float], tuple[measure.Point, ...]] | None = None
     for cand in candidates:
         simp = _geometry.simplify_polyline(cand)
-        if not _polyline_clear(
-            simp,
-            obstacles,
-            target_id=target_id,
-            target_tip=target_tip,
-            existing=existing,
-            check_shafts=True,
-        ):
+        clear = True
+        for i in range(len(simp) - 1):
+            a, b = simp[i], simp[i + 1]
+            if _segment_hits_any(a, b, obstacles):
+                clear = False
+                break
+            if seg_index is not None:
+                if seg_index.has_shaft_conflict(
+                    a, b, target_id=target_id, target_tip=target_tip
+                ):
+                    clear = False
+                    break
+            elif _segment_conflicts_with_shafts(
+                a,
+                b,
+                target_id=target_id,
+                target_tip=target_tip,
+                existing=existing,
+            ):
+                clear = False
+                break
+        if not clear:
             continue
-        crossings = _count_diff_target_crossings(simp, existing, target_id)
+        if seg_index is not None:
+            crossings = sum(
+                seg_index.count_diff_target_crossings(
+                    simp[i], simp[i + 1], target_id
+                )
+                for i in range(len(simp) - 1)
+            )
+        else:
+            crossings = _count_diff_target_crossings(simp, existing, target_id)
         score = (crossings, max(0, len(simp) - 2), _polyline_length(simp))
         if best is None or score < best[0]:
             best = (score, simp)
 
     if best is None:
-        return None
-    if not allow_crossings and best[0][0] > 0:
-        return None
-    return best[1]
+        return None, None
+    best_any = best[1]
+    best_zero = best_any if best[0][0] == 0 else None
+    return best_zero, best_any
+
+
+def _try_fast_candidates(
+    stub_pt: measure.Point,
+    approach_pt: measure.Point,
+    obstacles: Sequence[measure.Rect],
+    *,
+    target_id: str,
+    target_tip: measure.Point,
+    existing: Sequence[_RoutedSegmentRecord],
+    allow_crossings: bool = False,
+) -> tuple[measure.Point, ...] | None:
+    """Score 0-bend, 1-bend, and dogleg 2-bend orthogonal candidates.
+
+    Prefers zero different-target crossings, then fewest bends, then shortest
+    length. When ``allow_crossings`` is ``False`` and every clear candidate
+    crosses a different-target arrow, returns ``None`` so crossing-aware A*
+    can search for a non-crossing detour.
+
+    Args:
+        stub_pt: Unquantized point just outside the source box.
+        approach_pt: Unquantized point just outside the target arrival side.
+        obstacles: Expanded obstacle rectangles.
+        target_id: Destination heap box ID.
+        target_tip: Destination boundary tip.
+        existing: Previously routed segment records.
+        allow_crossings: Accept crossing candidates when ``True``.
+
+    Returns:
+        Best clear polyline from ``stub_pt`` to ``approach_pt``, or ``None``.
+    """
+    best_zero, best_any = _try_fast_candidates_both(
+        stub_pt,
+        approach_pt,
+        obstacles,
+        target_id=target_id,
+        target_tip=target_tip,
+        existing=existing,
+    )
+    return best_any if allow_crossings else best_zero
 
 
 def build_visibility_graph(
@@ -518,6 +1585,7 @@ def solve_orthogonal_astar(
         (_heuristic(start_idx), next(counter), start_state)
     ]
 
+    pen_cache: dict[tuple[int, int], tuple[float, float]] = {}
     expansions = 0
     while open_heap and expansions < max_expansions:
         _f, _tie, state = heapq.heappop(open_heap)
@@ -540,18 +1608,30 @@ def solve_orthogonal_astar(
             shaft_cost = 0.0
             cross_cost = 0.0
             if existing:
-                if _segment_conflicts_with_shafts(
-                    nodes[u],
-                    nodes[v],
-                    target_id=target_id,
-                    target_tip=tip,
-                    existing=existing,
-                ):
-                    shaft_cost = shaft_penalty
-                if crossing_penalty > 0.0:
-                    cross_cost = crossing_penalty * _seg_crosses_diff_target(
-                        nodes[u], nodes[v], existing, target_id
+                cached = pen_cache.get((u, v))
+                if cached is None:
+                    sc = (
+                        shaft_penalty
+                        if _segment_conflicts_with_shafts(
+                            nodes[u],
+                            nodes[v],
+                            target_id=target_id,
+                            target_tip=tip,
+                            existing=existing,
+                        )
+                        else 0.0
                     )
+                    cc = (
+                        crossing_penalty
+                        * _seg_crosses_diff_target(
+                            nodes[u], nodes[v], existing, target_id
+                        )
+                        if crossing_penalty > 0.0
+                        else 0.0
+                    )
+                    cached = (sc, cc)
+                    pen_cache[u, v] = cached
+                shaft_cost, cross_cost = cached
 
             cand_g = cur_g + length + turn_cost + shaft_cost + cross_cost
             nxt = (v, edge_dir)
@@ -1023,7 +2103,12 @@ class OrthogonalRouter:
         """Unique routing identifier."""
         return "orthogonal"
 
-    def route(self, diagram: layout.LaidOutDiagram) -> _base.RoutedDiagram:
+    def route(
+        self,
+        diagram: layout.LaidOutDiagram,
+        *,
+        _stats: _RouteStats | None = None,
+    ) -> _base.RoutedDiagram:
         """Route all connectors using orthogonal segments and rounded corners.
 
         Args:
@@ -1078,7 +2163,8 @@ class OrthogonalRouter:
             join_arrows=self._join_arrows,
         )
 
-        existing_records: list[_RoutedSegmentRecord] = []
+        seg_index = _SegmentIndex()
+        grid_cache = _LocalGridCache(all_boxes, diag_bounds, stats=_stats)
         edges_by_port: dict[str, _base.RoutedEdge] = {}
         routed_trunks: list[_base.SharedTrunk] = []
         fallback_lane = 0
@@ -1127,7 +2213,7 @@ class OrthogonalRouter:
                 meta = port_meta[m.id]
                 dot = meta.dot
                 stub = _clear_stub_x(
-                    meta.stub, plan.target_id, existing_records
+                    meta.stub, plan.target_id, seg_index.records
                 )
                 obs_other = [
                     pb.bounds
@@ -1156,27 +2242,31 @@ class OrthogonalRouter:
                         continue
 
                 # Indirect member: route via crossing-aware A* with detour gate.
-                exp_obs = _expanded_obstacles_for(all_boxes, stub, jpt)
-                mid = _try_fast_candidates(
+                unexp_key, exp_obs = grid_cache.obstacles_for(stub, jpt)
+                mid, _ = _try_fast_candidates_both(
                     stub,
                     jpt,
                     exp_obs,
                     target_id=plan.target_id,
                     target_tip=tip_pt,
-                    existing=existing_records,
+                    existing=seg_index.records,
+                    seg_index=seg_index,
                 )
-                if mid is None:
-                    nodes, adj, s_idx, g_idx = build_visibility_graph(
-                        stub, jpt, exp_obs, diagram_bounds=diag_bounds
+                if mid is not None:
+                    if _stats is not None:
+                        _stats.fast_hits += 1
+                else:
+                    if _stats is not None:
+                        _stats.fast_misses += 1
+                    spliced = grid_cache.spliced_grid(
+                        unexp_key, exp_obs, stub, jpt
                     )
-                    mid = solve_orthogonal_astar(
-                        nodes,
-                        adj,
-                        s_idx,
-                        g_idx,
+                    mid = _solve_orthogonal_astar_fast(
+                        spliced,
                         target_id=plan.target_id,
                         target_tip=tip_pt,
-                        existing=existing_records,
+                        seg_index=seg_index,
+                        stats=_stats,
                     )
                 if mid is not None:
                     joined_pts = _geometry.simplify_polyline((dot, *mid))
@@ -1262,7 +2352,7 @@ class OrthogonalRouter:
                     bounds=tbounds,
                 )
             )
-            existing_records.append(
+            seg_index.add(
                 _RoutedSegmentRecord(
                     p1=jpt,
                     p2=tip_pt,
@@ -1302,7 +2392,7 @@ class OrthogonalRouter:
                     trunk_id=trunk_id,
                 )
                 for idx in range(len(pts_final) - 1):
-                    existing_records.append(
+                    seg_index.add(
                         _RoutedSegmentRecord(
                             p1=pts_final[idx],
                             p2=pts_final[idx + 1],
@@ -1317,44 +2407,39 @@ class OrthogonalRouter:
                 continue
             meta = port_meta[port.id]
             dot = meta.dot
-            stub_pt = _clear_stub_x(meta.stub, port.target_id, existing_records)
+            stub_pt = _clear_stub_x(
+                meta.stub, port.target_id, seg_index.records
+            )
             approach_pt, tip_pt = port_arrival[port.id]
-            exp_obs = _expanded_obstacles_for(all_boxes, stub_pt, approach_pt)
+            unexp_key, exp_obs = grid_cache.obstacles_for(stub_pt, approach_pt)
 
-            mid_path = _try_fast_candidates(
+            mid_path, fallback_fast_any = _try_fast_candidates_both(
                 stub_pt,
                 approach_pt,
                 exp_obs,
                 target_id=port.target_id,
                 target_tip=tip_pt,
-                existing=existing_records,
+                existing=seg_index.records,
+                seg_index=seg_index,
             )
-            if mid_path is None:
-                nodes, adj, s_idx, g_idx = build_visibility_graph(
-                    stub_pt,
-                    approach_pt,
-                    exp_obs,
-                    diagram_bounds=diag_bounds,
+            if mid_path is not None:
+                if _stats is not None:
+                    _stats.fast_hits += 1
+            else:
+                if _stats is not None:
+                    _stats.fast_misses += 1
+                spliced = grid_cache.spliced_grid(
+                    unexp_key, exp_obs, stub_pt, approach_pt
                 )
-                mid_path = solve_orthogonal_astar(
-                    nodes,
-                    adj,
-                    s_idx,
-                    g_idx,
+                mid_path = _solve_orthogonal_astar_fast(
+                    spliced,
                     target_id=port.target_id,
                     target_tip=tip_pt,
-                    existing=existing_records,
+                    seg_index=seg_index,
+                    stats=_stats,
                 )
             if mid_path is None:
-                mid_path = _try_fast_candidates(
-                    stub_pt,
-                    approach_pt,
-                    exp_obs,
-                    target_id=port.target_id,
-                    target_tip=tip_pt,
-                    existing=existing_records,
-                    allow_crossings=True,
-                )
+                mid_path = fallback_fast_any
             if mid_path is None:
                 mid_path = _exterior_lane_fallback(
                     stub_pt,
@@ -1363,6 +2448,8 @@ class OrthogonalRouter:
                     fallback_lane,
                 )
                 fallback_lane += 1
+                if _stats is not None:
+                    _stats.exterior_fallback_count += 1
 
             full_pts = _geometry.simplify_polyline((dot, *mid_path, tip_pt))
             prev_pt = full_pts[-2]
@@ -1402,7 +2489,7 @@ class OrthogonalRouter:
                 trunk_id=None,
             )
             for idx in range(len(full_pts) - 1):
-                existing_records.append(
+                seg_index.add(
                     _RoutedSegmentRecord(
                         p1=full_pts[idx],
                         p2=full_pts[idx + 1],
