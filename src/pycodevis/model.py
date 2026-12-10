@@ -1,6 +1,6 @@
 """Modern trace parser, immutable domain IR, and semantic transforms.
 
-Consumes ``cs1302-tracer`` modern JSON (commit ``087ff44``), validates its
+Consumes ``cs1302-tracer`` modern JSON (commit ``91c34ec``), validates its
 structure, and produces frozen hashable IR snapshots ready for measurement.
 Legacy Python Tutor traces are rejected with ``TraceParseError``.
 """

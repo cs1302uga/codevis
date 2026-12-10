@@ -1,7 +1,7 @@
 """Java tracing, toolchain provisioning, batch execution, and caching.
 
 Exposes a small interface over JDK 21+ discovery/Adoptium installation,
-pinned ``cs1302-tracer`` (``main`` commit ``087ff44``) building, one-shot
+pinned ``cs1302-tracer`` (``main`` commit ``91c34ec``) building, one-shot
 tracing, persistent ``batch-trace`` worker pools, and SHA-256 disk caching.
 """
 

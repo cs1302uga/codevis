@@ -1,4 +1,4 @@
-"""End-to-end integration tests using the real pinned 087ff44 code-tracer.jar."""
+"""End-to-end integration tests using the real pinned 91c34ec code-tracer.jar."""
 
 import json
 import shutil

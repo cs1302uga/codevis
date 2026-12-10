@@ -77,6 +77,12 @@ def test_tracer_pin_resource_is_packaged() -> None:
         .read_text(encoding="utf-8")
     )
     data = tomllib.loads(raw)
+    commit = data["tracer"]["commit"]
+    tree_sha256 = data["tracer"]["tree_sha256"]
+    assert commit == "91c34ec80d095da946129f03346d82558ea56e53"
     assert (
-        data["tracer"]["commit"] == "087ff44ff5e3dd2d92d78d1cfc5e9a6671963a07"
+        tree_sha256
+        == "269562c593bae47ccda124dc4cf48aca0165b88765c0440760780eff022ddec7"
     )
+    assert len(tree_sha256) == 64
+    assert all(ch in "0123456789abcdef" for ch in tree_sha256)

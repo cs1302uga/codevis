@@ -15,7 +15,7 @@ Python 3.14.
   `<metadata data-description="1">` JSON, theme-scoped CSS, `@media print`,
   and `textLength` + `lengthAdjust="spacingAndGlyphs"`.
 - **Full Java Tracing + Modern Trace Input**: Provisions JDK 21+ and builds
-  pinned `cs1302-tracer` (`main` commit `087ff44`), supports one-shot tracing,
+  pinned `cs1302-tracer` (`main` commit `91c34ec`), supports one-shot tracing,
   executable breakpoint discovery, persistent `batch-trace` worker pools, and
   SHA-256 disk trace caching, as well as direct modern-format JSON trace input.
 - **Swappable Deep Modules**:

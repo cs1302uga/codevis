@@ -21,7 +21,7 @@ def _fake_toolchain(tmp_path: Path) -> tracing.Toolchain:
         jdk_home=jdk,
         jdk_version=25,
         tracer_jar=jar,
-        tracer_commit="087ff44ff5e3dd2d92d78d1cfc5e9a6671963a07",
+        tracer_commit=tracing.load_tracer_pin().commit,
         tracer_jar_sha256=tracing.sha256_file(jar),
     )
 
