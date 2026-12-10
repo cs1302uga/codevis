@@ -74,6 +74,10 @@ class RoutingError(PyCodeVisError):
     """Raised when reference connector routing fails."""
 
 
+class RasterError(PyCodeVisError):
+    """Raised when raster rendering, encoding, or optional extras fail."""
+
+
 class RegistryError(PyCodeVisError):
     """Raised when adapter registration or lookup fails."""
 

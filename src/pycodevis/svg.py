@@ -8,8 +8,8 @@ binary font files.
 import json
 import math
 import re
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Literal
 from xml.etree import ElementTree as ET
 
 from pycodevis import errors, measure, model, routing, themes
@@ -56,12 +56,14 @@ class SvgOptions:
         id_prefix: Optional XML NCName prefix prepended to ARIA IDs
             (``title`` and ``desc``).
         lang: BCP 47 language tag emitted on both ``lang`` and ``xml:lang``.
+        format: Read-only canonical output format identifier (``"svg"``).
     """
 
     color_mode: themes.ColorMode = "adaptive"
     scale: float = 1.0
     id_prefix: str = ""
     lang: str = "en"
+    format: Literal["svg"] = field(default="svg", init=False)
 
     def __post_init__(self) -> None:
         """Validate ``color_mode``, ``scale``, and ``id_prefix``.
@@ -74,7 +76,12 @@ class SvgOptions:
                 f"Invalid color_mode {self.color_mode!r}; expected one of "
                 f"{themes.COLOR_MODES}."
             )
-        if not math.isfinite(self.scale) or self.scale <= 0.0:
+        if (
+            isinstance(self.scale, bool)
+            or not isinstance(self.scale, (int, float))
+            or not math.isfinite(self.scale)
+            or self.scale <= 0.0
+        ):
             raise errors.ValidationError(
                 f"SVG scale must be finite and positive; got {self.scale!r}."
             )
@@ -110,12 +117,13 @@ class DescriptionSection:
 
 
 @dataclass(frozen=True)
-class SvgDescription:
-    """Structured accessible description backing ``<title>``, ``<desc>``, metadata.
+class DiagramDescription:
+    """Structured accessible description backing SVG and raster metadata.
 
     Attributes:
         title: Short accessible diagram title.
-        summary: Full plain-text description emitted in ``<desc>``.
+        summary: Full plain-text description emitted in ``<desc>`` and raster
+            metadata chunks.
         sections: Structured sections emitted in ``<metadata>`` JSON.
     """
 
@@ -234,7 +242,7 @@ def describe_step(
     step: model.PreparedStep,
     *,
     include_types: bool = True,
-) -> SvgDescription:
+) -> DiagramDescription:
     """Build cycle-safe structured accessibility text for ``step``.
 
     Traverses static fields, call stack frames (oldest to newest), and each
@@ -245,7 +253,8 @@ def describe_step(
         include_types: Whether declared type names appear in descriptions.
 
     Returns:
-        Frozen ``SvgDescription`` with XML-safe title, summary, and sections.
+        Frozen ``DiagramDescription`` with XML-safe title, summary, and
+        sections.
     """
     active_frame = next(
         (f for f in reversed(step.call_stack) if f.is_highlighted),
@@ -312,7 +321,7 @@ def describe_step(
     else:
         summary = "Empty memory diagram."
 
-    return SvgDescription(
+    return DiagramDescription(
         title=title,
         summary=summary,
         sections=tuple(sections),
@@ -506,13 +515,22 @@ def _append_box_elements(
         for run in box.texts:
             safe_text = _sanitize_xml_text(run.text)
             css_var = run.style.css_variation_settings()
+            style_parts = [
+                "white-space:pre",
+                f"font-variation-settings:{css_var}",
+            ]
+            if run.style.features:
+                feat_css = ", ".join(
+                    f'"{tag}" {val}' for tag, val in run.style.features
+                )
+                style_parts.append(f"font-feature-settings:{feat_css}")
             t_attrs: dict[str, str] = {
                 "x": f"{pb.x + run.x:.2f}",
                 "y": f"{pb.y + run.y:.2f}",
                 "fill": f"var(--codevis-{run.role})",
                 "font-family": run.style.family,
                 "font-size": f"{run.style.size_px:g}px",
-                "style": f"white-space:pre;font-variation-settings:{css_var}",
+                "style": ";".join(style_parts),
                 _XML_SPACE: "preserve",
             }
             if run.advance_width > 0.0 and safe_text:

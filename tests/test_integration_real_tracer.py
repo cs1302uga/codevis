@@ -52,7 +52,7 @@ def test_real_java_to_accessible_svg_and_cli(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Compile/trace real Java and render single + multi-step accessible SVGs."""
-    svg_text = pycodevis.render_java(SAMPLE_JAVA)
+    svg_text = pycodevis.render_java(SAMPLE_JAVA).text
     root = ET.fromstring(svg_text)
     assert root.tag == f"{{{SVG_NS}}}svg"
     assert root.attrib["role"] == "img"

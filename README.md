@@ -19,6 +19,8 @@ Python 3.14.
   executable breakpoint discovery, persistent `batch-trace` worker pools, and
   SHA-256 disk trace caching, as well as direct modern-format JSON trace input.
 - **Swappable Deep Modules**:
+  - **Output Formats** (`OutputRenderer`): `svg` (core), plus optional `[raster]`
+    formats `png`, `webp` (lossless by default), and `jpeg` (`4:4:4`)
   - **Layouts** (`LayoutAlgorithm`): `row-packing`, `layered`
   - **Routers** (`RoutingAlgorithm`): `orthogonal`, `curved`
   - **Themes & Color Modes** (`Theme`, `ColorMode`): `default`, `high-contrast`
@@ -30,6 +32,13 @@ Requires Python 3.14+ and [`uv`](https://docs.astral.sh/uv/):
 
 ```bash
 uv sync
+```
+
+For optional raster support (`PNG`, `WebP`, `JPEG`) when installing as a
+package:
+
+```bash
+pip install 'cs1302-pycodevis[raster]'
 ```
 
 Verify formatting, Google-style linting, static typing, and tests:
@@ -49,12 +58,13 @@ List built-in layouts, routers, themes, and color modes:
 uv run pycodevis list
 ```
 
-Render a Java program or modern trace JSON to an accessible SVG:
+Render a Java program or modern trace JSON to SVG, PNG, WebP, or JPEG:
 
 ```bash
 uv run pycodevis render Example.java -o example.svg
-uv run pycodevis render Example.java -a -o steps.svg --layout layered --router curved --theme high-contrast --color-mode dark
-uv run pycodevis render trace.json --string-style compact -o diagram.svg
+uv run pycodevis render Example.java -o example.webp --color-mode dark
+uv run pycodevis render Example.java -a -o steps.png --layout layered --router curved --theme high-contrast --color-mode dark
+uv run pycodevis render trace.json --string-style compact -o diagram.jpg --quality 92
 ```
 
 Emit lossless modern JSON or discover executable breakpoint lines:
@@ -69,31 +79,35 @@ uv run pycodevis breakpoints Example.java
 ```python
 import pycodevis
 
-svg_text = pycodevis.render_java(
+result = pycodevis.render_java(
     "public class Demo { public static void main(String[] args) { int x = 42; } }",
     render_config=pycodevis.RenderConfig(
         layout="row-packing",
         router="orthogonal",
         theme="default",
-        svg_options=pycodevis.SvgOptions(color_mode="adaptive"),
+        output=pycodevis.SvgOptions(color_mode="adaptive"),
     ),
 )
+svg_text = result.text
+result.save("demo.svg")
 ```
 
-For cheap palette or color-mode swaps without re-running layout or routing:
+For cheap palette, color-mode, or output-format swaps without re-running layout
+or routing:
 
 ```python
 trace = pycodevis.parse_modern_trace(json_text)
 scene = pycodevis.build_routed_scene(trace.steps)
 light_svg = pycodevis.render_scene_step(
     scene, -1, theme="default", options=pycodevis.SvgOptions(color_mode="light")
-)
-dark_hc_svg = pycodevis.render_scene_step(
+).text
+dark_webp = pycodevis.render_scene_step(
     scene,
     -1,
     theme="high-contrast",
-    options=pycodevis.SvgOptions(color_mode="dark"),
+    options=pycodevis.WebpOptions(color_mode="dark"),
 )
+dark_webp.save("diagram.webp")
 ```
 
 ## Licensing & Attribution

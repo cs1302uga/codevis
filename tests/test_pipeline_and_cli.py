@@ -41,9 +41,9 @@ def test_full_adapter_matrix_renders_valid_accessible_svg(
         layout=layout_name,
         router=router_name,
         theme=theme_name,
-        svg_options=pycodevis.SvgOptions(color_mode=color_mode),
+        output=pycodevis.SvgOptions(color_mode=color_mode),
     )
-    doc = pycodevis.render_trace(trace, config=cfg)
+    doc = pycodevis.render_trace(trace, config=cfg).text
     root = ET.fromstring(doc)
     assert root.tag == f"{{{SVG_NS}}}svg"
     assert root.attrib["role"] == "img"
@@ -66,6 +66,7 @@ def test_cli_list_human_and_json(capsys: pytest.CaptureFixture[str]) -> None:
     rc_json = cli.main(["list", "--json"])
     assert rc_json == 0
     payload = json.loads(capsys.readouterr().out)
+    assert payload["formats"] == ["jpeg", "png", "svg", "webp"]
     assert payload["layouts"] == ["layered", "row-packing"]
     assert payload["routers"] == ["curved", "orthogonal"]
     assert payload["themes"] == ["default", "high-contrast"]

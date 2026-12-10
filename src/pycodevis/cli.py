@@ -8,6 +8,7 @@ import argparse
 import json
 import sys
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -16,9 +17,9 @@ from pycodevis import (
     layout,
     measure,
     model,
+    output,
     pipeline,
     routing,
-    svg,
     themes,
     tracing,
 )
@@ -185,8 +186,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pycodevis",
         description=(
-            "Generate accessible SVG memory diagrams from Java source files "
-            "or modern cs1302-tracer JSON traces."
+            "Generate accessible SVG, PNG, WebP, and JPEG memory diagrams "
+            "from Java source files or modern cs1302-tracer JSON traces."
         ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
@@ -194,7 +195,7 @@ def build_parser() -> argparse.ArgumentParser:
     # render subcommand
     p_render = sub.add_parser(
         "render",
-        help="Render a Java source file or modern trace JSON to SVG.",
+        help="Render a Java source file or modern trace JSON to SVG/PNG/WebP/JPEG.",
     )
     p_render.add_argument(
         "input",
@@ -212,8 +213,17 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help=(
-            "Output .svg file path (omit for stdout on single-step renders; "
-            "multi-step renders write stem.0.svg, ..., stem.svg)."
+            "Output file path (omit for stdout on single-step renders; "
+            "multi-step renders write stem.0.<ext>, ..., stem.<ext>)."
+        ),
+    )
+    p_render.add_argument(
+        "--format",
+        dest="output_format",
+        default=None,
+        help=(
+            "Output format (svg, png, webp, jpeg/jpg; inferred from -o "
+            "extension when omitted, else svg)."
         ),
     )
     _add_tracing_flags(p_render)
@@ -243,8 +253,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_render.add_argument(
         "--color-mode",
         choices=themes.COLOR_MODES,
-        default="adaptive",
-        help="SVG color mode (default: adaptive).",
+        default=None,
+        help="Color mode (default: adaptive for svg, light for raster).",
     )
     p_render.add_argument(
         "--string-style",
@@ -296,18 +306,50 @@ def build_parser() -> argparse.ArgumentParser:
     p_render.add_argument(
         "--scale",
         type=float,
-        default=1.0,
-        help="Outer SVG width/height scale factor (default: 1.0).",
+        default=None,
+        help="Scale factor (default: 1.0 for svg, 2.0 for raster).",
+    )
+    p_render.add_argument(
+        "--background",
+        choices=("opaque", "transparent"),
+        default=None,
+        help="Raster background mode: opaque (default) or transparent (PNG/WebP).",
+    )
+    p_render.add_argument(
+        "--quality",
+        type=int,
+        default=None,
+        help="Compression quality 1..100 for JPEG or lossy WebP.",
+    )
+    webp_mode = p_render.add_mutually_exclusive_group()
+    webp_mode.add_argument(
+        "--lossless",
+        dest="lossless",
+        action="store_true",
+        default=None,
+        help="Encode lossless WebP (default for WebP).",
+    )
+    webp_mode.add_argument(
+        "--lossy",
+        dest="lossless",
+        action="store_false",
+        help="Encode lossy WebP (enables --quality).",
+    )
+    p_render.add_argument(
+        "--max-pixels",
+        type=int,
+        default=None,
+        help="Maximum raster pixel count guard (default: 40000000).",
     )
     p_render.add_argument(
         "--id-prefix",
-        default="",
-        help="XML NCName prefix for SVG ARIA IDs.",
+        default=None,
+        help="XML NCName prefix for SVG ARIA IDs (SVG only).",
     )
     p_render.add_argument(
         "--lang",
         default="en",
-        help="BCP 47 language tag emitted on SVG root (default: en).",
+        help="BCP 47 language tag emitted in SVG/raster metadata (default: en).",
     )
 
     # trace subcommand
@@ -378,7 +420,7 @@ def build_parser() -> argparse.ArgumentParser:
     # list subcommand
     p_list = sub.add_parser(
         "list",
-        help="List registered layouts, routers, themes, and color modes.",
+        help="List registered formats, layouts, routers, themes, and color modes.",
     )
     p_list.add_argument(
         "--json",
@@ -503,20 +545,164 @@ def _build_toolchain_and_cache(
     return (tc, cache_obj)
 
 
-def _write_multi_step_svgs(svgs: Sequence[str], output_path: Path) -> None:
-    """Write ``stem.0.svg``, ..., plus final ``stem.svg`` for multi-step output.
+_BUILTIN_CLI_OUTPUT_FORMATS: frozenset[str] = frozenset((
+    "svg",
+    "png",
+    "webp",
+    "jpeg",
+))
+
+
+@dataclass(frozen=True)
+class _CustomCliOutputOptions:
+    """Minimal ``OutputOptions`` carrier for custom registered CLI formats."""
+
+    format: str
+    lang: str = "en"
+
+
+def _check_no_builtin_only_flags_on_custom(
+    args: argparse.Namespace,
+    out_fmt: str,
+) -> None:
+    """Reject built-in-only CLI output flags when targeting a custom format.
+
+    Raises:
+        ValidationError: If any built-in-only output flag is supplied.
+    """
+    disallowed = (
+        ("--color-mode", args.color_mode is not None),
+        ("--scale", args.scale is not None),
+        ("--id-prefix", args.id_prefix is not None),
+        ("--background", args.background is not None),
+        ("--quality", args.quality is not None),
+        ("--lossless/--lossy", args.lossless is not None),
+        ("--max-pixels", args.max_pixels is not None),
+    )
+    bad = [flag for flag, present in disallowed if present]
+    if bad:
+        raise errors.ValidationError(
+            f"Built-in output option(s) {', '.join(bad)} are not supported "
+            f"with custom output format {out_fmt!r}."
+        )
+
+
+def _resolve_cli_output_format(
+    explicit_fmt: str | None,
+    output_path: Path | None,
+) -> str:
+    """Resolve and cross-check CLI ``--format`` against ``-o`` suffix.
 
     Args:
-        svgs: Non-empty sequence of SVG documents.
-        output_path: Base output ``.svg`` file path.
+        explicit_fmt: Optional ``--format`` argument.
+        output_path: Optional ``-o/--output`` path.
+
+    Returns:
+        Canonical lowercase output format identifier.
+
+    Raises:
+        ValidationError: If ``-o`` has an unrecognized suffix without
+            ``--format``, or if explicit ``--format`` disagrees with ``-o``.
     """
+    inferred = (
+        output.format_from_suffix(output_path)
+        if output_path is not None and explicit_fmt is None
+        else None
+    )
+    if explicit_fmt is not None:
+        canonical = output.normalize_output_format(explicit_fmt)
+        if output_path is not None and output_path.suffix:
+            suffix_fmt = output.format_from_suffix(output_path)
+            if suffix_fmt is not None and suffix_fmt != canonical:
+                raise errors.ValidationError(
+                    f"Output format --format={explicit_fmt!r} conflicts with "
+                    f"output path suffix {output_path.suffix!r} "
+                    f"(implies {suffix_fmt!r})."
+                )
+        return canonical
+    if inferred is not None:
+        return inferred
+    return "svg"
+
+
+def _write_stdout_result(result: output.RenderedDiagram) -> None:
+    """Write a single ``RenderedDiagram`` to stdout (text or binary buffer).
+
+    Raises:
+        ValidationError: If writing binary data to a text-only stdout stream.
+    """
+    if result.is_text:
+        sys.stdout.write(result.text)
+        return
+    buf = getattr(sys.stdout, "buffer", None)
+    if buf is None:
+        raise errors.ValidationError(
+            f"Cannot write binary {result.format!r} output to a text-only "
+            "stdout stream; pass -o/--output <file>."
+        )
+    buf.write(result.data)
+    buf.flush()
+
+
+def _write_scene_outputs(
+    scene: pipeline.RoutedScene,
+    *,
+    render_cfg: pipeline.RenderConfig,
+    output_path: Path | None,
+) -> None:
+    """Stream scene steps to stdout or disk, reusing final-frame bytes.
+
+    Raises:
+        ValidationError: If multiple steps target stdout without ``-o``.
+    """
+    total = len(scene.diagrams)
+    if total > 1 and output_path is None:
+        raise errors.ValidationError(
+            f"Resolved {total} steps; multi-step output requires "
+            "-o/--output <file>."
+        )
+    if total == 1:
+        result = pipeline.render_scene_step(
+            scene,
+            0,
+            theme=render_cfg.theme,
+            options=render_cfg.output,
+            theme_registry=render_cfg.theme_registry,
+            output_registry=render_cfg.output_registry,
+            step_id_suffix=False,
+        )
+        if output_path is None:
+            _write_stdout_result(result)
+        else:
+            result.save(output_path)
+        return
+
+    assert output_path is not None
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    suffix = output_path.suffix or ".svg"
     stem = output_path.stem
-    for idx, doc in enumerate(svgs):
+    last_data: bytes = b""
+    final_suffix = output_path.suffix
+    for idx, result in enumerate(
+        pipeline.iter_scene_steps(
+            scene,
+            theme=render_cfg.theme,
+            options=render_cfg.output,
+            theme_registry=render_cfg.theme_registry,
+            output_registry=render_cfg.output_registry,
+            step_id_suffix=True,
+        )
+    ):
+        suffix = output_path.suffix or result.extension
+        final_suffix = suffix
         step_path = output_path.parent / f"{stem}.{idx}{suffix}"
-        step_path.write_text(doc, encoding="utf-8")
-    output_path.write_text(svgs[-1], encoding="utf-8")
+        step_path.write_bytes(result.data)
+        last_data = result.data
+    final_path = (
+        output_path
+        if output_path.suffix
+        else output_path.parent / f"{stem}{final_suffix}"
+    )
+    final_path.write_bytes(last_data)
 
 
 def _read_input_text(spec: str) -> str:
@@ -568,8 +754,32 @@ def _handle_render(args: argparse.Namespace) -> int:
     if multi_requested and args.output is None:
         raise errors.ValidationError(
             "Multi-step rendering (-a, multiple -b, or "
-            "--accumulate-breakpoints) requires -o/--output <file.svg>."
+            "--accumulate-breakpoints) requires -o/--output <file>."
         )
+
+    # Validate output format, options, optional raster deps, and adapters
+    # BEFORE Java toolchain provisioning or tracing.
+    out_fmt = _resolve_cli_output_format(args.output_format, args.output)
+    out_renderer = output.get_output_renderer(out_fmt)
+    if out_fmt in _BUILTIN_CLI_OUTPUT_FORMATS:
+        out_opts: output.OutputOptions = output.output_options_for(
+            out_fmt,
+            color_mode=args.color_mode,
+            scale=args.scale,
+            id_prefix=args.id_prefix,
+            lang=args.lang,
+            background=args.background,
+            quality=args.quality,
+            lossless=args.lossless,
+            max_pixels=args.max_pixels,
+        )
+    else:
+        _check_no_builtin_only_flags_on_custom(args, out_fmt)
+        out_opts = _CustomCliOutputOptions(format=out_fmt, lang=args.lang)
+    out_renderer.check_available()
+    layout.get_layout(args.layout)
+    routing.get_router(args.router)
+    themes.get_theme(args.theme)
 
     prefixes = (
         tuple(args.strip_type_prefixes)
@@ -597,12 +807,7 @@ def _handle_render(args: argparse.Namespace) -> int:
             include_types=not args.no_types,
             text_memory_labels=args.text_memory_labels,
         ),
-        svg_options=svg.SvgOptions(
-            color_mode=args.color_mode,
-            scale=args.scale,
-            id_prefix=args.id_prefix,
-            lang=args.lang,
-        ),
+        output=out_opts,
         layout=args.layout,
         router=router_spec,
         theme=args.theme,
@@ -611,11 +816,10 @@ def _handle_render(args: argparse.Namespace) -> int:
     raw_text = _read_input_text(args.input)
     if fmt == "json":
         trace = model.parse_modern_trace(raw_text)
-        svgs = pipeline.render_trace_steps(
+        selected = model.select_steps(
             trace,
             breakpoints=args.breakpoints,
             all_steps=bool(args.all_breakpoints),
-            config=render_cfg,
         )
     else:
         tc, cache_obj = _build_toolchain_and_cache(
@@ -642,28 +846,17 @@ def _handle_render(args: argparse.Namespace) -> int:
             inspection=args.inspection or "TRUSTED",
             timeout_secs=30.0 if args.timeout is None else args.timeout,
         )
-        svgs = pipeline.render_java_steps(
+        trace = pipeline.trace_java(
             raw_text,
             breakpoints=args.breakpoints,
             all_breakpoints=bool(args.all_breakpoints),
             accumulate_breakpoints=bool(args.accumulate_breakpoints),
-            trace_options=trace_opts,
-            render_config=render_cfg,
+            options=trace_opts,
         )
+        selected = model.select_steps(trace, all_steps=multi_requested)
 
-    if len(svgs) > 1 and args.output is None:
-        raise errors.ValidationError(
-            f"Resolved {len(svgs)} steps; multi-step SVG output requires "
-            "-o/--output <file.svg>."
-        )
-
-    if args.output is None:
-        sys.stdout.write(svgs[0])
-    elif len(svgs) == 1:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(svgs[0], encoding="utf-8")
-    else:
-        _write_multi_step_svgs(svgs, args.output)
+    scene = pipeline.build_routed_scene(selected, render_cfg)
+    _write_scene_outputs(scene, render_cfg=render_cfg, output_path=args.output)
     return 0
 
 
@@ -771,6 +964,7 @@ def _handle_list(args: argparse.Namespace) -> int:
         Process exit status code.
     """
     data = {
+        "formats": list(output.list_output_formats()),
         "layouts": list(layout.list_layouts()),
         "routers": list(routing.list_routers()),
         "themes": list(themes.list_themes()),
@@ -779,6 +973,7 @@ def _handle_list(args: argparse.Namespace) -> int:
     if args.as_json:
         sys.stdout.write(json.dumps(data, indent=2) + "\n")
     else:
+        sys.stdout.write(f"Formats:     {', '.join(data['formats'])}\n")
         sys.stdout.write(f"Layouts:     {', '.join(data['layouts'])}\n")
         sys.stdout.write(f"Routers:     {', '.join(data['routers'])}\n")
         sys.stdout.write(f"Themes:      {', '.join(data['themes'])}\n")

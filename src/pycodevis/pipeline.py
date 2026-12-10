@@ -1,11 +1,12 @@
-"""High-level staged orchestration from Java or modern traces to SVGs.
+"""High-level staged orchestration from Java or modern traces to diagrams.
 
 Coordinates tracing, model preparation, cross-step box measurement, swappable
-layout, swappable routing, shared post-routing canvas bounds, and accessible
-SVG rendering while exposing ``RoutedScene`` for cheap theme/color-mode swaps.
+layout, swappable routing, shared post-routing canvas bounds, and multi-format
+output rendering (SVG, PNG, WebP, JPEG, and custom registered formats) while
+exposing ``RoutedScene`` for cheap theme, color-mode, and format swaps.
 """
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
@@ -23,6 +24,9 @@ from pycodevis import (
 )
 from pycodevis import (
     layout as layout_mod,
+)
+from pycodevis import (
+    output as output_mod,
 )
 
 
@@ -66,7 +70,9 @@ class RenderConfig:
     Attributes:
         model_options: Semantic trace preparation options.
         measure_options: Box measurement options.
-        svg_options: Accessible SVG serialization options.
+        output: Output format options (defaults to ``SvgOptions()``; accepts
+            ``SvgOptions``, ``PngOptions``, ``WebpOptions``, ``JpegOptions``,
+            or any custom ``OutputOptions``).
         layout: Layout adapter name or concrete ``LayoutAlgorithm`` instance.
         router: Routing adapter name or concrete ``RoutingAlgorithm`` instance.
         theme: Theme adapter name or concrete ``Theme`` instance.
@@ -75,6 +81,8 @@ class RenderConfig:
         layout_registry: Optional local layout registry overriding defaults.
         routing_registry: Optional local routing registry overriding defaults.
         theme_registry: Optional local theme registry overriding defaults.
+        output_registry: Optional local output format registry overriding
+            defaults.
     """
 
     model_options: model.ModelOptions = field(
@@ -83,7 +91,7 @@ class RenderConfig:
     measure_options: measure.MeasureOptions = field(
         default_factory=measure.MeasureOptions
     )
-    svg_options: svg.SvgOptions = field(default_factory=svg.SvgOptions)
+    output: output_mod.OutputOptions = field(default_factory=svg.SvgOptions)
     layout: str | layout_mod.LayoutAlgorithm = "row-packing"
     router: str | routing.RoutingAlgorithm = "orthogonal"
     theme: str | themes.Theme = "default"
@@ -91,25 +99,31 @@ class RenderConfig:
     layout_registry: registry.Registry[layout_mod.LayoutAlgorithm] | None = None
     routing_registry: registry.Registry[routing.RoutingAlgorithm] | None = None
     theme_registry: registry.Registry[themes.Theme] | None = None
+    output_registry: registry.Registry[output_mod.OutputRenderer] | None = None
 
 
 @dataclass(frozen=True)
 class RoutedScene:
     """Cached laid-out and routed multi-step scene decoupled from paint colors.
 
-    Re-rendering any step in ``RoutedScene`` with a different palette or
-    ``ColorMode`` (sharing the same ``TypographySpec``) reuses all geometry
-    without re-running measurement, layout, or connector routing.
+    Re-rendering any step in ``RoutedScene`` with a different palette,
+    ``ColorMode``, or output format (sharing the same ``TypographySpec``)
+    reuses all geometry without re-running measurement, layout, or routing.
 
     Attributes:
         diagrams: Ordered routed diagrams for each selected step.
         canvas_bounds: Post-routing shared union canvas rectangle.
         typography: Canonical ``TypographySpec`` used during measurement.
+        font_source: Immutable, picklable ``FontSource`` backing measurement
+            and raster text outlines.
     """
 
     diagrams: tuple[routing.RoutedDiagram, ...]
     canvas_bounds: measure.Rect
     typography: themes.TypographySpec
+    font_source: fonts.FontSource = field(
+        default_factory=fonts.bundled_font_source
+    )
 
 
 def _resolve_layout(
@@ -169,6 +183,20 @@ def _resolve_theme(
     return spec
 
 
+def _resolve_output_renderer(
+    fmt: str,
+    reg: registry.Registry[output_mod.OutputRenderer] | None,
+) -> output_mod.OutputRenderer:
+    """Resolve an output format name via local or global ``output_registry``.
+
+    Returns:
+        Resolved ``OutputRenderer``.
+    """
+    canonical = output_mod.normalize_output_format(fmt)
+    active = reg if reg is not None else output_mod.output_registry
+    return active.get(canonical)
+
+
 def build_routed_scene(
     steps: Sequence[model.Step],
     config: RenderConfig | None = None,
@@ -222,6 +250,7 @@ def build_routed_scene(
         diagrams=tuple(routed),
         canvas_bounds=union,
         typography=theme_obj.typography,
+        font_source=engine.font_source,
     )
 
 
@@ -230,23 +259,26 @@ def render_scene_step(
     step_index: int = -1,
     *,
     theme: str | themes.Theme = "default",
-    options: svg.SvgOptions | None = None,
+    options: output_mod.OutputOptions | None = None,
     theme_registry: registry.Registry[themes.Theme] | None = None,
+    output_registry: registry.Registry[output_mod.OutputRenderer] | None = None,
     step_id_suffix: bool = False,
-) -> str:
-    """Render a single step from a cached ``RoutedScene`` as accessible SVG.
+) -> output_mod.RenderedDiagram:
+    """Render a single step from a cached ``RoutedScene``.
 
     Args:
         scene: Pre-built ``RoutedScene``.
         step_index: Zero-based or negative index into ``scene.diagrams``.
         theme: Theme adapter name or instance sharing ``scene.typography``.
-        options: Optional ``SvgOptions``.
+        options: Optional ``OutputOptions`` (defaults to ``SvgOptions()``).
         theme_registry: Optional local theme registry override.
-        step_id_suffix: When ``True``, append ``step-{idx}-`` to ``id_prefix``
-            so multiple steps embedded in one document have unique ARIA IDs.
+        output_registry: Optional local output format registry override.
+        step_id_suffix: When ``True`` and rendering SVG, append
+            ``step-{idx}-`` to ``id_prefix`` so multiple SVGs embedded in one
+            document have unique ARIA IDs.
 
     Returns:
-        Accessible SVG document string.
+        Encoded ``RenderedDiagram`` for the requested step and format.
 
     Raises:
         ValidationError: If ``step_index`` is out of range or ``theme``'s
@@ -259,14 +291,90 @@ def render_scene_step(
             f"step_index {step_index} out of range for {total} step(s)."
         )
     theme_obj = _resolve_theme(theme, theme_registry)
-    opts = options if options is not None else svg.SvgOptions()
-    if step_id_suffix:
+    opts: output_mod.OutputOptions = (
+        options if options is not None else svg.SvgOptions()
+    )
+    if step_id_suffix and isinstance(opts, svg.SvgOptions):
         opts = replace(opts, id_prefix=f"{opts.id_prefix}step-{idx}-")
-    return svg.render_svg(
+    renderer = _resolve_output_renderer(opts.format, output_registry)
+    return renderer.render(
         scene.diagrams[idx],
         theme=theme_obj,
         options=opts,
         canvas_bounds=scene.canvas_bounds,
+        font_source=scene.font_source,
+    )
+
+
+def iter_scene_steps(
+    scene: RoutedScene,
+    *,
+    theme: str | themes.Theme = "default",
+    options: output_mod.OutputOptions | None = None,
+    theme_registry: registry.Registry[themes.Theme] | None = None,
+    output_registry: registry.Registry[output_mod.OutputRenderer] | None = None,
+    step_id_suffix: bool | None = None,
+) -> Iterator[output_mod.RenderedDiagram]:
+    """Stream rendered diagrams one step at a time from a ``RoutedScene``.
+
+    Args:
+        scene: Pre-built ``RoutedScene``.
+        theme: Theme adapter name or instance sharing ``scene.typography``.
+        options: Optional ``OutputOptions`` (defaults to ``SvgOptions()``).
+        theme_registry: Optional local theme registry override.
+        output_registry: Optional local output format registry override.
+        step_id_suffix: Whether to append ``step-{idx}-`` ARIA prefixes on SVG
+            output (defaults to ``len(scene.diagrams) > 1``).
+
+    Yields:
+        Encoded ``RenderedDiagram`` for each step in chronological order.
+    """
+    use_suffix = (
+        len(scene.diagrams) > 1 if step_id_suffix is None else step_id_suffix
+    )
+    for idx in range(len(scene.diagrams)):
+        yield render_scene_step(
+            scene,
+            idx,
+            theme=theme,
+            options=options,
+            theme_registry=theme_registry,
+            output_registry=output_registry,
+            step_id_suffix=use_suffix,
+        )
+
+
+def iter_trace_steps(
+    trace: model.Trace,
+    *,
+    breakpoints: Sequence[int] | None = None,
+    all_steps: bool = False,
+    config: RenderConfig | None = None,
+) -> Iterator[output_mod.RenderedDiagram]:
+    """Select and stream one or more rendered steps from a parsed ``Trace``.
+
+    Args:
+        trace: Parsed modern ``Trace``.
+        breakpoints: Optional 1-based line numbers to select.
+        all_steps: Select every step in chronological order.
+        config: Optional ``RenderConfig``.
+
+    Yields:
+        Encoded ``RenderedDiagram`` instances matching selected steps in order.
+    """
+    cfg = config if config is not None else RenderConfig()
+    selected = model.select_steps(
+        trace,
+        breakpoints=breakpoints,
+        all_steps=all_steps,
+    )
+    scene = build_routed_scene(selected, cfg)
+    yield from iter_scene_steps(
+        scene,
+        theme=cfg.theme,
+        options=cfg.output,
+        theme_registry=cfg.theme_registry,
+        output_registry=cfg.output_registry,
     )
 
 
@@ -276,12 +384,12 @@ def render_trace_steps(
     breakpoints: Sequence[int] | None = None,
     all_steps: bool = False,
     config: RenderConfig | None = None,
-) -> tuple[str, ...]:
-    """Select and render one or more steps from a parsed ``Trace`` to SVG.
+) -> tuple[output_mod.RenderedDiagram, ...]:
+    """Select and render one or more steps from a parsed ``Trace``.
 
-    When multiple steps are selected, each SVG receives a distinct step-scoped
-    ARIA ID suffix (``step-0-``, ``step-1-``, ...) and shares unified stack
-    column widths and post-routing union canvas bounds.
+    When multiple steps are selected, each step shares unified stack column
+    widths and post-routing union canvas bounds (and distinct step-scoped ARIA
+    ID suffixes for SVG output).
 
     Args:
         trace: Parsed modern ``Trace``.
@@ -290,26 +398,15 @@ def render_trace_steps(
         config: Optional ``RenderConfig``.
 
     Returns:
-        Tuple of accessible SVG strings matching selected steps in order.
+        Tuple of ``RenderedDiagram`` matching selected steps in order.
     """
-    cfg = config if config is not None else RenderConfig()
-    selected = model.select_steps(
-        trace,
-        breakpoints=breakpoints,
-        all_steps=all_steps,
-    )
-    scene = build_routed_scene(selected, cfg)
-    multi = len(scene.diagrams) > 1
     return tuple(
-        render_scene_step(
-            scene,
-            idx,
-            theme=cfg.theme,
-            options=cfg.svg_options,
-            theme_registry=cfg.theme_registry,
-            step_id_suffix=multi,
+        iter_trace_steps(
+            trace,
+            breakpoints=breakpoints,
+            all_steps=all_steps,
+            config=config,
         )
-        for idx in range(len(scene.diagrams))
     )
 
 
@@ -318,8 +415,8 @@ def render_trace(
     *,
     step_index: int = -1,
     config: RenderConfig | None = None,
-) -> str:
-    """Render a single step from a parsed ``Trace`` as an accessible SVG.
+) -> output_mod.RenderedDiagram:
+    """Render a single step from a parsed ``Trace``.
 
     Args:
         trace: Parsed modern ``Trace``.
@@ -328,7 +425,7 @@ def render_trace(
         config: Optional ``RenderConfig``.
 
     Returns:
-        Accessible SVG document string.
+        Encoded ``RenderedDiagram``.
 
     Raises:
         ValidationError: If ``trace`` has no steps or ``step_index`` is invalid.
@@ -347,8 +444,9 @@ def render_trace(
         scene,
         0,
         theme=cfg.theme,
-        options=cfg.svg_options,
+        options=cfg.output,
         theme_registry=cfg.theme_registry,
+        output_registry=cfg.output_registry,
     )
 
 
@@ -408,7 +506,7 @@ def trace_java(
     return model.parse_modern_trace(raw)
 
 
-def render_java_steps(
+def iter_java_steps(
     source: str | Path,
     *,
     breakpoints: Sequence[int] | None = None,
@@ -416,8 +514,8 @@ def render_java_steps(
     accumulate_breakpoints: bool = False,
     trace_options: TraceOptions | None = None,
     render_config: RenderConfig | None = None,
-) -> tuple[str, ...]:
-    """Trace Java source and render all captured steps as accessible SVGs.
+) -> Iterator[output_mod.RenderedDiagram]:
+    """Trace Java source and stream all captured steps one diagram at a time.
 
     Args:
         source: Path to a ``.java`` file or inline Java source string.
@@ -427,8 +525,8 @@ def render_java_steps(
         trace_options: Optional ``TraceOptions``.
         render_config: Optional ``RenderConfig``.
 
-    Returns:
-        Tuple of accessible SVG strings in chronological order.
+    Yields:
+        Encoded ``RenderedDiagram`` instances in chronological order.
     """
     trace = trace_java(
         source,
@@ -442,10 +540,44 @@ def render_java_steps(
         or accumulate_breakpoints
         or (breakpoints is not None and len(set(breakpoints)) > 1)
     )
-    return render_trace_steps(
+    yield from iter_trace_steps(
         trace,
         all_steps=multi,
         config=render_config,
+    )
+
+
+def render_java_steps(
+    source: str | Path,
+    *,
+    breakpoints: Sequence[int] | None = None,
+    all_breakpoints: bool = False,
+    accumulate_breakpoints: bool = False,
+    trace_options: TraceOptions | None = None,
+    render_config: RenderConfig | None = None,
+) -> tuple[output_mod.RenderedDiagram, ...]:
+    """Trace Java source and render all captured steps.
+
+    Args:
+        source: Path to a ``.java`` file or inline Java source string.
+        breakpoints: Optional 1-based breakpoint line numbers.
+        all_breakpoints: Capture every reachable executable breakpoint.
+        accumulate_breakpoints: Accumulate repeated hits at breakpoint lines.
+        trace_options: Optional ``TraceOptions``.
+        render_config: Optional ``RenderConfig``.
+
+    Returns:
+        Tuple of ``RenderedDiagram`` instances in chronological order.
+    """
+    return tuple(
+        iter_java_steps(
+            source,
+            breakpoints=breakpoints,
+            all_breakpoints=all_breakpoints,
+            accumulate_breakpoints=accumulate_breakpoints,
+            trace_options=trace_options,
+            render_config=render_config,
+        )
     )
 
 
@@ -455,8 +587,8 @@ def render_java(
     breakpoint: int | None = None,
     trace_options: TraceOptions | None = None,
     render_config: RenderConfig | None = None,
-) -> str:
-    """Trace Java source and render a single snapshot as an accessible SVG.
+) -> output_mod.RenderedDiagram:
+    """Trace Java source and render a single snapshot.
 
     Args:
         source: Path to a ``.java`` file or inline Java source string.
@@ -466,7 +598,7 @@ def render_java(
         render_config: Optional ``RenderConfig``.
 
     Returns:
-        Accessible SVG document string.
+        Encoded ``RenderedDiagram``.
     """
     bps = (breakpoint,) if breakpoint is not None else None
     trace = trace_java(

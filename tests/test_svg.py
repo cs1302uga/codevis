@@ -56,14 +56,20 @@ def test_svg_accessibility_metadata_and_elementtree_roundtrip() -> None:
     """Generated SVG parses cleanly, has ARIA links, textLength, and CSS."""
     trace = _load_fixture("modern_complex_087ff44.json")
     cfg = pipeline.RenderConfig(
-        svg_options=svg.SvgOptions(
+        output=svg.SvgOptions(
             color_mode="adaptive",
             scale=1.5,
             id_prefix="demo-",
             lang="en",
         )
     )
-    xml_text = pipeline.render_trace(trace, config=cfg)
+    rendered = pipeline.render_trace(trace, config=cfg)
+    assert rendered.format == "svg"
+    assert rendered.mime_type == "image/svg+xml"
+    assert rendered.extension == ".svg"
+    assert rendered.width_px is None
+    assert rendered.height_px is None
+    xml_text = rendered.text
 
     # No ns0 prefixes emitted.
     assert "ns0:" not in xml_text
@@ -193,7 +199,7 @@ def test_svg_handles_nul_control_chars_and_cycles_safely() -> None:
         ],
     }
     trace = model.parse_modern_trace(raw)
-    xml_text = pipeline.render_trace(trace)
+    xml_text = pipeline.render_trace(trace).text
     assert "\x00" not in xml_text
     assert "\x07" not in xml_text
     root = ET.fromstring(xml_text)
@@ -206,15 +212,13 @@ def test_multistep_svg_shares_viewbox_and_distinct_aria_ids() -> None:
     svgs = pipeline.render_trace_steps(
         trace,
         all_steps=True,
-        config=pipeline.RenderConfig(
-            svg_options=svg.SvgOptions(id_prefix="seq-")
-        ),
+        config=pipeline.RenderConfig(output=svg.SvgOptions(id_prefix="seq-")),
     )
     assert len(svgs) == len(trace.steps)
     viewboxes = set()
     title_ids = set()
     for idx, doc in enumerate(svgs):
-        root = ET.fromstring(doc)
+        root = ET.fromstring(doc.text)
         viewboxes.add(root.attrib["viewBox"])
         tid = root.attrib["aria-labelledby"]
         did = root.attrib["aria-describedby"]
@@ -269,13 +273,13 @@ def test_routed_scene_theme_swap_reuses_layout_and_rejects_typo_mismatch() -> (
 
     svg_default = pipeline.render_scene_step(
         scene, 0, theme="default", options=svg.SvgOptions(color_mode="light")
-    )
+    ).text
     svg_hc = pipeline.render_scene_step(
         scene,
         0,
         theme="high-contrast",
         options=svg.SvgOptions(color_mode="dark"),
-    )
+    ).text
     # Neither re-render re-invoked layout or routing.
     assert layout_calls == 1
     assert router_calls == 1
@@ -306,16 +310,16 @@ def test_same_theme_different_color_modes_emit_disjoint_css_selectors() -> None:
 
     s_light = pipeline.render_scene_step(
         scene, 0, theme="default", options=svg.SvgOptions(color_mode="light")
-    )
+    ).text
     s_dark = pipeline.render_scene_step(
         scene, 0, theme="default", options=svg.SvgOptions(color_mode="dark")
-    )
+    ).text
     s_auto = pipeline.render_scene_step(
         scene, 0, theme="default", options=svg.SvgOptions(color_mode="auto")
-    )
+    ).text
     s_adapt = pipeline.render_scene_step(
         scene, 0, theme="default", options=svg.SvgOptions(color_mode="adaptive")
-    )
+    ).text
 
     assert (
         '[data-codevis-palette="default"][data-codevis-theme="light"]'

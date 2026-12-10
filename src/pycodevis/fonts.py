@@ -6,12 +6,14 @@ Windows without depending on system-installed fonts or rasterizer hinting.
 """
 
 import functools
+import hashlib
 import io
 import math
+import re
 import threading
 import unicodedata
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
 from typing import Any
@@ -33,6 +35,7 @@ BUNDLED_FONT_SHA256 = (
 _USE_TYPO_METRICS_BIT = 1 << 7
 _ZWJ = "\u200d"
 _VARIATION_SELECTORS = frozenset(("\ufe0e", "\ufe0f"))
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _canonicalize_pairs[V](
@@ -111,6 +114,108 @@ class FontStyle:
 
 
 @dataclass(frozen=True)
+class FontSource:
+    """Immutable, picklable SFNT font resource identity and bytes.
+
+    Attributes:
+        family: Preferred typographic family name (SFNT ``nameID 16``, falling
+            back to ``nameID 1``).
+        sha256: Lowercase 64-character hex SHA-256 digest of ``data``.
+        data: Raw TTF/OTF font bytes (excluded from ``repr`` and equality).
+    """
+
+    family: str
+    sha256: str
+    data: bytes = field(repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        """Validate ``data`` and verify ``sha256`` matches ``data``.
+
+        Raises:
+            FontMetricsError: If ``data`` is not ``bytes``, ``sha256`` is not a
+                64-character lowercase hex digest, or the digest does not match
+                ``data``.
+        """
+        if not isinstance(self.data, bytes):
+            raise errors.FontMetricsError(
+                f"FontSource.data must be bytes; got {type(self.data).__name__}."
+            )
+        if not isinstance(self.sha256, str) or not _SHA256_HEX_RE.fullmatch(
+            self.sha256
+        ):
+            raise errors.FontMetricsError(
+                f"FontSource.sha256 must be a 64-character lowercase hex "
+                f"digest; got {self.sha256!r}."
+            )
+        actual = hashlib.sha256(self.data).hexdigest()
+        if actual != self.sha256:
+            raise errors.FontMetricsError(
+                f"FontSource.sha256 mismatch: expected {self.sha256}, "
+                f"actual {actual}."
+            )
+
+    def __reduce__(self) -> tuple[Any, tuple[Any, ...]]:
+        """Pickle bundled Recursive VF as a tiny singleton reference.
+
+        Returns:
+            Pickle reduction tuple.
+        """
+        if self.sha256 == BUNDLED_FONT_SHA256:
+            return (bundled_font_source, ())
+        return (FontSource, (self.family, self.sha256, self.data))
+
+
+@dataclass(frozen=True)
+class PositionedGlyph:
+    """Single shaped glyph placement in SVG pixel units.
+
+    Attributes:
+        glyph_id: OpenType glyph ID (``0`` for ``.notdef`` fallback runs).
+        x_advance: Horizontal logical advance in SVG pixels.
+        x_offset: Horizontal glyph offset from pen origin in SVG pixels.
+        y_offset: Vertical glyph offset (positive upward) in SVG pixels.
+    """
+
+    glyph_id: int
+    x_advance: float
+    x_offset: float
+    y_offset: float
+
+
+def _extract_sfnt_family(tt_font: ttLib.TTFont) -> str:
+    """Extract preferred typographic family name (nameID 16, else nameID 1).
+
+    Returns:
+        Extracted family name, or empty string if absent.
+    """
+    if "name" not in tt_font:
+        return ""
+    name_table: Any = tt_font["name"]
+    for name_id in (16, 1):
+        val = name_table.getDebugName(name_id)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+@functools.lru_cache(maxsize=1)
+def bundled_font_source() -> FontSource:
+    """Return the singleton ``FontSource`` for bundled Recursive VF.
+
+    Returns:
+        Frozen ``FontSource`` for ``Recursive_VF_1.085.ttf``.
+    """
+    raw = (
+        resources
+        .files("pycodevis.assets")
+        .joinpath(BUNDLED_FONT_FILENAME)
+        .read_bytes()
+    )
+    digest = hashlib.sha256(raw).hexdigest()
+    return FontSource(family="Recursive", sha256=digest, data=raw)
+
+
+@dataclass(frozen=True)
 class VerticalMetrics:
     """Font-wide vertical metrics scaled to SVG pixels.
 
@@ -175,23 +280,22 @@ def _is_wide_or_emoji(ch: str) -> bool:
     return 0x2600 <= code <= 0x27BF
 
 
-def _count_grapheme_clusters(segment: str) -> tuple[int, int]:
-    """Count ``(wide_clusters, narrow_clusters)`` in a ``.notdef`` text slice.
+def _grapheme_em_widths(segment: str) -> tuple[float, ...]:
+    """Return per-cluster fallback advance multipliers (em) for ``segment``.
 
     Groups combining marks, variation selectors, skin-tone modifiers, ZWJ
     sequences, and regional-indicator flag pairs so multi-codepoint emoji count
-    as one visible glyph rather than one per code point.
+    as one visible glyph (``1.0`` em) and narrow scripts count as ``0.6`` em.
 
     Args:
         segment: Substring mapped to ``.notdef`` glyphs.
 
     Returns:
-        Tuple ``(wide_count, narrow_count)`` of visual fallback clusters.
+        Tuple of per-grapheme-cluster advance widths in em units.
     """
     if not segment:
-        return (0, 0)
-    wide = 0
-    narrow = 0
+        return ()
+    widths: list[float] = []
     idx = 0
     length = len(segment)
     while idx < length:
@@ -220,11 +324,43 @@ def _count_grapheme_clusters(segment: str) -> tuple[int, int]:
                 cluster_wide = True
                 continue
             break
-        if cluster_wide:
-            wide += 1
-        else:
-            narrow += 1
-    return (wide, narrow)
+        widths.append(1.0 if cluster_wide else 0.6)
+    return tuple(widths)
+
+
+def _notdef_run_slice(
+    text: str,
+    infos: Any,
+    start_idx: int,
+    end_idx: int,
+    *,
+    is_rtl: bool,
+) -> str:
+    """Slice the logical substring covered by a contiguous ``.notdef`` run.
+
+    Handles both LTR (non-decreasing HarfBuzz clusters) and RTL (non-increasing
+    HarfBuzz clusters) buffers without double-counting shared clusters.
+
+    Args:
+        text: Full input string passed to HarfBuzz.
+        infos: ``buf.glyph_infos`` sequence from HarfBuzz.
+        start_idx: Inclusive start index of the ``.notdef`` run in ``infos``.
+        end_idx: Exclusive end index of the ``.notdef`` run in ``infos``.
+        is_rtl: Whether ``buf.direction == "rtl"``.
+
+    Returns:
+        Logical slice of ``text`` belonging to ``infos[start_idx:end_idx]``.
+    """
+    num_glyphs = len(infos)
+    if is_rtl:
+        lo = int(infos[end_idx - 1].cluster)
+        hi = int(infos[start_idx - 1].cluster) if start_idx > 0 else len(text)
+    else:
+        lo = int(infos[start_idx].cluster)
+        hi = int(infos[end_idx].cluster) if end_idx < num_glyphs else len(text)
+    if hi <= lo:
+        return ""
+    return text[lo:hi]
 
 
 class FontMetricsEngine:
@@ -285,6 +421,7 @@ class FontMetricsEngine:
             ) from exc
 
         self._upem: int = int(self._face.upem)
+        self._glyph_count: int = int(self._face.glyph_count)
         if self._upem <= 0:
             raise errors.FontMetricsError(
                 f"Font has invalid unitsPerEm: {self._upem}."
@@ -332,16 +469,36 @@ class FontMetricsEngine:
                 float(hhea.lineGap),
             )
 
+        family_name = _extract_sfnt_family(tt_font)
         tt_font.close()
+
+        raw_sha = hashlib.sha256(raw_bytes).hexdigest()
+        self._font_source = (
+            bundled_font_source()
+            if raw_sha == BUNDLED_FONT_SHA256
+            else FontSource(
+                family=family_name or "Unknown",
+                sha256=raw_sha,
+                data=raw_bytes,
+            )
+        )
 
         self._lock = threading.Lock()
         self._hb_fonts: dict[tuple[tuple[str, float], ...], Any] = {}
+        self._outline_cache: dict[
+            tuple[tuple[tuple[str, float], ...], int], str
+        ] = {}
         self._measure_cached = functools.lru_cache(maxsize=cache_maxsize)(
             self._measure_uncached
         )
         self._vertical_cached = functools.lru_cache(maxsize=256)(
             self._vertical_uncached
         )
+
+    @property
+    def font_source(self) -> FontSource:
+        """Immutable SFNT font resource backing this metrics engine."""
+        return self._font_source
 
     @property
     def units_per_em(self) -> int:
@@ -532,6 +689,7 @@ class FontMetricsEngine:
             _HB.shape(hb_font, buf, feature_dict or None)
             infos = buf.glyph_infos
             positions = buf.glyph_positions
+            is_rtl = buf.direction == "rtl"
 
             pen_x = 0.0
             ink_left = math.inf
@@ -544,26 +702,23 @@ class FontMetricsEngine:
             while idx < num_glyphs:
                 info = infos[idx]
                 if info.codepoint == 0:
-                    start_cluster = int(info.cluster)
                     end_idx = idx + 1
                     while (
                         end_idx < num_glyphs and infos[end_idx].codepoint == 0
                     ):
                         end_idx += 1
-                    end_cluster = (
-                        int(infos[end_idx].cluster)
-                        if end_idx < num_glyphs
-                        else len(text)
+                    em_widths = _grapheme_em_widths(
+                        _notdef_run_slice(
+                            text, infos, idx, end_idx, is_rtl=is_rtl
+                        )
                     )
-                    lo = min(start_cluster, end_cluster)
-                    hi = max(start_cluster, end_cluster)
-                    wide, narrow = _count_grapheme_clusters(text[lo:hi])
-                    fallback_adv = (wide * 1.0 + narrow * 0.6) * size_px
-                    ink_left = min(ink_left, pen_x)
-                    ink_right = max(ink_right, pen_x + fallback_adv)
-                    ink_top = min(ink_top, -vmetrics.ascender)
-                    ink_bottom = max(ink_bottom, vmetrics.descender)
-                    pen_x += fallback_adv
+                    if em_widths:
+                        fallback_adv = sum(em_widths) * size_px
+                        ink_left = min(ink_left, pen_x)
+                        ink_right = max(ink_right, pen_x + fallback_adv)
+                        ink_top = min(ink_top, -vmetrics.ascender)
+                        ink_bottom = max(ink_bottom, vmetrics.descender)
+                        pen_x += fallback_adv
                     idx = end_idx
                     continue
 
@@ -601,6 +756,173 @@ class FontMetricsEngine:
             baseline_offset=baseline_offset,
         )
 
+    def shape_run(
+        self,
+        text: str,
+        style: FontStyle,
+    ) -> tuple[PositionedGlyph, ...]:
+        """Shape ``text`` into positioned glyphs matching ``measure_text``.
+
+        Preserves exact HarfBuzz advances, variation axes, OpenType features,
+        and grapheme-cluster fallback advances for ``.notdef`` runs.
+
+        Args:
+            text: Text run to shape.
+            style: Font style specifying size, variation axes, and features.
+
+        Returns:
+            Ordered tuple of ``PositionedGlyph`` placements in SVG pixels.
+
+        Raises:
+            FontMetricsError: If ``style`` specifies invalid variation axes.
+        """
+        self._validate_variations(style.variations)
+        if not text:
+            return ()
+
+        scale = style.size_px / float(self._upem)
+        feature_dict = {tag: bool(val) for tag, val in style.features}
+        out: list[PositionedGlyph] = []
+
+        with self._lock:
+            hb_font = self._get_hb_font(style.variations)
+            buf = _HB.Buffer()
+            buf.add_str(text)
+            buf.guess_segment_properties()
+            _HB.shape(hb_font, buf, feature_dict or None)
+            infos = buf.glyph_infos
+            positions = buf.glyph_positions
+            is_rtl = buf.direction == "rtl"
+
+            idx = 0
+            num_glyphs = len(infos)
+            while idx < num_glyphs:
+                info = infos[idx]
+                if info.codepoint == 0:
+                    end_idx = idx + 1
+                    while (
+                        end_idx < num_glyphs and infos[end_idx].codepoint == 0
+                    ):
+                        end_idx += 1
+                    em_widths = _grapheme_em_widths(
+                        _notdef_run_slice(
+                            text, infos, idx, end_idx, is_rtl=is_rtl
+                        )
+                    )
+                    for em_w in em_widths:
+                        out.append(
+                            PositionedGlyph(
+                                glyph_id=0,
+                                x_advance=em_w * style.size_px,
+                                x_offset=0.0,
+                                y_offset=0.0,
+                            )
+                        )
+                    idx = end_idx
+                    continue
+
+                pos = positions[idx]
+                out.append(
+                    PositionedGlyph(
+                        glyph_id=int(info.codepoint),
+                        x_advance=float(pos.x_advance) * scale,
+                        x_offset=float(pos.x_offset) * scale,
+                        y_offset=float(pos.y_offset) * scale,
+                    )
+                )
+                idx += 1
+        return tuple(out)
+
+    def glyph_outline_svg(
+        self,
+        glyph_id: int,
+        variations: tuple[tuple[str, float], ...] = (),
+    ) -> str:
+        """Return SVG path ``d`` commands for ``glyph_id`` in y-down font units.
+
+        Results are cached per ``(variations, glyph_id)`` so repeated glyphs
+        across multi-step traces or batch exports extract outlines once.
+
+        Args:
+            glyph_id: OpenType glyph ID.
+            variations: Canonical variation axis pairs.
+
+        Returns:
+            SVG path ``d`` string in y-down font units (empty for blank glyphs).
+
+        Raises:
+            FontMetricsError: If ``glyph_id`` is out of range or ``variations``
+                contains unknown, non-finite, or out-of-range axes.
+        """
+        if (
+            isinstance(glyph_id, bool)
+            or not isinstance(glyph_id, int)
+            or glyph_id < 0
+            or glyph_id >= self._glyph_count
+        ):
+            raise errors.FontMetricsError(
+                f"glyph_id must be an int in [0, {self._glyph_count - 1}]; "
+                f"got {glyph_id!r}."
+            )
+        for axis, value in variations:
+            if (
+                not isinstance(value, (int, float))
+                or isinstance(value, bool)
+                or not math.isfinite(value)
+            ):
+                raise errors.FontMetricsError(
+                    f"Variation axis {axis!r} must be finite; got {value!r}."
+                )
+        canonical_vars = _canonicalize_pairs(
+            tuple((tag, float(val)) for tag, val in variations)
+        )
+        self._validate_variations(canonical_vars)
+        key = (canonical_vars, glyph_id)
+        with self._lock:
+            cached = self._outline_cache.get(key)
+            if cached is not None:
+                return cached
+            hb_font = self._get_hb_font(canonical_vars)
+            cmds: list[str] = []
+
+            def _move_to(x: float, y: float, _st: Any) -> None:
+                cmds.append(f"M{x:g} {-y:g}")
+
+            def _line_to(x: float, y: float, _st: Any) -> None:
+                cmds.append(f"L{x:g} {-y:g}")
+
+            def _quad_to(
+                cx: float, cy: float, x: float, y: float, _st: Any
+            ) -> None:
+                cmds.append(f"Q{cx:g} {-cy:g} {x:g} {-y:g}")
+
+            def _cubic_to(
+                c1x: float,
+                c1y: float,
+                c2x: float,
+                c2y: float,
+                x: float,
+                y: float,
+                _st: Any,
+            ) -> None:
+                cmds.append(f"C{c1x:g} {-c1y:g} {c2x:g} {-c2y:g} {x:g} {-y:g}")
+
+            def _close_path(_st: Any) -> None:
+                cmds.append("Z")
+
+            draw_funcs = _HB.DrawFuncs()
+            draw_funcs.set_move_to_func(_move_to)
+            draw_funcs.set_line_to_func(_line_to)
+            draw_funcs.set_quadratic_to_func(_quad_to)
+            draw_funcs.set_cubic_to_func(_cubic_to)
+            draw_funcs.set_close_path_func(_close_path)
+            hb_font.draw_glyph(glyph_id, draw_funcs)
+            path_d = "".join(cmds)
+            if len(self._outline_cache) >= 8192:
+                self._outline_cache.clear()
+            self._outline_cache[key] = path_d
+            return path_d
+
     def cache_info(self) -> Any:
         """Return LRU cache statistics for text measurements.
 
@@ -618,3 +940,19 @@ def default_font_engine() -> FontMetricsEngine:
         Singleton ``FontMetricsEngine`` loaded from bundled Recursive VF.
     """
     return FontMetricsEngine()
+
+
+@functools.lru_cache(maxsize=8)
+def font_engine_for_source(source: FontSource) -> FontMetricsEngine:
+    """Return a cached ``FontMetricsEngine`` matching ``source``.
+
+    Args:
+        source: Immutable ``FontSource`` carried on a ``RoutedScene``.
+
+    Returns:
+        Shared ``default_font_engine()`` for bundled Recursive VF, or a cached
+        custom ``FontMetricsEngine`` initialized from ``source.data``.
+    """
+    if source.sha256 == BUNDLED_FONT_SHA256:
+        return default_font_engine()
+    return FontMetricsEngine(font_bytes=source.data)
