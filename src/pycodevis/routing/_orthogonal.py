@@ -1,4 +1,4 @@
-"""Orthogonal visibility-graph A* connector router with exterior fallback."""
+"""Orthogonal visibility-graph A* connector router with snapped merge buses."""
 
 import heapq
 import itertools
@@ -11,9 +11,16 @@ from pycodevis.routing import _base, _geometry
 
 BEND_PENALTY = 18.0
 SHAFT_PENALTY = 48.0
+DIFF_TARGET_SHAFT_PENALTY = 400.0
+CROSSING_PENALTY = 120.0
 MAX_ASTAR_EXPANSIONS = 10_000
 SOURCE_EXIT_GAP = 10.0
 TARGET_APPROACH_GAP = 12.0
+BUS_GAP = 18.0
+BUS_SPLIT_STEP = 8.0
+MIN_PERP_STEM = 12.0
+ELBOW_RADIUS = 8.0
+ARROW_RETRACT = _geometry.ARROW_LENGTH * 0.55
 
 
 @dataclass(frozen=True)
@@ -24,6 +31,30 @@ class _RoutedSegmentRecord:
     p2: measure.Point
     target_id: str
     target_tip: measure.Point
+
+
+@dataclass(frozen=True)
+class _PortMeta:
+    """Precomputed anchor, exit stub, and arrival side for one connector."""
+
+    dot: measure.Point
+    stub: measure.Point
+    side: str
+    is_self: bool
+
+
+@dataclass(frozen=True)
+class _TrunkPlan:
+    """Planned merge-bus geometry for one ``(target_id, side, is_active)``."""
+
+    target_id: str
+    side: str
+    is_active: bool
+    bus_coord: float
+    join_point: measure.Point
+    tip_point: measure.Point
+    arrowhead: _base.ArrowHead
+    members: tuple[measure.PortSpec, ...]
 
 
 def _order_ports(
@@ -60,100 +91,63 @@ def _order_ports(
     return sorted(valid, key=_key)
 
 
-def _choose_target_arrival(
-    source_exit: measure.Point,
+def _bottom_corridor_open(
     target_box: layout.PlacedBox,
-    *,
-    is_self: bool,
-    slot_index: int,
-    slot_count: int,
-) -> tuple[measure.Point, measure.Point]:
-    """Select an unquantized boundary tip and perpendicular approach point.
+    all_boxes: Sequence[layout.PlacedBox],
+) -> bool:
+    """Return whether a horizontal corridor directly below ``target_box`` is open.
 
     Args:
-        source_exit: Point just outside the source value/owner box.
-        target_box: Placed target heap box.
-        is_self: ``True`` when owner and target are the same heap box.
-        slot_index: Arrival slot index among edges sharing the same side.
-        slot_count: Total edges arriving on that side.
+        target_box: Target heap box.
+        all_boxes: All placed boxes in the diagram.
 
     Returns:
-        Tuple ``(approach_pt, tip_pt)`` where ``tip_pt`` sits strictly on
-        ``target_box.body_bounds``.
+        ``True`` if no other box intersects the bottom stem band.
+    """
+    band = measure.Rect(
+        x=target_box.body_bounds.left,
+        y=target_box.bounds.bottom + 2.0,
+        width=target_box.body_bounds.width,
+        height=MIN_PERP_STEM + 4.0,
+    )
+    return not any(
+        pb.box.id != target_box.box.id and pb.bounds.intersects(band)
+        for pb in all_boxes
+    )
+
+
+def _classify_arrival_side(
+    stub_pt: measure.Point,
+    target_box: layout.PlacedBox,
+    all_boxes: Sequence[layout.PlacedBox],
+    *,
+    is_self: bool,
+) -> str:
+    """Classify the arrival side (``"left"`` or ``"bottom"``) for a connector.
+
+    Args:
+        stub_pt: Source exit coordinate outside the owner box.
+        target_box: Placed target heap box.
+        all_boxes: All placed boxes in the diagram.
+        is_self: ``True`` when owner and target are the same box.
+
+    Returns:
+        ``"bottom"`` or ``"left"``.
     """
     body = target_box.body_bounds
-    frac = (slot_index + 1) / (slot_count + 1)
     if is_self:
-        # Loop cleanly to the left edge of the object body.
-        tip_y = body.top + body.height * frac
-        tip = measure.Point(body.left, tip_y)
-        approach = measure.Point(
-            min(target_box.bounds.left, body.left) - TARGET_APPROACH_GAP,
-            tip_y,
+        return (
+            "bottom" if _bottom_corridor_open(target_box, all_boxes) else "left"
         )
-        return (approach, tip)
-
-    if source_exit.x <= body.left - 4.0:
-        # Target is to the right of source: approach left boundary.
-        if slot_count == 1:
-            tip_y = max(
-                body.top + 6.0,
-                min(body.bottom - 6.0, source_exit.y),
-            )
-            if body.height < 14.0:
-                tip_y = body.cy
-        else:
-            pad = min(6.0, body.height * 0.2)
-            tip_y = (
-                body.top
-                + pad
-                + (body.height - 2.0 * pad)
-                * (slot_index / max(1, slot_count - 1))
-            )
-        tip = measure.Point(body.left, tip_y)
-        approach = measure.Point(
-            min(target_box.bounds.left, body.left) - TARGET_APPROACH_GAP,
-            tip_y,
-        )
-        return (approach, tip)
-
-    if source_exit.y < target_box.bounds.top:
-        # Source is above target: approach top of body (above header if needed
-        # we still land on body_bounds.left or bottom to avoid crossing header).
-        tip_y = body.top + body.height * frac
-        tip = measure.Point(body.left, tip_y)
-        approach = measure.Point(
-            min(target_box.bounds.left, body.left) - TARGET_APPROACH_GAP,
-            tip_y,
-        )
-        return (approach, tip)
-
-    # Target is left of or aligned below source: arrive on bottom or left edge.
-    if source_exit.x >= body.right + 4.0:
-        pad = min(6.0, body.width * 0.2)
-        if slot_count == 1:
-            tip_x = body.cx
-        else:
-            tip_x = (
-                body.left
-                + pad
-                + (body.width - 2.0 * pad)
-                * (slot_index / max(1, slot_count - 1))
-            )
-        tip = measure.Point(tip_x, body.bottom)
-        approach = measure.Point(
-            tip_x,
-            max(target_box.bounds.bottom, body.bottom) + TARGET_APPROACH_GAP,
-        )
-        return (approach, tip)
-
-    tip_y = body.top + body.height * frac
-    tip = measure.Point(body.left, tip_y)
-    approach = measure.Point(
-        min(target_box.bounds.left, body.left) - TARGET_APPROACH_GAP,
-        tip_y,
-    )
-    return (approach, tip)
+    if stub_pt.x <= body.left - 4.0:
+        return "left"
+    if stub_pt.y < target_box.bounds.top:
+        return "left"
+    if stub_pt.y > target_box.bounds.bottom and stub_pt.x > body.left:
+        return "bottom"
+    if stub_pt.x >= body.right + 4.0:
+        return "bottom"
+    return "left"
 
 
 def _segment_hits_any(
@@ -164,6 +158,68 @@ def _segment_hits_any(
     """Return whether segment ``p1->p2`` intersects any obstacle rect."""
     return any(
         _geometry.segment_intersects_rect(p1, p2, obs) for obs in obstacles
+    )
+
+
+def _seg_crosses_diff_target(
+    p1: measure.Point,
+    p2: measure.Point,
+    existing: Sequence[_RoutedSegmentRecord],
+    target_id: str,
+) -> int:
+    """Count intersections of ``p1->p2`` with different-target routed shafts.
+
+    Args:
+        p1: Segment start.
+        p2: Segment end.
+        existing: Previously committed shaft segments.
+        target_id: Destination box ID of the candidate segment.
+
+    Returns:
+        Number of different-target segments intersecting ``p1->p2``.
+    """
+    count = 0
+    for rec in existing:
+        if rec.target_id == target_id:
+            continue
+        if _geometry.segment_to_segment_distance(p1, p2, rec.p1, rec.p2) < 1e-3:
+            count += 1
+    return count
+
+
+def _count_diff_target_crossings(
+    pts: Sequence[measure.Point],
+    existing: Sequence[_RoutedSegmentRecord],
+    target_id: str,
+) -> int:
+    """Count total different-target crossings across a polyline.
+
+    Args:
+        pts: Polyline vertices.
+        existing: Previously committed shaft segments.
+        target_id: Destination box ID.
+
+    Returns:
+        Total crossing count.
+    """
+    return sum(
+        _seg_crosses_diff_target(pts[i], pts[i + 1], existing, target_id)
+        for i in range(len(pts) - 1)
+    )
+
+
+def _polyline_length(pts: Sequence[measure.Point]) -> float:
+    """Compute Manhattan length of a polyline.
+
+    Args:
+        pts: Polyline vertices.
+
+    Returns:
+        Sum of axis-aligned segment lengths.
+    """
+    return sum(
+        abs(pts[i + 1].x - pts[i].x) + abs(pts[i + 1].y - pts[i].y)
+        for i in range(len(pts) - 1)
     )
 
 
@@ -240,8 +296,14 @@ def _try_fast_candidates(
     target_id: str,
     target_tip: measure.Point,
     existing: Sequence[_RoutedSegmentRecord],
+    allow_crossings: bool = False,
 ) -> tuple[measure.Point, ...] | None:
-    """Evaluate 0-bend, 1-bend, and dogleg 2-bend orthogonal candidates.
+    """Score 0-bend, 1-bend, and dogleg 2-bend orthogonal candidates.
+
+    Prefers zero different-target crossings, then fewest bends, then shortest
+    length. When ``allow_crossings`` is ``False`` and every clear candidate
+    crosses a different-target arrow, returns ``None`` so crossing-aware A*
+    can search for a non-crossing detour.
 
     Args:
         stub_pt: Unquantized point just outside the source box.
@@ -250,20 +312,19 @@ def _try_fast_candidates(
         target_id: Destination heap box ID.
         target_tip: Destination boundary tip.
         existing: Previously routed segment records.
+        allow_crossings: Accept crossing candidates when ``True``.
 
     Returns:
-        Clear polyline from ``stub_pt`` to ``approach_pt``, or ``None``.
+        Best clear polyline from ``stub_pt`` to ``approach_pt``, or ``None``.
     """
     candidates: list[tuple[measure.Point, ...]] = []
     if abs(stub_pt.y - approach_pt.y) <= 1e-6:
         candidates.append((stub_pt, approach_pt))
     else:
-        # 1-bend L candidates.
         candidates.extend((
             (stub_pt, measure.Point(approach_pt.x, stub_pt.y), approach_pt),
             (stub_pt, measure.Point(stub_pt.x, approach_pt.y), approach_pt),
         ))
-        # 2-bend doglegs across horizontal and vertical mid-channels.
         mid_x = (stub_pt.x + approach_pt.x) / 2.0
         for dx in (0.0, -10.0, 10.0, -20.0, 20.0):
             cx = mid_x + dx
@@ -274,7 +335,7 @@ def _try_fast_candidates(
                 approach_pt,
             ))
         mid_y = (stub_pt.y + approach_pt.y) / 2.0
-        for dy in (0.0, -12.0, 12.0):
+        for dy in (0.0, -12.0, 12.0, -24.0, 24.0):
             cy = mid_y + dy
             candidates.append((
                 stub_pt,
@@ -283,9 +344,10 @@ def _try_fast_candidates(
                 approach_pt,
             ))
 
+    best: tuple[tuple[int, int, float], tuple[measure.Point, ...]] | None = None
     for cand in candidates:
         simp = _geometry.simplify_polyline(cand)
-        if _polyline_clear(
+        if not _polyline_clear(
             simp,
             obstacles,
             target_id=target_id,
@@ -293,8 +355,17 @@ def _try_fast_candidates(
             existing=existing,
             check_shafts=True,
         ):
-            return simp
-    return None
+            continue
+        crossings = _count_diff_target_crossings(simp, existing, target_id)
+        score = (crossings, max(0, len(simp) - 2), _polyline_length(simp))
+        if best is None or score < best[0]:
+            best = (score, simp)
+
+    if best is None:
+        return None
+    if not allow_crossings and best[0][0] > 0:
+        return None
+    return best[1]
 
 
 def build_visibility_graph(
@@ -377,7 +448,6 @@ def build_visibility_graph(
         adj.setdefault(u, []).append((v, dist, d_uv))
         adj.setdefault(v, []).append((u, dist, d_vu))
 
-    # Connect adjacent collinear nodes horizontally if obstacle-free.
     for row_items in grid_rows.values():
         for pos in range(len(row_items) - 1):
             _, u = row_items[pos]
@@ -386,7 +456,6 @@ def build_visibility_graph(
             if not _segment_hits_any(pu, pv, obstacles):
                 _add_edge(u, v, abs(pv.x - pu.x), 0, 1)
 
-    # Connect adjacent collinear nodes vertically if obstacle-free.
     for col_items in grid_cols.values():
         for pos in range(len(col_items) - 1):
             _, u = col_items[pos]
@@ -405,6 +474,8 @@ def solve_orthogonal_astar(
     goal_idx: int,
     *,
     bend_penalty: float = BEND_PENALTY,
+    shaft_penalty: float = DIFF_TARGET_SHAFT_PENALTY,
+    crossing_penalty: float = CROSSING_PENALTY,
     max_expansions: int = MAX_ASTAR_EXPANSIONS,
     target_id: str = "",
     target_tip: measure.Point | None = None,
@@ -413,8 +484,8 @@ def solve_orthogonal_astar(
     """Solve shortest-cost bend-penalized path on a visibility graph with A*.
 
     State is ``(node_idx, incoming_dir)`` where ``incoming_dir == -1`` at start.
-    The priority queue stores ``(f_score, tie_counter, state)`` so no non-orderable
-    payload is ever compared in ``heapq``.
+    The priority queue stores ``(f_score, tie_counter, state)`` so no
+    non-orderable payload is ever compared in ``heapq``.
 
     Args:
         nodes: Graph node coordinates.
@@ -422,10 +493,12 @@ def solve_orthogonal_astar(
         start_idx: Starting node index.
         goal_idx: Destination node index.
         bend_penalty: Fixed additive cost for each 90-degree direction change.
+        shaft_penalty: Additive penalty for violating ``SHAFT_CLEARANCE``.
+        crossing_penalty: Additive penalty per different-target crossing.
         max_expansions: Hard cap on popped states before returning ``None``.
         target_id: Target box ID for alias corridor exception.
         target_tip: Target boundary tip for alias corridor exception.
-        existing: Previously routed shafts for clearance penalties.
+        existing: Previously routed shafts for clearance/crossing penalties.
 
     Returns:
         Shortest path vertex tuple, or ``None`` if unreachable or capped.
@@ -465,16 +538,22 @@ def solve_orthogonal_astar(
                 bend_penalty if prev_dir != -1 and prev_dir != edge_dir else 0.0
             )
             shaft_cost = 0.0
-            if existing and _segment_conflicts_with_shafts(
-                nodes[u],
-                nodes[v],
-                target_id=target_id,
-                target_tip=tip,
-                existing=existing,
-            ):
-                shaft_cost = SHAFT_PENALTY
+            cross_cost = 0.0
+            if existing:
+                if _segment_conflicts_with_shafts(
+                    nodes[u],
+                    nodes[v],
+                    target_id=target_id,
+                    target_tip=tip,
+                    existing=existing,
+                ):
+                    shaft_cost = shaft_penalty
+                if crossing_penalty > 0.0:
+                    cross_cost = crossing_penalty * _seg_crosses_diff_target(
+                        nodes[u], nodes[v], existing, target_id
+                    )
 
-            cand_g = cur_g + length + turn_cost + shaft_cost
+            cand_g = cur_g + length + turn_cost + shaft_cost + cross_cost
             nxt = (v, edge_dir)
             if cand_g < g_score.get(nxt, math.inf):
                 g_score[nxt] = cand_g
@@ -517,8 +596,427 @@ def _exterior_lane_fallback(
     ))
 
 
+def _expanded_obstacles_for(
+    all_boxes: Sequence[layout.PlacedBox],
+    start: measure.Point,
+    goal: measure.Point,
+) -> list[measure.Rect]:
+    """Build obstacle rects expanded by ``OBSTACLE_PAD`` while freeing endpoints.
+
+    Args:
+        all_boxes: Placed boxes in the diagram.
+        start: Unquantized path start point.
+        goal: Unquantized path end point.
+
+    Returns:
+        List of obstacle rectangles safe for routing between ``start`` and
+        ``goal``.
+    """
+    out: list[measure.Rect] = []
+    for pb in all_boxes:
+        exp = pb.bounds.expand(_geometry.OBSTACLE_PAD)
+        if not _geometry.point_in_rect(
+            start, exp
+        ) and not _geometry.point_in_rect(goal, exp):
+            out.append(exp)
+        else:
+            out.append(pb.bounds)
+    return out
+
+
+def _clear_stub_x(
+    stub: measure.Point,
+    target_id: str,
+    existing: Sequence[_RoutedSegmentRecord],
+) -> measure.Point:
+    """Stagger ``stub.x`` outward if another target occupies that vertical line.
+
+    Args:
+        stub: Initial source exit coordinate.
+        target_id: Destination heap box ID.
+        existing: Previously committed shaft segments.
+
+    Returns:
+        Cleared exit stub coordinate.
+    """
+    cur_x = stub.x
+    for _ in range(6):
+        conflict = False
+        for rec in existing:
+            if rec.target_id == target_id:
+                continue
+            if (
+                abs(rec.p1.x - rec.p2.x) < 1e-3
+                and abs(rec.p1.x - cur_x) < _geometry.SHAFT_CLEARANCE
+            ):
+                lo = min(rec.p1.y, rec.p2.y)
+                hi = max(rec.p1.y, rec.p2.y)
+                if lo - 24.0 <= stub.y <= hi + 24.0:
+                    conflict = True
+                    break
+        if not conflict:
+            break
+        cur_x += BUS_SPLIT_STEP
+    return measure.Point(cur_x, stub.y)
+
+
+def _format_flared_branch(
+    pts: tuple[measure.Point, ...],
+    join_pt: measure.Point,
+    stem_start: measure.Point,
+    ux: float,
+    uy: float,
+    elbow_advance: float,
+    raw_obstacles: Sequence[measure.Rect],
+) -> tuple[str, tuple[measure.Point, ...]]:
+    """Build SVG path for a trunk branch with a generous ``Q`` flare at ``jpt``.
+
+    Args:
+        pts: Simplified branch polyline ending at ``join_pt``.
+        join_pt: Trunk merge coordinate.
+        stem_start: Point along perpendicular trunk where straight stem begins.
+        ux: Unit X vector pointing from ``join_pt`` toward ``tip_pt``.
+        uy: Unit Y vector pointing from ``join_pt`` toward ``tip_pt``.
+        elbow_advance: Distance between ``join_pt`` and ``stem_start``.
+        raw_obstacles: Unpadded obstacle rectangles.
+
+    Returns:
+        Tuple ``(path_d, full_branch_polyline)``.
+    """
+    pts_final = _geometry.simplify_polyline((*pts, stem_start))
+    if len(pts) < 2 or elbow_advance <= 1e-3:
+        path_d, _r = _geometry.select_rounded_path(pts_final, raw_obstacles)
+        return (path_d, pts_final)
+
+    prev_p = pts[-2]
+    in_dx = join_pt.x - prev_p.x
+    in_dy = join_pt.y - prev_p.y
+    in_len = math.hypot(in_dx, in_dy)
+    is_collinear = (
+        in_len > 1e-6
+        and abs((in_dx / in_len) * ux + (in_dy / in_len) * uy) > 0.99
+    )
+    if is_collinear:
+        path_d, _r = _geometry.select_rounded_path(pts_final, raw_obstacles)
+        return (path_d, pts_final)
+
+    r_flare = min(elbow_advance, in_len * 0.65)
+    entry_pt = measure.Point(
+        join_pt.x - (in_dx / in_len) * r_flare,
+        join_pt.y - (in_dy / in_len) * r_flare,
+    )
+    exit_pt = measure.Point(
+        join_pt.x + ux * r_flare,
+        join_pt.y + uy * r_flare,
+    )
+    prefix_pts = _geometry.simplify_polyline((*pts[:-1], entry_pt))
+    prefix_d, _r = _geometry.select_rounded_path(prefix_pts, raw_obstacles)
+    path_d = (
+        f"{prefix_d} "
+        f"Q {join_pt.x:.2f} {join_pt.y:.2f} {exit_pt.x:.2f} {exit_pt.y:.2f}"
+    )
+    if r_flare < elbow_advance - 0.1:
+        path_d += f" L {stem_start.x:.2f} {stem_start.y:.2f}"
+    return (path_d, pts_final)
+
+
+def _plan_slots_and_trunks(
+    ordered_ports: Sequence[measure.PortSpec],
+    port_meta: Mapping[str, _PortMeta],
+    box_map: Mapping[str, layout.PlacedBox],
+    all_boxes: Sequence[layout.PlacedBox],
+    *,
+    join_arrows: bool,
+) -> tuple[
+    dict[str, tuple[measure.Point, measure.Point]],
+    list[_TrunkPlan],
+]:
+    """Allocate per-``(target_id, side)`` slots and activity-split merge buses.
+
+    Args:
+        ordered_ports: Deterministically ordered connector ports.
+        port_meta: Precomputed source anchors, stubs, and arrival sides.
+        box_map: Mapping from box ID to ``PlacedBox``.
+        all_boxes: All placed boxes in the diagram.
+        join_arrows: Whether same-side same-activity connectors may join.
+
+    Returns:
+        Tuple ``(port_arrival_map, trunk_plans)``.
+    """
+    side_slots: dict[
+        tuple[str, str],
+        list[tuple[str, float, list[measure.PortSpec], bool]],
+    ] = {}
+
+    if join_arrows:
+        groups: dict[tuple[str, str, bool], list[measure.PortSpec]] = {}
+        solo_ports: list[measure.PortSpec] = []
+        for port in ordered_ports:
+            meta = port_meta[port.id]
+            if meta.is_self and meta.side != "bottom":
+                solo_ports.append(port)
+            else:
+                groups.setdefault(
+                    (port.target_id, meta.side, port.is_active), []
+                ).append(port)
+
+        for (tid, side, is_act), members in groups.items():
+            coords = [
+                port_meta[m.id].dot.y
+                if side == "left"
+                else port_meta[m.id].dot.x
+                for m in members
+            ]
+            desired = sorted(coords)[len(coords) // 2]
+            kind = "trunk" if len(members) >= 2 else "solo"
+            side_slots.setdefault((tid, side), []).append((
+                kind,
+                desired,
+                members,
+                is_act,
+            ))
+        for sp in solo_ports:
+            meta = port_meta[sp.id]
+            desired = (
+                box_map[sp.target_id].body_bounds.bottom + 50.0
+                if meta.is_self
+                else meta.dot.y
+            )
+            side_slots.setdefault((sp.target_id, meta.side), []).append((
+                "solo",
+                desired,
+                [sp],
+                sp.is_active,
+            ))
+    else:
+        for port in ordered_ports:
+            meta = port_meta[port.id]
+            desired = meta.dot.y if meta.side == "left" else meta.dot.x
+            side_slots.setdefault((port.target_id, meta.side), []).append((
+                "solo",
+                desired,
+                [port],
+                port.is_active,
+            ))
+
+    port_arrival: dict[str, tuple[measure.Point, measure.Point]] = {}
+    trunk_plans: list[_TrunkPlan] = []
+
+    for (tid, side), items in side_slots.items():
+        items.sort(key=lambda item: (item[1], item[2][0].id))
+        tb = box_map[tid]
+        body = tb.body_bounds
+        n = len(items)
+
+        if side == "bottom":
+            pad = min(6.0, body.width * 0.25)
+            bot_trunks: list[tuple[float, list[measure.PortSpec], bool]] = []
+            for idx, (kind, _des, members, is_act) in enumerate(items):
+                tx = (
+                    body.cx
+                    if n == 1
+                    else body.left
+                    + pad
+                    + (body.width - 2.0 * pad) * (idx / (n - 1))
+                )
+                if kind == "trunk":
+                    bot_trunks.append((tx, members, is_act))
+                else:
+                    tip = measure.Point(tx, body.bottom)
+                    app = measure.Point(
+                        tx,
+                        max(tb.bounds.bottom, body.bottom)
+                        + TARGET_APPROACH_GAP,
+                    )
+                    for m in members:
+                        port_arrival[m.id] = (app, tip)
+
+            if bot_trunks:
+                below_tops = [
+                    pb.bounds.top
+                    for pb in all_boxes
+                    if pb.box.id != tid
+                    and pb.bounds.top > tb.bounds.bottom
+                    and pb.bounds.right > tb.bounds.left - 8.0
+                    and pb.bounds.left < tb.bounds.right + 8.0
+                ]
+                min_bus_y = max(tb.bounds.bottom, body.bottom) + MIN_PERP_STEM
+                if below_tops and min(below_tops) - 4.0 < min_bus_y:
+                    # Gap too narrow for perpendicular stem: dissolve to solos.
+                    for tx, members, _is_act in bot_trunks:
+                        tip = measure.Point(tx, body.bottom)
+                        app = measure.Point(
+                            tx,
+                            max(tb.bounds.bottom, body.bottom)
+                            + TARGET_APPROACH_GAP,
+                        )
+                        for m in members:
+                            port_arrival[m.id] = (app, tip)
+                else:
+                    base_bus_y = (
+                        min(
+                            max(tb.bounds.bottom, body.bottom) + BUS_GAP,
+                            min(below_tops) - 4.0,
+                        )
+                        if below_tops
+                        else max(tb.bounds.bottom, body.bottom) + BUS_GAP
+                    )
+                    for rank, (tx, members, is_act) in enumerate(bot_trunks):
+                        by = base_bus_y + rank * BUS_SPLIT_STEP
+                        tip = measure.Point(tx, body.bottom)
+                        jpt = measure.Point(tx, by)
+                        head = _geometry.make_arrowhead(jpt, tip)
+                        trunk_plans.append(
+                            _TrunkPlan(
+                                target_id=tid,
+                                side="bottom",
+                                is_active=is_act,
+                                bus_coord=by,
+                                join_point=jpt,
+                                tip_point=tip,
+                                arrowhead=head,
+                                members=tuple(members),
+                            )
+                        )
+            continue
+
+        # Left side: allocate Y slots with aligned-axis snapping + clearance nudge.
+        pad = min(6.0, body.height * 0.25)
+        left_trunks: list[tuple[float, list[measure.PortSpec], bool]] = []
+        for idx, (kind, desired, members, is_act) in enumerate(items):
+            if n == 1:
+                aligned = [
+                    port_meta[m.id].dot.y
+                    for m in members
+                    if body.top + pad
+                    <= port_meta[m.id].dot.y
+                    <= body.bottom - pad
+                    and port_meta[m.id].stub.x <= body.left - BUS_GAP
+                ]
+                if aligned and kind == "trunk":
+                    sy = min(
+                        aligned,
+                        key=lambda y: (abs(y - desired), abs(y - body.cy), y),
+                    )
+                else:
+                    sy = max(body.top + pad, min(body.bottom - pad, desired))
+                    if body.height < 14.0:
+                        sy = body.cy
+            else:
+                sy = (
+                    body.top + pad + (body.height - 2.0 * pad) * (idx / (n - 1))
+                )
+                for m in members:
+                    my = port_meta[m.id].dot.y
+                    if (
+                        abs(my - sy) <= 3.0
+                        and body.top + pad <= my <= body.bottom - pad
+                    ):
+                        sy = my
+                        break
+
+            if kind == "trunk":
+                left_trunks.append((sy, members, is_act))
+            else:
+                if n == 1:
+                    min_y = body.top + min(5.0, body.height * 0.2)
+                    max_y = body.bottom - min(5.0, body.height * 0.2)
+                    other_ys = [
+                        port_meta[op.id].dot.y
+                        for op in ordered_ports
+                        if op.target_id != tid
+                        and port_meta[op.id].dot.x < body.left
+                    ]
+                    if any(
+                        abs(sy - oy) < _geometry.SHAFT_CLEARANCE + 1.5
+                        for oy in other_ys
+                    ):
+                        sy = max(
+                            (min_y, max_y, body.cy),
+                            key=lambda cy: min(
+                                (abs(cy - oy) for oy in other_ys),
+                                default=999.0,
+                            ),
+                        )
+                tip = measure.Point(body.left, sy)
+                app = measure.Point(
+                    min(tb.bounds.left, body.left) - TARGET_APPROACH_GAP,
+                    sy,
+                )
+                for m in members:
+                    port_arrival[m.id] = (app, tip)
+
+        base_bus_x = min(tb.bounds.left, body.left) - BUS_GAP
+        if len(left_trunks) == 1:
+            sy, members, is_act = left_trunks[0]
+            tip = measure.Point(body.left, sy)
+            jpt = measure.Point(base_bus_x, sy)
+            head = _geometry.make_arrowhead(jpt, tip)
+            trunk_plans.append(
+                _TrunkPlan(
+                    target_id=tid,
+                    side="left",
+                    is_active=is_act,
+                    bus_coord=base_bus_x,
+                    join_point=jpt,
+                    tip_point=tip,
+                    arrowhead=head,
+                    members=tuple(members),
+                )
+            )
+        elif len(left_trunks) >= 2:
+
+            def _wrap_span(
+                entry: tuple[float, list[measure.PortSpec], bool],
+            ) -> tuple[float, str]:
+                sy_t, mems, _act = entry
+                span = max(abs(port_meta[m.id].dot.y - sy_t) for m in mems)
+                return (span, mems[0].id)
+
+            for rank, (sy, members, is_act) in enumerate(
+                sorted(left_trunks, key=_wrap_span)
+            ):
+                bx = base_bus_x - rank * BUS_SPLIT_STEP
+                tip = measure.Point(body.left, sy)
+                jpt = measure.Point(bx, sy)
+                head = _geometry.make_arrowhead(jpt, tip)
+                trunk_plans.append(
+                    _TrunkPlan(
+                        target_id=tid,
+                        side="left",
+                        is_active=is_act,
+                        bus_coord=bx,
+                        join_point=jpt,
+                        tip_point=tip,
+                        arrowhead=head,
+                        members=tuple(members),
+                    )
+                )
+
+    return (port_arrival, trunk_plans)
+
+
 class OrthogonalRouter:
-    """Default orthogonal connector router with visibility-graph A*."""
+    """Default orthogonal connector router with snapped merge buses and A*.
+
+    Attributes:
+        join_arrows: When ``True`` (default), merge same-side same-activity
+            arrows targeting the same object onto an activity-split snapped
+            merge bus with a single deduplicated arrowhead.
+    """
+
+    def __init__(self, *, join_arrows: bool = True) -> None:
+        """Initialize the orthogonal router.
+
+        Args:
+            join_arrows: Enable same-side same-activity arrow joining.
+        """
+        self._join_arrows = join_arrows
+
+    @property
+    def join_arrows(self) -> bool:
+        """Whether same-side arrow joining is enabled."""
+        return self._join_arrows
 
     @property
     def name(self) -> str:
@@ -532,14 +1030,16 @@ class OrthogonalRouter:
             diagram: Positioned ``LaidOutDiagram``.
 
         Returns:
-            ``RoutedDiagram`` with obstacle-avoiding orthogonal paths.
+            ``RoutedDiagram`` with obstacle-avoiding orthogonal paths and any
+            merged ``SharedTrunk`` instances.
         """
         box_map = diagram.box_map()
         ordered_ports = _order_ports(diagram, box_map)
         if not ordered_ports:
-            return _base.RoutedDiagram(laid_out=diagram, edges=())
+            return _base.RoutedDiagram(laid_out=diagram, edges=(), trunks=())
 
         all_boxes = diagram.all_boxes()
+        raw_obstacles = [pb.bounds for pb in all_boxes]
         diag_bounds = measure.Rect(
             x=min(b.bounds.left for b in all_boxes),
             y=min(b.bounds.top for b in all_boxes),
@@ -549,56 +1049,282 @@ class OrthogonalRouter:
             - min(b.bounds.top for b in all_boxes),
         )
 
-        # Group ports by target box to distribute arrival points evenly.
-        target_groups: dict[str, list[measure.PortSpec]] = {}
-        for port in ordered_ports:
-            target_groups.setdefault(port.target_id, []).append(port)
-
-        existing_records: list[_RoutedSegmentRecord] = []
-        routed_edges: list[_base.RoutedEdge] = []
-        fallback_lane = 0
-
+        port_meta: dict[str, _PortMeta] = {}
         for port in ordered_ports:
             owner = box_map[port.owner_id]
             target = box_map[port.target_id]
             is_self = port.owner_id == port.target_id
-
             dot = measure.Point(
                 owner.x + port.local_anchor.x,
                 owner.y + port.local_anchor.y,
             )
-            src_box_right = owner.x + port.local_source_box.right
-            exit_x = max(owner.bounds.right, src_box_right) + SOURCE_EXIT_GAP
-            stub_pt = measure.Point(exit_x, dot.y)
-
-            group = target_groups[port.target_id]
-            slot_idx = group.index(port)
-            approach_pt, tip_pt = _choose_target_arrival(
-                stub_pt,
-                target,
-                is_self=is_self,
-                slot_index=slot_idx,
-                slot_count=len(group),
+            src_right = owner.x + port.local_source_box.right
+            stub = measure.Point(
+                max(owner.bounds.right, src_right) + SOURCE_EXIT_GAP,
+                dot.y,
+            )
+            side = _classify_arrival_side(
+                stub, target, all_boxes, is_self=is_self
+            )
+            port_meta[port.id] = _PortMeta(
+                dot=dot, stub=stub, side=side, is_self=is_self
             )
 
-            # Build obstacle list: every placed box expanded by OBSTACLE_PAD,
-            # keeping stub_pt and approach_pt strictly outside.
-            expanded_obstacles: list[measure.Rect] = []
-            raw_obstacles: list[measure.Rect] = []
-            for pb in all_boxes:
-                raw_obstacles.append(pb.bounds)
-                exp = pb.bounds.expand(_geometry.OBSTACLE_PAD)
-                if not _geometry.point_in_rect(
-                    stub_pt, exp
-                ) and not _geometry.point_in_rect(approach_pt, exp):
-                    expanded_obstacles.append(exp)
+        port_arrival, trunk_plans = _plan_slots_and_trunks(
+            ordered_ports,
+            port_meta,
+            box_map,
+            all_boxes,
+            join_arrows=self._join_arrows,
+        )
+
+        existing_records: list[_RoutedSegmentRecord] = []
+        edges_by_port: dict[str, _base.RoutedEdge] = {}
+        routed_trunks: list[_base.SharedTrunk] = []
+        fallback_lane = 0
+
+        def _trunk_priority(plan: _TrunkPlan) -> tuple[int, str]:
+            if plan.side == "bottom":
+                return (0, plan.target_id)
+            all_direct = all(
+                port_meta[m.id].stub.x <= plan.bus_coord for m in plan.members
+            )
+            return (1 if all_direct else 2, plan.target_id)
+
+        for plan in sorted(trunk_plans, key=_trunk_priority):
+            tb = box_map[plan.target_id]
+            jpt = plan.join_point
+            tip_pt = plan.tip_point
+            head = plan.arrowhead
+
+            # Narrow-corridor guard on left side: dissolve if bus lies left of
+            # all direct member stubs.
+            direct_stubs = [
+                port_meta[m.id].stub.x
+                for m in plan.members
+                if port_meta[m.id].stub.x < tb.body_bounds.left
+            ]
+            if (
+                plan.side == "left"
+                and direct_stubs
+                and plan.bus_coord < min(direct_stubs)
+            ):
+                for m in plan.members:
+                    app = measure.Point(
+                        min(tb.bounds.left, tb.body_bounds.left)
+                        - TARGET_APPROACH_GAP,
+                        tip_pt.y,
+                    )
+                    port_arrival[m.id] = (app, tip_pt)
+                continue
+
+            eligible: list[
+                tuple[measure.PortSpec, tuple[measure.Point, ...]]
+            ] = []
+            excluded: list[measure.PortSpec] = []
+
+            for m in plan.members:
+                meta = port_meta[m.id]
+                dot = meta.dot
+                stub = _clear_stub_x(
+                    meta.stub, plan.target_id, existing_records
+                )
+                obs_other = [
+                    pb.bounds
+                    for pb in all_boxes
+                    if pb.box.id not in {m.owner_id, plan.target_id}
+                ]
+                if plan.side == "left" and stub.x <= plan.bus_coord:
+                    tap = measure.Point(plan.bus_coord, dot.y)
+                    if not _segment_hits_any(
+                        stub, tap, obs_other
+                    ) and not _segment_hits_any(tap, jpt, raw_obstacles):
+                        eligible.append((
+                            m,
+                            _geometry.simplify_polyline((dot, stub, tap, jpt)),
+                        ))
+                        continue
+                elif plan.side == "bottom":
+                    tap = measure.Point(stub.x, plan.bus_coord)
+                    if not _segment_hits_any(
+                        stub, tap, obs_other
+                    ) and not _segment_hits_any(tap, jpt, raw_obstacles):
+                        eligible.append((
+                            m,
+                            _geometry.simplify_polyline((dot, stub, tap, jpt)),
+                        ))
+                        continue
+
+                # Indirect member: route via crossing-aware A* with detour gate.
+                exp_obs = _expanded_obstacles_for(all_boxes, stub, jpt)
+                mid = _try_fast_candidates(
+                    stub,
+                    jpt,
+                    exp_obs,
+                    target_id=plan.target_id,
+                    target_tip=tip_pt,
+                    existing=existing_records,
+                )
+                if mid is None:
+                    nodes, adj, s_idx, g_idx = build_visibility_graph(
+                        stub, jpt, exp_obs, diagram_bounds=diag_bounds
+                    )
+                    mid = solve_orthogonal_astar(
+                        nodes,
+                        adj,
+                        s_idx,
+                        g_idx,
+                        target_id=plan.target_id,
+                        target_tip=tip_pt,
+                        existing=existing_records,
+                    )
+                if mid is not None:
+                    joined_pts = _geometry.simplify_polyline((dot, *mid))
+                    solo_dist = abs(jpt.x - stub.x) + abs(jpt.y - stub.y)
+                    if _polyline_length(mid) <= 1.25 * solo_dist + 80.0:
+                        eligible.append((m, joined_pts))
+                        continue
+                excluded.append(m)
+
+            if len(eligible) < 2:
+                # Dissolve trunk; every member routes independently.
+                for m in plan.members:
+                    if plan.side == "left":
+                        app = measure.Point(
+                            min(tb.bounds.left, tb.body_bounds.left)
+                            - TARGET_APPROACH_GAP,
+                            tip_pt.y,
+                        )
+                    else:
+                        app = measure.Point(
+                            tip_pt.x,
+                            max(tb.bounds.bottom, tb.body_bounds.bottom)
+                            + TARGET_APPROACH_GAP,
+                        )
+                    port_arrival[m.id] = (app, tip_pt)
+                continue
+
+            for m in excluded:
+                if plan.side == "left":
+                    app = measure.Point(
+                        min(tb.bounds.left, tb.body_bounds.left)
+                        - TARGET_APPROACH_GAP,
+                        tip_pt.y,
+                    )
                 else:
-                    expanded_obstacles.append(pb.bounds)
+                    app = measure.Point(
+                        tip_pt.x,
+                        max(tb.bounds.bottom, tb.body_bounds.bottom)
+                        + TARGET_APPROACH_GAP,
+                    )
+                port_arrival[m.id] = (app, tip_pt)
+
+            # Commit SharedTrunk perpendicular stem + single ArrowHead.
+            dx = tip_pt.x - jpt.x
+            dy = tip_pt.y - jpt.y
+            slen = math.hypot(dx, dy)
+            ux, uy = (dx / slen, dy / slen) if slen > 1e-6 else (1.0, 0.0)
+            elbow_adv = min(
+                ELBOW_RADIUS,
+                max(0.0, slen - (_geometry.ARROW_LENGTH + 3.5)),
+            )
+            stem_start = measure.Point(
+                jpt.x + ux * elbow_adv,
+                jpt.y + uy * elbow_adv,
+            )
+            retracted = measure.Point(
+                tip_pt.x - ux * ARROW_RETRACT,
+                tip_pt.y - uy * ARROW_RETRACT,
+            )
+            act_tag = "active" if plan.is_active else "inactive"
+            trunk_id = f"trunk:{plan.target_id}:{plan.side}:{act_tag}"
+            trunk_d = (
+                f"M {stem_start.x:.2f} {stem_start.y:.2f} "
+                f"L {retracted.x:.2f} {retracted.y:.2f}"
+            )
+            tbounds = _geometry.edge_bounds(
+                dot=jpt,
+                arrowhead=head,
+                polyline=(jpt, tip_pt),
+                curves=(),
+            )
+            routed_trunks.append(
+                _base.SharedTrunk(
+                    id=trunk_id,
+                    target_id=plan.target_id,
+                    edge_ids=tuple(m.id for m, _ in eligible),
+                    is_active=plan.is_active,
+                    join_point=jpt,
+                    path_d=trunk_d,
+                    arrowhead=head,
+                    polyline=(stem_start, tip_pt),
+                    curves=(),
+                    bounds=tbounds,
+                )
+            )
+            existing_records.append(
+                _RoutedSegmentRecord(
+                    p1=jpt,
+                    p2=tip_pt,
+                    target_id=plan.target_id,
+                    target_tip=tip_pt,
+                )
+            )
+
+            for m, pts in eligible:
+                dot = pts[0]
+                path_d, pts_final = _format_flared_branch(
+                    pts,
+                    jpt,
+                    stem_start,
+                    ux,
+                    uy,
+                    elbow_adv,
+                    raw_obstacles,
+                )
+                ebounds = _geometry.edge_bounds(
+                    dot=dot,
+                    arrowhead=head,
+                    polyline=pts_final,
+                    curves=(),
+                )
+                edges_by_port[m.id] = _base.RoutedEdge(
+                    port_id=m.id,
+                    owner_id=m.owner_id,
+                    target_id=m.target_id,
+                    is_active=m.is_active,
+                    path_d=path_d,
+                    dot=dot,
+                    arrowhead=head,
+                    polyline=pts_final,
+                    curves=(),
+                    bounds=ebounds,
+                    trunk_id=trunk_id,
+                )
+                for idx in range(len(pts_final) - 1):
+                    existing_records.append(
+                        _RoutedSegmentRecord(
+                            p1=pts_final[idx],
+                            p2=pts_final[idx + 1],
+                            target_id=plan.target_id,
+                            target_tip=tip_pt,
+                        )
+                    )
+
+        # Route remaining unjoined ports.
+        for port in ordered_ports:
+            if port.id in edges_by_port:
+                continue
+            meta = port_meta[port.id]
+            dot = meta.dot
+            stub_pt = _clear_stub_x(meta.stub, port.target_id, existing_records)
+            approach_pt, tip_pt = port_arrival[port.id]
+            exp_obs = _expanded_obstacles_for(all_boxes, stub_pt, approach_pt)
 
             mid_path = _try_fast_candidates(
                 stub_pt,
                 approach_pt,
-                expanded_obstacles,
+                exp_obs,
                 target_id=port.target_id,
                 target_tip=tip_pt,
                 existing=existing_records,
@@ -607,7 +1333,7 @@ class OrthogonalRouter:
                 nodes, adj, s_idx, g_idx = build_visibility_graph(
                     stub_pt,
                     approach_pt,
-                    expanded_obstacles,
+                    exp_obs,
                     diagram_bounds=diag_bounds,
                 )
                 mid_path = solve_orthogonal_astar(
@@ -620,6 +1346,16 @@ class OrthogonalRouter:
                     existing=existing_records,
                 )
             if mid_path is None:
+                mid_path = _try_fast_candidates(
+                    stub_pt,
+                    approach_pt,
+                    exp_obs,
+                    target_id=port.target_id,
+                    target_tip=tip_pt,
+                    existing=existing_records,
+                    allow_crossings=True,
+                )
+            if mid_path is None:
                 mid_path = _exterior_lane_fallback(
                     stub_pt,
                     approach_pt,
@@ -629,18 +1365,15 @@ class OrthogonalRouter:
                 fallback_lane += 1
 
             full_pts = _geometry.simplify_polyline((dot, *mid_path, tip_pt))
-            # Shorten shaft endpoint slightly so stroke does not protrude past
-            # the triangular arrowhead tip.
             prev_pt = full_pts[-2]
             arrow = _geometry.make_arrowhead(prev_pt, tip_pt)
             dx = tip_pt.x - prev_pt.x
             dy = tip_pt.y - prev_pt.y
             seg_len = math.hypot(dx, dy)
             if seg_len > _geometry.ARROW_LENGTH * 0.6:
-                retract = _geometry.ARROW_LENGTH * 0.55
                 shaft_end = measure.Point(
-                    tip_pt.x - (dx / seg_len) * retract,
-                    tip_pt.y - (dy / seg_len) * retract,
+                    tip_pt.x - (dx / seg_len) * ARROW_RETRACT,
+                    tip_pt.y - (dy / seg_len) * ARROW_RETRACT,
                 )
                 shaft_pts = (*full_pts[:-1], shaft_end)
             else:
@@ -655,20 +1388,18 @@ class OrthogonalRouter:
                 polyline=full_pts,
                 curves=(),
             )
-
-            routed_edges.append(
-                _base.RoutedEdge(
-                    port_id=port.id,
-                    owner_id=port.owner_id,
-                    target_id=port.target_id,
-                    is_active=port.is_active,
-                    path_d=path_d,
-                    dot=dot,
-                    arrowhead=arrow,
-                    polyline=full_pts,
-                    curves=(),
-                    bounds=ebounds,
-                )
+            edges_by_port[port.id] = _base.RoutedEdge(
+                port_id=port.id,
+                owner_id=port.owner_id,
+                target_id=port.target_id,
+                is_active=port.is_active,
+                path_d=path_d,
+                dot=dot,
+                arrowhead=arrow,
+                polyline=full_pts,
+                curves=(),
+                bounds=ebounds,
+                trunk_id=None,
             )
             for idx in range(len(full_pts) - 1):
                 existing_records.append(
@@ -680,9 +1411,11 @@ class OrthogonalRouter:
                     )
                 )
 
+        ordered_edges = tuple(edges_by_port[p.id] for p in ordered_ports)
         return _base.RoutedDiagram(
             laid_out=diagram,
-            edges=tuple(routed_edges),
+            edges=ordered_edges,
+            trunks=tuple(routed_trunks),
         )
 
 
