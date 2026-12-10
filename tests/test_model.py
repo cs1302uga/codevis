@@ -72,7 +72,23 @@ def test_real_087ff44_complex_enum_filter_maps_arrays_and_primitives() -> None:
     assert "288" in heap  # RED still referenced by Demo.FAVORITE and local c
     assert "322" not in heap  # GREEN exclusively referenced by stripped enum
     assert "323" not in heap  # $VALUES array exclusively referenced by stripped
-    assert "362" in heap  # "alice" unrelated to stripped enum statics survives
+    assert "362" not in heap  # unreferenced map-key string pruned by default
+
+    # With include_unreachable_heap_objects=True, enum-only filter still drops
+    # 322 & 323 while preserving unrelated unreachable map-key string 362.
+    prep_keep = model.prepare_step(
+        step,
+        model.ModelOptions(
+            array_orientation="horizontal",
+            alternate_array_orientations=True,
+            include_unreachable_heap_objects=True,
+        ),
+    )
+    heap_keep = prep_keep.heap_map()
+    assert "288" in heap_keep
+    assert "322" not in heap_keep
+    assert "323" not in heap_keep
+    assert "362" in heap_keep
 
     # Maps: both non-empty and empty LinkedHashMap classify as MapObject with
     # literal key strings (never parsed as ObjectRef).
@@ -224,3 +240,357 @@ def test_breakpoints_ordering_and_empty_selection_error() -> None:
     ] == [2, 2]
     with pytest.raises(errors.TraceParseError):
         model.select_steps(trace, breakpoints=[99])
+
+
+def test_unreachable_heap_pruning_args_statics_edges_and_cycles() -> None:
+    """Prune unreachable heap objects by default while keeping frame+static roots."""
+    # 1. Person fixture: orphan main(String[] args) array pruned by default,
+    # preserved on opt-in, and raw parsed Step stays lossless.
+    person_raw = (FIXTURES / "modern_person_087ff44.json").read_text(
+        encoding="utf-8"
+    )
+    person_trace = model.parse_modern_trace(person_raw)
+    last_step = person_trace.steps[-1]
+    raw_ids = set(last_step.heap_map())
+    prep_default = model.prepare_step(last_step, model.ModelOptions())
+    prep_keep = model.prepare_step(
+        last_step,
+        model.ModelOptions(include_unreachable_heap_objects=True),
+    )
+    assert set(prep_keep.heap_map()) == raw_ids
+    dropped = raw_ids - set(prep_default.heap_map())
+    assert len(dropped) == 1
+    dropped_obj = last_step.heap_map()[next(iter(dropped))]
+    assert isinstance(dropped_obj, model.ArrayObject)
+    assert dropped_obj.type_name == "String[]"
+
+    # 2. Complex fixture with include_enum_static_fields=True keeps static-only
+    # enum objects (322, 323, 366) while pruning truly unreachable orphans.
+    complex_raw = (FIXTURES / "modern_complex_087ff44.json").read_text(
+        encoding="utf-8"
+    )
+    complex_step = model.parse_modern_trace(complex_raw).steps[-1]
+    prep_enum = model.prepare_step(
+        complex_step,
+        model.ModelOptions(include_enum_static_fields=True),
+    )
+    enum_heap = prep_enum.heap_map()
+    assert {"288", "322", "323", "366"}.issubset(enum_heap)
+    assert "362" not in enum_heap
+
+    # 3. Synthetic graph covering static-only root, all 7 heap object variants,
+    # reachable cycle/self-loop, detached cycle, dangling ref, and Box->String.
+    payload = {
+        "mainClass": "GraphDemo",
+        "code": "class GraphDemo {}",
+        "steps": [
+            {
+                "line": 12,
+                "method": "main",
+                "class": "GraphDemo",
+                "statics": [
+                    {
+                        "name": "GraphDemo.CONFIG",
+                        "type": "Config",
+                        "value": {"ref": 10},
+                        "final": True,
+                    }
+                ],
+                "callStack": [
+                    {
+                        "method": "helper",
+                        "class": "GraphDemo",
+                        "line": 12,
+                        "callId": 1,
+                        "this": {"ref": 1},
+                        "locals": [
+                            {
+                                "name": "box",
+                                "type": "Box",
+                                "value": {"ref": 6},
+                            },
+                            {
+                                "name": "dangling",
+                                "type": "Ghost",
+                                "value": {"ref": 999},
+                            },
+                            {
+                                "name": "__return__",
+                                "type": "Ret",
+                                "value": {"ref": 8},
+                            },
+                        ],
+                    }
+                ],
+                "heap": {
+                    # 1 (this) -> 2 (Map) -> 3 (Array) -> 4 (Collection) -> 5 (Fallback) -> 1 (cycle)
+                    "1": {
+                        "id": 1,
+                        "kind": "object",
+                        "type": "GraphDemo",
+                        "fields": [
+                            {"name": "m", "type": "Map", "value": {"ref": 2}},
+                            {
+                                "name": "self",
+                                "type": "GraphDemo",
+                                "value": {"ref": 1},
+                            },
+                        ],
+                    },
+                    "2": {
+                        "id": 2,
+                        "kind": "object",
+                        "type": "LinkedHashMap",
+                        "fields": [
+                            {"name": "k", "type": "entry", "value": {"ref": 3}}
+                        ],
+                    },
+                    "3": {
+                        "id": 3,
+                        "kind": "array",
+                        "type": "Object[]",
+                        "elements": [{"ref": 4}],
+                    },
+                    "4": {
+                        "id": 4,
+                        "kind": "array",
+                        "type": "ArrayList",
+                        "elements": [{"ref": 5}],
+                    },
+                    "5": {
+                        "id": 5,
+                        "kind": "custom_opaque",
+                        "type": "Opaque",
+                        "fields": [
+                            {
+                                "name": "back",
+                                "type": "GraphDemo",
+                                "value": {"ref": 1},
+                            }
+                        ],
+                    },
+                    # 6 (Box) -> 7 (String)
+                    "6": {
+                        "id": 6,
+                        "kind": "box",
+                        "type": "Holder",
+                        "value": {"ref": 7},
+                    },
+                    "7": {
+                        "id": 7,
+                        "kind": "string",
+                        "type": "String",
+                        "value": "boxed-str",
+                    },
+                    # 8 (__return__)
+                    "8": {
+                        "id": 8,
+                        "kind": "object",
+                        "type": "Ret",
+                        "fields": [],
+                    },
+                    # 10 (static-only) -> 11 (String)
+                    "10": {
+                        "id": 10,
+                        "kind": "object",
+                        "type": "Config",
+                        "fields": [
+                            {
+                                "name": "label",
+                                "type": "String",
+                                "value": {"ref": 11},
+                            }
+                        ],
+                    },
+                    "11": {
+                        "id": 11,
+                        "kind": "string",
+                        "type": "String",
+                        "value": "prod",
+                    },
+                    # Detached cycle (20 <-> 21) + detached orphan array (22)
+                    "20": {
+                        "id": 20,
+                        "kind": "object",
+                        "type": "Leak",
+                        "fields": [
+                            {
+                                "name": "next",
+                                "type": "Leak",
+                                "value": {"ref": 21},
+                            }
+                        ],
+                    },
+                    "21": {
+                        "id": 21,
+                        "kind": "object",
+                        "type": "Leak",
+                        "fields": [
+                            {
+                                "name": "next",
+                                "type": "Leak",
+                                "value": {"ref": 20},
+                            }
+                        ],
+                    },
+                    "22": {
+                        "id": 22,
+                        "kind": "array",
+                        "type": "int[]",
+                        "elements": [1, 2],
+                    },
+                },
+            }
+        ],
+    }
+    step = model.parse_modern_trace(payload).steps[0]
+    prep = model.prepare_step(
+        step,
+        model.ModelOptions(array_orientations=(("22", "vertical"),)),
+    )
+    prep_map = prep.heap_map()
+    assert isinstance(prep_map["1"], model.InstanceObject)
+    assert isinstance(prep_map["2"], model.MapObject)
+    assert isinstance(prep_map["3"], model.ArrayObject)
+    assert isinstance(prep_map["4"], model.CollectionObject)
+    assert isinstance(prep_map["5"], model.FallbackObject)
+    assert isinstance(prep_map["6"], model.BoxObject)
+    assert isinstance(prep_map["7"], model.StringObject)
+    assert set(prep_map) == {
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "10",
+        "11",
+    }
+    assert tuple(k for k, _ in prep.heap) == (
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "10",
+        "11",
+    )
+
+    # BoxObject -> StringObject rewrites cleanly under compact/inline styles.
+    for style in ("compact", "inline"):
+        styled = model.prepare_step(
+            step, model.ModelOptions(string_style=style)
+        )
+        s_heap = styled.heap_map()
+        assert "7" not in s_heap and "11" not in s_heap
+        box_obj = s_heap["6"]
+        assert isinstance(box_obj, model.BoxObject)
+        if style == "compact":
+            assert isinstance(box_obj.value, model.CompactStringRef)
+        else:
+            assert isinstance(box_obj.value, model.InlineStringValue)
+
+
+def test_unreachable_heap_empty_stack_multistep_and_cli(
+    tmp_path: Path,
+) -> None:
+    """Empty stacks prune heap; multi-step prunes per step; CLI flag opts in."""
+    from pycodevis import cli, pipeline, svg
+
+    # Empty stack + empty statics -> empty heap by default, kept on opt-in.
+    empty_payload = {
+        "mainClass": "Empty",
+        "code": "",
+        "steps": [
+            {
+                "line": 1,
+                "callStack": [],
+                "heap": {
+                    "1": {
+                        "id": 1,
+                        "kind": "object",
+                        "type": "Orphan",
+                        "fields": [],
+                    }
+                },
+            }
+        ],
+    }
+    empty_step = model.parse_modern_trace(empty_payload).steps[0]
+    assert model.prepare_step(empty_step, model.ModelOptions()).heap == ()
+    assert (
+        len(
+            model.prepare_step(
+                empty_step,
+                model.ModelOptions(include_unreachable_heap_objects=True),
+            ).heap
+        )
+        == 1
+    )
+
+    # Multi-step: object reachable in step 1, dropped in step 2.
+    multi_payload = {
+        "mainClass": "Multi",
+        "code": "",
+        "steps": [
+            {
+                "line": 1,
+                "callStack": [
+                    {
+                        "method": "main",
+                        "line": 1,
+                        "callId": 1,
+                        "locals": [
+                            {"name": "a", "type": "A", "value": {"ref": 1}}
+                        ],
+                    }
+                ],
+                "heap": {
+                    "1": {"id": 1, "kind": "object", "type": "A", "fields": []}
+                },
+            },
+            {
+                "line": 2,
+                "callStack": [
+                    {
+                        "method": "main",
+                        "line": 2,
+                        "callId": 1,
+                        "locals": [{"name": "a", "type": "A", "value": None}],
+                    }
+                ],
+                "heap": {
+                    "1": {"id": 1, "kind": "object", "type": "A", "fields": []}
+                },
+            },
+        ],
+    }
+    multi_trace = model.parse_modern_trace(multi_payload)
+    scene = pipeline.build_routed_scene(multi_trace.steps)
+    step0_desc = svg.describe_step(scene.diagrams[0].laid_out.measured.step)
+    step1_desc = svg.describe_step(scene.diagrams[1].laid_out.measured.step)
+    assert "A@1" in step0_desc.summary
+    assert "A@1" not in step1_desc.summary
+
+    # CLI --include-unreachable-heap-objects restores orphan String[] args.
+    fixture = FIXTURES / "modern_person_087ff44.json"
+    out_default = tmp_path / "default.svg"
+    out_keep = tmp_path / "keep.svg"
+    assert cli.main(["render", str(fixture), "-o", str(out_default)]) == 0
+    assert (
+        cli.main([
+            "render",
+            str(fixture),
+            "--include-unreachable-heap-objects",
+            "-o",
+            str(out_keep),
+        ])
+        == 0
+    )
+    assert "String[]" not in out_default.read_text(encoding="utf-8")
+    assert "String[]" in out_keep.read_text(encoding="utf-8")

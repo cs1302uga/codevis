@@ -223,6 +223,10 @@ class ModelOptions:
             labels.
         include_enum_static_fields: Keep enum ``$VALUES`` and enum constants
             in ``statics`` when ``True``; filter them when ``False``.
+        include_unreachable_heap_objects: Keep heap objects that are not
+            transitively reachable via structured ``ObjectRef`` edges from
+            retained stack frame locals or retained static fields when
+            ``True``; prune them when ``False`` (default).
     """
 
     string_style: StringStyle = "default"
@@ -232,6 +236,7 @@ class ModelOptions:
     include_types: bool = True
     strip_type_prefixes: tuple[str, ...] = ("java.lang.",)
     include_enum_static_fields: bool = False
+    include_unreachable_heap_objects: bool = False
 
 
 @dataclass(frozen=True)
@@ -1079,19 +1084,44 @@ def _direct_refs_from_object(obj: HeapObject) -> list[str]:
     refs: list[str] = []
     if isinstance(obj, InstanceObject):
         for field in obj.fields:
-            refs.extend(_direct_refs_from_value(field.value))
+            if isinstance(field.value, ObjectRef):
+                refs.append(field.value.target_id)
     elif isinstance(obj, MapObject):
         for entry in obj.entries:
-            refs.extend(_direct_refs_from_value(entry.value))
+            if isinstance(entry.value, ObjectRef):
+                refs.append(entry.value.target_id)
     elif isinstance(obj, (ArrayObject, CollectionObject)):
         for elem in obj.elements:
-            refs.extend(_direct_refs_from_value(elem))
+            if isinstance(elem, ObjectRef):
+                refs.append(elem.target_id)
     elif isinstance(obj, BoxObject):
-        refs.extend(_direct_refs_from_value(obj.value))
+        if isinstance(obj.value, ObjectRef):
+            refs.append(obj.value.target_id)
     elif isinstance(obj, FallbackObject):
         for field in obj.fields:
-            refs.extend(_direct_refs_from_value(field.value))
+            if isinstance(field.value, ObjectRef):
+                refs.append(field.value.target_id)
     return refs
+
+
+def _collect_root_refs(
+    statics: tuple[Variable, ...],
+    call_stack: tuple[StackFrame, ...],
+) -> list[str]:
+    """Collect direct heap reference IDs from ``statics`` and ``call_stack``.
+
+    Returns:
+        List of target heap IDs referenced by ``statics`` and frame locals.
+    """
+    roots: list[str] = []
+    for var in statics:
+        if isinstance(var.value, ObjectRef):
+            roots.append(var.value.target_id)
+    for frame in call_stack:
+        for var in frame.locals:
+            if isinstance(var.value, ObjectRef):
+                roots.append(var.value.target_id)
+    return roots
 
 
 def _reachable_from(
@@ -1122,25 +1152,63 @@ def _reachable_from(
     return visited
 
 
+def _prune_unreachable_heap(
+    statics: tuple[Variable, ...],
+    call_stack: tuple[StackFrame, ...],
+    heap_pairs: tuple[tuple[str, HeapObject], ...],
+) -> tuple[tuple[str, HeapObject], ...]:
+    """Keep only heap entries transitively reachable from visible roots.
+
+    Reachability is defined over structured ``ObjectRef`` edges starting from
+    retained ``statics`` and ``call_stack`` locals. Original heap pair order is
+    preserved.
+
+    Args:
+        statics: Retained step static field declarations.
+        call_stack: Step call-stack frames.
+        heap_pairs: Step heap ``(id, HeapObject)`` pairs.
+
+    Returns:
+        Filtered ``heap_pairs`` tuple containing only reachable entries.
+    """
+    if not heap_pairs:
+        return ()
+    roots = _collect_root_refs(statics, call_stack)
+    if not roots:
+        return ()
+    heap_map = dict(heap_pairs)
+    reachable = _reachable_from(roots, heap_map)
+    if len(reachable) == len(heap_map) and len(heap_map) == len(heap_pairs):
+        return heap_pairs
+    return tuple(
+        (obj_id, obj) for obj_id, obj in heap_pairs if obj_id in reachable
+    )
+
+
 def _filter_enum_statics(
     statics: tuple[Variable, ...],
     call_stack: tuple[StackFrame, ...],
     heap_pairs: tuple[tuple[str, HeapObject], ...],
+    *,
+    prune_heap: bool = True,
 ) -> tuple[tuple[Variable, ...], tuple[tuple[str, HeapObject], ...]]:
     """Filter ``$VALUES`` and enum constants on verified enum classes.
 
-    Removes only heap objects that were reachable exclusively through the
-    stripped enum statics, preserving unrelated unreachable heap entries.
+    When ``prune_heap`` is ``True``, removes only heap objects that were
+    reachable exclusively through the stripped enum statics, preserving
+    unrelated unreachable heap entries. When ``prune_heap`` is ``False``,
+    returns ``heap_pairs`` unchanged so a subsequent reachability pass can
+    prune in a single BFS.
 
     Args:
         statics: Step static field declarations.
         call_stack: Step call-stack frames.
         heap_pairs: Step heap ``(id, HeapObject)`` pairs.
+        prune_heap: Whether to run enum-exclusive heap pruning here.
 
     Returns:
         Tuple ``(filtered_statics, pruned_heap_pairs)``.
     """
-    heap_map = dict(heap_pairs)
     enum_owners: set[str] = set()
     for var in statics:
         if "." in var.name:
@@ -1151,6 +1219,7 @@ def _filter_enum_statics(
     if not enum_owners:
         return (statics, heap_pairs)
 
+    heap_map = dict(heap_pairs)
     kept_statics: list[Variable] = []
     removed_roots: list[str] = []
     for var in statics:
@@ -1169,16 +1238,10 @@ def _filter_enum_statics(
                         continue
         kept_statics.append(var)
 
-    if not removed_roots:
+    if not prune_heap or not removed_roots:
         return (tuple(kept_statics), heap_pairs)
 
-    kept_roots: list[str] = []
-    for var in kept_statics:
-        kept_roots.extend(_direct_refs_from_value(var.value))
-    for frame in call_stack:
-        for var in frame.locals:
-            kept_roots.extend(_direct_refs_from_value(var.value))
-
+    kept_roots = _collect_root_refs(tuple(kept_statics), call_stack)
     still_reachable = _reachable_from(kept_roots, heap_map)
     removed_subgraph = _reachable_from(removed_roots, heap_map)
     # Keep any heap node reachable from an unrelated non-removed heap root.
@@ -1265,6 +1328,13 @@ def prepare_step(step: Step, options: ModelOptions) -> PreparedStep:
     heap_pairs = step.heap
     if not options.include_enum_static_fields:
         statics, heap_pairs = _filter_enum_statics(
+            statics,
+            step.call_stack,
+            heap_pairs,
+            prune_heap=options.include_unreachable_heap_objects,
+        )
+    if not options.include_unreachable_heap_objects:
+        heap_pairs = _prune_unreachable_heap(
             statics,
             step.call_stack,
             heap_pairs,
@@ -1379,7 +1449,9 @@ def prepare_step(step: Step, options: ModelOptions) -> PreparedStep:
                 BoxObject(
                     id=obj.id,
                     type_name=stripped_type,
-                    value=obj.value,
+                    value=_rewrite_value_for_strings(
+                        obj.value, string_map, style
+                    ),
                 ),
             ))
         else:

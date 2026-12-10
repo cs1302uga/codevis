@@ -30,7 +30,10 @@ _PATH_TOKEN_RE = re.compile(r"[MLQ]|[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
 
 def _measure_single_raw(raw: dict[str, Any]) -> measure.MeasuredDiagram:
     trace = model.parse_modern_trace(raw)
-    step = model.prepare_step(trace.steps[0], model.ModelOptions())
+    step = model.prepare_step(
+        trace.steps[0],
+        model.ModelOptions(include_unreachable_heap_objects=True),
+    )
     return measure.measure_steps(
         (step,),
         measure.MeasureOptions(),

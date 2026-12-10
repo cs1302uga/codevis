@@ -150,7 +150,10 @@ def test_layered_layout_handles_cycles_self_loops_and_unreachable_nodes() -> (
         ],
     }
     trace = model.parse_modern_trace(raw)
-    step = model.prepare_step(trace.steps[0], model.ModelOptions())
+    step = model.prepare_step(
+        trace.steps[0],
+        model.ModelOptions(include_unreachable_heap_objects=True),
+    )
     diag = measure.measure_steps(
         [step],
         measure.MeasureOptions(),

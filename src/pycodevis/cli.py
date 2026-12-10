@@ -304,6 +304,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Show synthetic enum $VALUES and enum constant static fields.",
     )
     p_render.add_argument(
+        "--include-unreachable-heap-objects",
+        action="store_true",
+        help=(
+            "Keep heap objects not transitively reachable from retained "
+            "stack frames or static fields."
+        ),
+    )
+    p_render.add_argument(
         "--scale",
         type=float,
         default=None,
@@ -802,6 +810,9 @@ def _handle_render(args: argparse.Namespace) -> int:
             include_types=not args.no_types,
             strip_type_prefixes=prefixes,
             include_enum_static_fields=args.include_enum_static_fields,
+            include_unreachable_heap_objects=(
+                args.include_unreachable_heap_objects
+            ),
         ),
         measure_options=measure.MeasureOptions(
             include_types=not args.no_types,
