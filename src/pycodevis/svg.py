@@ -526,27 +526,32 @@ def _append_connector_elements(
     parent: ET.Element,
     diagram: routing.RoutedDiagram,
 ) -> None:
-    """Append all routed connector dots, shafts, and arrowheads to ``parent``.
+    """Append connector dots, shafts, trunks, and arrowheads in 4 paint passes.
+
+    Emits inactive edges, then inactive trunks, then active edges, then active
+    trunks so active strokes and arrowheads always paint cleanly over inactive
+    strokes at crossings. Joined edges omit their own ``<polygon>`` arrowhead
+    because their ``SharedTrunk`` owns the single deduplicated arrowhead.
 
     Args:
         parent: Parent ``<g data-layer="connectors">`` element.
-        diagram: Routed diagram containing connector geometry.
+        diagram: Routed diagram containing connector and trunk geometry.
     """
-    for edge in diagram.edges:
+
+    def _emit_edge(edge: routing.RoutedEdge) -> None:
         color_var = (
             "var(--codevis-arrow)"
             if edge.is_active
             else "var(--codevis-inactiveArrow)"
         )
-        eg = ET.SubElement(
-            parent,
-            _svg_tag("g"),
-            {
-                "data-edge-id": edge.port_id,
-                "data-owner": edge.owner_id,
-                "data-target": edge.target_id,
-            },
-        )
+        attrs: dict[str, str] = {
+            "data-edge-id": edge.port_id,
+            "data-owner": edge.owner_id,
+            "data-target": edge.target_id,
+        }
+        if edge.trunk_id is not None:
+            attrs["data-trunk-id"] = edge.trunk_id
+        eg = ET.SubElement(parent, _svg_tag("g"), attrs)
         ET.SubElement(
             eg,
             _svg_tag("circle"),
@@ -571,15 +576,68 @@ def _append_connector_elements(
                 "pointer-events": "none",
             },
         )
-        ET.SubElement(
-            eg,
-            _svg_tag("polygon"),
+        if edge.trunk_id is None:
+            ET.SubElement(
+                eg,
+                _svg_tag("polygon"),
+                {
+                    "points": edge.arrowhead.polygon_points(),
+                    "fill": color_var,
+                    "pointer-events": "none",
+                },
+            )
+
+    def _emit_trunk(trunk: routing.SharedTrunk) -> None:
+        color_var = (
+            "var(--codevis-arrow)"
+            if trunk.is_active
+            else "var(--codevis-inactiveArrow)"
+        )
+        tg = ET.SubElement(
+            parent,
+            _svg_tag("g"),
             {
-                "points": edge.arrowhead.polygon_points(),
-                "fill": color_var,
+                "data-trunk-id": trunk.id,
+                "data-target": trunk.target_id,
+                "data-edge-ids": " ".join(trunk.edge_ids),
+            },
+        )
+        ET.SubElement(
+            tg,
+            _svg_tag("path"),
+            {
+                "d": trunk.path_d,
+                "fill": "none",
+                "stroke": color_var,
+                "stroke-width": f"{_geometry.STROKE_WIDTH:g}",
+                "stroke-linecap": "round",
+                "stroke-linejoin": "round",
                 "pointer-events": "none",
             },
         )
+        if trunk.arrowhead is not None:
+            ET.SubElement(
+                tg,
+                _svg_tag("polygon"),
+                {
+                    "points": trunk.arrowhead.polygon_points(),
+                    "fill": color_var,
+                    "pointer-events": "none",
+                },
+            )
+
+    for edge in diagram.edges:
+        if not edge.is_active:
+            _emit_edge(edge)
+    for trunk in diagram.trunks:
+        if not trunk.is_active:
+            _emit_trunk(trunk)
+    for edge in diagram.edges:
+        if edge.is_active:
+            _emit_edge(edge)
+    for trunk in diagram.trunks:
+        if trunk.is_active:
+            _emit_trunk(trunk)
 
 
 def render_svg(

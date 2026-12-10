@@ -64,6 +64,39 @@ class CubicSegment:
 
 
 @dataclass(frozen=True)
+class SharedTrunk:
+    """Shared terminal stem or upstream sweep corridor for joined connectors.
+
+    Attributes:
+        id: Deterministic trunk identifier.
+        target_id: Target heap box identifier.
+        edge_ids: Ordered ``PortSpec.id`` tuple of member edges (length >= 2).
+        is_active: Homogeneous activity state shared by every member edge.
+        join_point: Coordinate where member branches converge onto this trunk.
+        path_d: SVG ``<path d=...>`` string for the shared spine/stem/corridor.
+        arrowhead: Single deduplicated ``ArrowHead`` on ``target.body_bounds``
+            for terminal trunks, or ``None`` for an upstream shared corridor
+            feeding a terminal trunk.
+        polyline: Underlying polyline vertices of the shared geometry.
+        curves: Underlying ``CubicSegment`` tuples (non-empty for curved
+            shared corridors).
+        bounds: Exact bounding box enclosing the shared path and optional
+            arrowhead.
+    """
+
+    id: str
+    target_id: str
+    edge_ids: tuple[str, ...]
+    is_active: bool
+    join_point: measure.Point
+    path_d: str
+    arrowhead: ArrowHead | None
+    polyline: tuple[measure.Point, ...]
+    curves: tuple[CubicSegment, ...]
+    bounds: measure.Rect
+
+
+@dataclass(frozen=True)
 class RoutedEdge:
     """Fully routed connector geometry ready for SVG serialization.
 
@@ -72,14 +105,18 @@ class RoutedEdge:
         owner_id: Originating box identifier.
         target_id: Target heap box identifier.
         is_active: ``True`` for highlighted stack or heap-to-heap edges.
-        path_d: SVG ``<path d=...>`` string for the connector shaft.
+        path_d: SVG ``<path d=...>`` string for the connector shaft (or unique
+            branch when joined to a ``SharedTrunk``).
         dot: Center coordinate of the departure dot inside the source box.
-        arrowhead: Terminal ``ArrowHead`` on the target box boundary.
+        arrowhead: Terminal ``ArrowHead`` on the target box boundary (for
+            joined edges, mirrors the shared trunk's ``ArrowHead``).
         polyline: Underlying polyline vertices (for orthogonal edges or
             linearized approximations).
         curves: Underlying ``CubicSegment`` tuples (non-empty for curved
             edges).
         bounds: Exact bounding box enclosing shaft, dot, and arrowhead.
+        trunk_id: Optional ``SharedTrunk.id`` when this edge joins a shared
+            trunk (``None`` for unjoined edges).
     """
 
     port_id: str
@@ -92,20 +129,23 @@ class RoutedEdge:
     polyline: tuple[measure.Point, ...]
     curves: tuple[CubicSegment, ...]
     bounds: measure.Rect
+    trunk_id: str | None = None
 
 
 @dataclass(frozen=True)
 class RoutedDiagram:
-    """Laid-out diagram paired with routed connector geometry.
+    """Laid-out diagram paired with routed connector and shared-trunk geometry.
 
     Attributes:
         laid_out: Underlying ``LaidOutDiagram``.
         edges: Ordered routed connectors (empty when ``text_memory_labels`` is
             enabled or no heap references exist).
+        trunks: Shared trunks and upstream shared corridors for joined edges.
     """
 
     laid_out: layout.LaidOutDiagram
     edges: tuple[RoutedEdge, ...]
+    trunks: tuple[SharedTrunk, ...] = ()
 
 
 class RoutingAlgorithm(Protocol):
@@ -158,6 +198,8 @@ def compute_union_bounds(
             rects.append(pb.bounds)
         for edge in diag.edges:
             rects.append(edge.bounds)
+        for trunk in diag.trunks:
+            rects.append(trunk.bounds)
 
     if not rects:
         return measure.Rect(

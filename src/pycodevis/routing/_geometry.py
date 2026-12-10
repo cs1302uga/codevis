@@ -156,22 +156,22 @@ def eval_cubic(seg: _base.CubicSegment, t: float) -> measure.Point:
 def edge_bounds(
     *,
     dot: measure.Point,
-    arrowhead: _base.ArrowHead,
+    arrowhead: _base.ArrowHead | None,
     polyline: Sequence[measure.Point],
     curves: Sequence[_base.CubicSegment],
     stroke_pad: float = STROKE_WIDTH,
 ) -> measure.Rect:
-    """Compute the union bounding box of a routed edge's geometry.
+    """Compute the union bounding box of a routed edge's or trunk's geometry.
 
     Args:
-        dot: Source departure dot center.
-        arrowhead: Terminal arrowhead triangle.
+        dot: Source departure dot or trunk anchor coordinate.
+        arrowhead: Optional terminal arrowhead triangle.
         polyline: Polyline vertices (may be empty if purely cubic).
         curves: Cubic Bezier segments (may be empty if orthogonal).
         stroke_pad: Extra half-stroke/dot margin in pixels.
 
     Returns:
-        Tight ``Rect`` enclosing every primitive of the routed edge.
+        Tight ``Rect`` enclosing every primitive of the routed edge or trunk.
     """
     rects: list[measure.Rect] = [
         measure.Rect(
@@ -180,8 +180,9 @@ def edge_bounds(
             2.0 * DOT_RADIUS,
             2.0 * DOT_RADIUS,
         ),
-        arrowhead.bounds(),
     ]
+    if arrowhead is not None:
+        rects.append(arrowhead.bounds())
     if polyline:
         xs = [p.x for p in polyline]
         ys = [p.y for p in polyline]
