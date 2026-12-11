@@ -67,14 +67,19 @@ When installing as a package with PNG, WebP, and JPEG support:
 pip install 'cs1302-pycodevis[raster]'
 ```
 
-Check formatting, linting, types, and tests:
+Check formatting, linting, types, dependencies, and tests:
 
 ```bash
 uv run ruff format --check .
 uv run ruff check .
 uv run ty check .
+uv run --locked deptry .
 uv run pytest
 ```
+
+Deptry checks production imports against core and optional dependencies using
+the locked development environment. Tests are excluded; unused development
+tools are not reported.
 
 ## CLI quickstart
 

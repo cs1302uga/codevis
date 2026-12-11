@@ -41,6 +41,7 @@ packages = ["src/pycodevis"]
 [dependency-groups]
 dev = [
     "cs1302-pycodevis[raster]",
+    "deptry>=0.25.1",
     "pytest>=9.0.0",
     "ruff>=0.15.0",
     "ty>=0.0.1a1",
@@ -48,6 +49,10 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.deptry]
+# Explicitly identify the local package in the src layout.
+known_first_party = ["pycodevis"]
 
 [tool.ruff]
 line-length = 80
