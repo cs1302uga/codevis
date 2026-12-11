@@ -627,6 +627,75 @@ def test_custom_font_source_raster_render_and_pickle() -> None:
     assert res.data.startswith(b"\x89PNG\r\n\x1a\n")
 
 
+def test_woff2_scene_rendering_and_fresh_process_restore(
+    tmp_path: Path,
+) -> None:
+    """WOFF2-derived scenes retain metrics and pixels without the decoder."""
+    engine = fonts.FontMetricsEngine(
+        font_path=FIXTURES / "fonts/Recursive_VF_1.085.woff2"
+    )
+    trace = _load_fixture("modern_person_087ff44.json")
+    scene = pycodevis.build_routed_scene(
+        trace.steps, config=pycodevis.RenderConfig(font_engine=engine)
+    )
+    reference = pycodevis.build_routed_scene(trace.steps)
+    assert scene.font_source == engine.font_source
+    for options in (pycodevis.PngOptions(), pycodevis.SvgOptions()):
+        rendered = pycodevis.render_scene_step(scene, 0, options=options)
+        control = pycodevis.render_scene_step(reference, 0, options=options)
+        assert rendered.data == control.data
+    svg_text = pycodevis.render_scene_step(scene, 0).text
+    assert 'role="img"' in svg_text and 'textLength="' in svg_text
+    assert 'font-family="Recursive' in svg_text
+    assert "data:font" not in svg_text and "@font-face" not in svg_text
+
+    serialized = tmp_path / "scene.pickle"
+    serialized.write_bytes(pickle.dumps(scene))
+    output_path = tmp_path / "restored.png"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import importlib.abc
+import pickle
+import sys
+from pathlib import Path
+class BlockBrotli(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname in {"brotli", "brotlicffi", "_brotli"}:
+            raise ModuleNotFoundError(fullname)
+sys.meta_path.insert(0, BlockBrotli())
+import pycodevis
+from pycodevis import fonts
+scene = pickle.loads(Path(sys.argv[1]).read_bytes())
+assert scene.font_source.data[:4] != b"wOF2"
+source = pickle.loads(pickle.dumps(scene.font_source))
+assert source == scene.font_source
+assert source.data == scene.font_source.data
+assert fonts.font_engine_for_source(source) is fonts.font_engine_for_source(
+    scene.font_source
+)
+pycodevis.render_scene_step(scene, 0, options=pycodevis.PngOptions()).save(
+    sys.argv[2]
+)
+""",
+            str(serialized),
+            str(output_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (
+        output_path.read_bytes()
+        == pycodevis.render_scene_step(
+            scene, 0, options=pycodevis.PngOptions()
+        ).data
+    )
+
+
 def test_custom_output_renderer_and_open_options_protocol() -> None:
     """Custom OutputRenderer + custom OutputOptions integrate cleanly."""
 

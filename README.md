@@ -21,6 +21,8 @@ Text metrics come from the bundled
 [Recursive Sans and Mono](https://www.recursive.design/) variable font
 (`Recursive_VF_1.085.ttf`) shaped with `uharfbuzz` and `fontTools`, so box
 sizes and baselines match across macOS, Linux, and Windows.
+Custom font engines accept local TTF, OTF, and WOFF2 files through the Python
+API. WOFF2 decoding is included in the core installation.
 
 SVG output is built with the standard library's `xml.etree.ElementTree`. Each
 SVG is XML 1.0–safe and embeds theme-scoped CSS, `@media print` rules, and
@@ -130,6 +132,32 @@ result = pycodevis.render_java(
 svg_text = result.text
 result.save("demo.svg")
 ```
+
+To use the Recursive WOFF2 file with the same typography:
+
+```python
+from pathlib import Path
+
+engine = pycodevis.FontMetricsEngine(font_path=Path("Recursive_VF_1.085.woff2"))
+result = pycodevis.render_java(
+    source,
+    render_config=pycodevis.RenderConfig(font_engine=engine),
+)
+result.save("demo.svg")
+```
+
+`FontMetricsEngine(font_bytes=...)` also accepts TTF/OTF or WOFF2 bytes. The
+format is detected from the contents. For other fonts, supply a custom theme
+whose `FontStyle.family` and variation axes match the font; static fonts need
+empty variation settings. The default theme requests Recursive's `MONO` and
+`wght` axes. WOFF1 and font collections are unsupported.
+
+WOFF2 is decoded once into uncompressed font data. `FontSource.data` and its
+SHA-256 describe that decoded data, which can differ across fontTools versions.
+Existing TTF/OTF bytes are retained unchanged. Saved scenes retain the decoded
+font and do not need the original WOFF2 file. SVG retains accessible text and
+does not embed the font: the viewer must provide it. Raster outputs use the
+supplied font's outlines.
 
 Build a routed scene once to reuse layout and routing across themes, color
 modes, or output formats:

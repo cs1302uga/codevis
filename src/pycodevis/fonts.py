@@ -117,6 +117,11 @@ class FontStyle:
 class FontSource:
     """Immutable, picklable SFNT font resource identity and bytes.
 
+    Engine-created sources contain uncompressed TTF/OTF data, including when
+    the input was WOFF2. The digest identifies these stored bytes, not the
+    original compressed file. Normalization may differ across fontTools
+    versions; restoring an existing source preserves its bytes unchanged.
+
     Attributes:
         family: Preferred typographic family name (SFNT ``nameID 16``, falling
             back to ``nameID 1``).
@@ -363,10 +368,53 @@ def _notdef_run_slice(
     return text[lo:hi]
 
 
+def _normalize_font_bytes(data: bytes) -> bytes:
+    """Decode single-face WOFF2 to SFNT; preserve existing TTF/OTF bytes.
+
+    Container metadata/private blocks are discarded. Upstream fontTools
+    decompression limits remain enabled; these are not a process resource
+    sandbox for hostile font uploads.
+
+    Returns:
+        Uncompressed SFNT bytes, unchanged for existing TTF/OTF inputs.
+
+    Raises:
+        FontMetricsError: If the container is unsupported or decoding fails.
+    """
+    if data[:4] == b"wOFF":
+        raise errors.FontMetricsError(
+            "WOFF1 fonts are not supported; use TTF/OTF or WOFF2."
+        )
+    if data[:4] == b"ttcf" or (data[:4] == b"wOF2" and data[4:8] == b"ttcf"):
+        raise errors.FontMetricsError(
+            "Font collections are not supported; provide a single-face font."
+        )
+    if data[:4] != b"wOF2":
+        return data
+    try:
+        with ttLib.TTFont(
+            io.BytesIO(data), recalcTimestamp=False, recalcBBoxes=False
+        ) as font:
+            font.flavor = None
+            font.flavorData = None
+            output = io.BytesIO()
+            font.save(output, reorderTables=True)
+            return output.getvalue()
+    except ImportError as exc:
+        raise errors.FontMetricsError(
+            "WOFF2 decoding requires Brotli; reinstall cs1302-pycodevis "
+            "with its required fonttools[woff] dependency."
+        ) from exc
+    except Exception as exc:
+        raise errors.FontMetricsError(
+            f"Failed to decode WOFF2 font data: {exc}"
+        ) from exc
+
+
 class FontMetricsEngine:
     """Thread-safe cross-platform font metrics engine using HarfBuzz.
 
-    Loads a pinned variable or static SFNT font, validates requested variation
+    Loads a variable or static TTF/OTF or WOFF2 font, validates variation
     axes against ``fvar``, and caches vertical and shaped-run metrics in a
     bounded LRU cache.
     """
@@ -381,8 +429,10 @@ class FontMetricsEngine:
         """Initialize the metrics engine from bundled or explicit font data.
 
         Args:
-            font_bytes: Optional raw TTF/OTF bytes.
-            font_path: Optional path to a TTF/OTF file.
+            font_bytes: Optional TTF/OTF or WOFF2 bytes. WOFF2 is normalized
+                to SFNT once; existing SFNT bytes are preserved unchanged.
+            font_path: Optional path to a TTF/OTF or WOFF2 file. The format
+                is detected from its contents, not its filename extension.
             cache_maxsize: Maximum entries retained in the text measurement
                 LRU cache.
 
@@ -411,66 +461,70 @@ class FontMetricsEngine:
                 .read_bytes()
             )
 
+        raw_bytes = _normalize_font_bytes(raw_bytes)
         try:
-            tt_font = ttLib.TTFont(io.BytesIO(raw_bytes))
-            blob = _HB.Blob(raw_bytes)
-            self._face: Any = _HB.Face(blob)
+            with ttLib.TTFont(io.BytesIO(raw_bytes)) as tt_font:
+                blob = _HB.Blob(raw_bytes)
+                self._face: Any = _HB.Face(blob)
+                self._upem: int = int(self._face.upem)
+                self._glyph_count: int = int(self._face.glyph_count)
+                if self._upem <= 0:
+                    raise errors.FontMetricsError(
+                        f"Font has invalid unitsPerEm: {self._upem}."
+                    )
+
+                if self._glyph_count <= 0:
+                    raise errors.FontMetricsError("Font has no usable glyphs.")
+
+                axes: dict[str, tuple[float, float, float]] = {}
+                if "fvar" in tt_font:
+                    fvar: Any = tt_font["fvar"]
+                    for axis in fvar.axes:
+                        axes[str(axis.axisTag)] = (
+                            float(axis.minValue),
+                            float(axis.defaultValue),
+                            float(axis.maxValue),
+                        )
+                self._axes: dict[str, tuple[float, float, float]] = axes
+
+                self._os2_use_typo: bool = False
+                self._os2_typo: tuple[float, float, float] | None = None
+                self._os2_win: tuple[float, float] | None = None
+                self._os2_cap_height: float | None = None
+                if "OS/2" in tt_font:
+                    os2: Any = tt_font["OS/2"]
+                    self._os2_use_typo = bool(
+                        int(os2.fsSelection) & _USE_TYPO_METRICS_BIT
+                    )
+                    self._os2_typo = (
+                        float(os2.sTypoAscender),
+                        float(os2.sTypoDescender),
+                        float(os2.sTypoLineGap),
+                    )
+                    self._os2_win = (
+                        float(os2.usWinAscent),
+                        float(os2.usWinDescent),
+                    )
+                    cap = getattr(os2, "sCapHeight", 0)
+                    if cap and cap > 0:
+                        self._os2_cap_height = float(cap)
+
+                self._hhea_metrics: tuple[float, float, float] | None = None
+                if "hhea" in tt_font:
+                    hhea: Any = tt_font["hhea"]
+                    self._hhea_metrics = (
+                        float(hhea.ascent),
+                        float(hhea.descent),
+                        float(hhea.lineGap),
+                    )
+
+                family_name = _extract_sfnt_family(tt_font)
+        except errors.FontMetricsError:
+            raise
         except Exception as exc:
             raise errors.FontMetricsError(
                 f"Failed to parse OpenType font data: {exc}"
             ) from exc
-
-        self._upem: int = int(self._face.upem)
-        self._glyph_count: int = int(self._face.glyph_count)
-        if self._upem <= 0:
-            raise errors.FontMetricsError(
-                f"Font has invalid unitsPerEm: {self._upem}."
-            )
-
-        axes: dict[str, tuple[float, float, float]] = {}
-        if "fvar" in tt_font:
-            fvar: Any = tt_font["fvar"]
-            for axis in fvar.axes:
-                axes[str(axis.axisTag)] = (
-                    float(axis.minValue),
-                    float(axis.defaultValue),
-                    float(axis.maxValue),
-                )
-        self._axes: dict[str, tuple[float, float, float]] = axes
-
-        self._os2_use_typo: bool = False
-        self._os2_typo: tuple[float, float, float] | None = None
-        self._os2_win: tuple[float, float] | None = None
-        self._os2_cap_height: float | None = None
-        if "OS/2" in tt_font:
-            os2: Any = tt_font["OS/2"]
-            self._os2_use_typo = bool(
-                int(os2.fsSelection) & _USE_TYPO_METRICS_BIT
-            )
-            self._os2_typo = (
-                float(os2.sTypoAscender),
-                float(os2.sTypoDescender),
-                float(os2.sTypoLineGap),
-            )
-            self._os2_win = (
-                float(os2.usWinAscent),
-                float(os2.usWinDescent),
-            )
-            cap = getattr(os2, "sCapHeight", 0)
-            if cap and cap > 0:
-                self._os2_cap_height = float(cap)
-
-        self._hhea_metrics: tuple[float, float, float] | None = None
-        if "hhea" in tt_font:
-            hhea: Any = tt_font["hhea"]
-            self._hhea_metrics = (
-                float(hhea.ascent),
-                float(hhea.descent),
-                float(hhea.lineGap),
-            )
-
-        family_name = _extract_sfnt_family(tt_font)
-        tt_font.close()
 
         raw_sha = hashlib.sha256(raw_bytes).hexdigest()
         self._font_source = (
