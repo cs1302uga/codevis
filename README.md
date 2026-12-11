@@ -105,8 +105,16 @@ uv run pycodevis breakpoints Example.java
 ```python
 import pycodevis
 
+source = """
+public class Demo {
+    public static void main(String[] args) {
+        int x = 42;
+    }
+}
+"""
+
 result = pycodevis.render_java(
-    "public class Demo { public static void main(String[] args) { int x = 42; } }",
+    source,
     render_config=pycodevis.RenderConfig(
         layout="row-packing",
         router="orthogonal",
@@ -135,6 +143,10 @@ dark_webp = pycodevis.render_scene_step(
 )
 dark_webp.save("diagram.webp")
 ```
+
+## Authors and Maintainers
+
+- Michael E. Cotterell <mepcotterell@gmail.com>
 
 ## Licensing
 
