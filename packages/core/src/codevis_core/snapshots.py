@@ -5,7 +5,7 @@ import types
 from collections.abc import Iterable, Mapping
 from typing import Literal
 
-from codevis_core import java, python
+from codevis_core import capture, java, python
 
 
 def _name(value: str) -> None:
@@ -105,7 +105,12 @@ class Omitted:
             _name(self.reason)
 
 
-Value = Reference | UncertainReference | java.Primitive | Omitted
+@dataclasses.dataclass(frozen=True, slots=True)
+class Unavailable:
+    """A value that could not be observed, distinct from an omission."""
+
+
+Value = Reference | UncertainReference | java.Primitive | Omitted | Unavailable
 type Bindings = Mapping[str, Value]
 
 
@@ -136,11 +141,13 @@ class ObjectState:
 
     Attributes:
         type_name: Guest language type.
-        contents: Named fields, ordered elements, scalar state or an omission.
+        contents: Named fields, ordered elements, scalar state or missing state.
     """
 
     type_name: str
-    contents: Bindings | tuple[Value, ...] | python.Integer | Omitted
+    contents: (
+        Bindings | tuple[Value, ...] | python.Integer | Omitted | Unavailable
+    )
 
     def __post_init__(self) -> None:
         """Copies fields and checks that every element is immutable.
@@ -155,7 +162,9 @@ class ObjectState:
         elif isinstance(self.contents, tuple):
             if not all(isinstance(v, Value) for v in self.contents):
                 raise TypeError("Invalid array element")
-        elif not isinstance(self.contents, python.Integer | Omitted):
+        elif not isinstance(
+            self.contents, python.Integer | Omitted | Unavailable
+        ):
             raise TypeError("Invalid object contents")
 
 
@@ -228,19 +237,33 @@ class Snapshot:
         threads: Threads in observation order.
         objects: Object states keyed by trace-wide ID at this step only.
         statics: Static bindings, qualified by their owner.
+        input: Position observed when this step committed.
+        stdout_chunks: Number of retained stdout chunks visible at this step.
+        stderr_chunks: Number of retained stderr chunks visible at this step.
     """
 
     threads: tuple[Thread, ...]
     objects: Mapping[str, ObjectState]
     statics: Bindings = dataclasses.field(default_factory=dict)
+    input: capture.InputCursor = dataclasses.field(
+        default_factory=capture.InputCursor
+    )
+    stdout_chunks: int = 0
+    stderr_chunks: int = 0
 
     def __post_init__(self) -> None:
         """Checks every reference edge once, including those in cycles.
 
         Raises:
-            ValueError: A name is invalid, IDs repeat or a target is absent.
-            TypeError: A static binding or object state has an invalid type.
+            ValueError: A name or count is invalid, IDs repeat or a target
+                is absent.
+            TypeError: A binding, input or object state has an invalid type.
         """
+        if not isinstance(self.input, capture.InputCursor):
+            raise TypeError("Expected an input observation")
+        for count in (self.stdout_chunks, self.stderr_chunks):
+            if type(count) is not int or count < 0:
+                raise ValueError("Expected a nonnegative chunk count")
         objects = dict(self.objects)
         object.__setattr__(self, "objects", types.MappingProxyType(objects))
         object.__setattr__(self, "statics", _bindings(self.statics))
@@ -330,28 +353,72 @@ class Trace:
 
     Attributes:
         language: Language of the observed program.
-        steps: Immutable observations in capture order.
+        steps: Committed snapshots only, in capture order.
+        stdout: All retained standard output, including any later suffix.
+        stderr: Independently retained standard error.
+        final_input: Final measurement, unknown unless observed independently.
+        completeness: Whether the capture recorded all required observations.
+        stop_reason: Known cause of interruption, if any.
+        guest_outcome: Independently observed guest termination.
     """
 
     language: Literal["java", "python"]
     steps: tuple[Snapshot, ...]
+    stdout: capture.OutputStream = dataclasses.field(
+        default_factory=capture.OutputStream
+    )
+    stderr: capture.OutputStream = dataclasses.field(
+        default_factory=capture.OutputStream
+    )
+    final_input: capture.InputCursor = dataclasses.field(
+        default_factory=capture.InputCursor
+    )
+    completeness: Literal["complete", "incomplete", "unknown"] = "unknown"
+    stop_reason: (
+        Literal["deadline", "limit", "cancelled", "tracer_failure"] | None
+    ) = None
+    guest_outcome: capture.GuestOutcome = dataclasses.field(
+        default_factory=capture.GuestOutcome
+    )
 
     def __post_init__(self) -> None:
         """Checks the language and invocation identities across observations.
 
         Raises:
-            ValueError: The language or an invocation lifetime is invalid.
-            TypeError: The steps are not a tuple of snapshots.
+            ValueError: Capture facts, output boundaries, language or call
+                lifetimes are inconsistent.
+            TypeError: Steps or observations have the wrong types.
         """
         if self.language not in ("java", "python"):
             raise ValueError("Unsupported language")
         if not isinstance(self.steps, tuple):
             raise TypeError("Expected a tuple of snapshots")
+        if not (
+            isinstance(self.stdout, capture.OutputStream)
+            and isinstance(self.stderr, capture.OutputStream)
+            and isinstance(self.final_input, capture.InputCursor)
+            and isinstance(self.guest_outcome, capture.GuestOutcome)
+        ):
+            raise TypeError("Invalid capture observations")
+        if self.completeness not in ("complete", "incomplete", "unknown"):
+            raise ValueError("Invalid capture completeness")
+        if self.stop_reason is not None and (
+            self.stop_reason
+            not in ("deadline", "limit", "cancelled", "tracer_failure")
+            or self.completeness == "complete"
+        ):
+            raise ValueError("Invalid stop reason for this capture")
+        stdout = stderr = 0
         calls: dict[str, tuple[str, str | None, str]] = {}
         active: dict[str, set[str]] = {}
         for step in self.steps:
             if not isinstance(step, Snapshot):
                 raise TypeError("Expected a snapshot")
+            if not stdout <= step.stdout_chunks <= len(self.stdout.chunks):
+                raise ValueError("Invalid stdout boundary")
+            if not stderr <= step.stderr_chunks <= len(self.stderr.chunks):
+                raise ValueError("Invalid stderr boundary")
+            stdout, stderr = step.stdout_chunks, step.stderr_chunks
             for thread in step.threads:
                 previous = active.get(thread.id, set())
                 parent = None
@@ -380,3 +447,77 @@ class Trace:
         if type(step) is not int or not 1 <= step <= len(self.steps):
             raise IndexError("Step outside the trace")
         return self.steps[step - 1]
+
+    def output(
+        self, stream: Literal["stdout", "stderr"], step: int | None = None
+    ) -> str:
+        """Reads one stream independently of the other.
+
+        Args:
+            stream: Name of the retained output stream.
+            step: One-based step, or None for all captured output.
+
+        Returns:
+            The visible text, without reconstructing any truncated suffix.
+
+        Raises:
+            ValueError: The stream name is invalid.
+            IndexError: The requested step is outside the trace.
+        """
+        if stream not in ("stdout", "stderr"):
+            raise ValueError("Expected stdout or stderr")
+        chunks = (
+            self.stdout.chunks if stream == "stdout" else self.stderr.chunks
+        )
+        if step is None:
+            return "".join(chunks)
+        state = self.snapshot(step)
+        end = state.stdout_chunks if stream == "stdout" else state.stderr_chunks
+        return "".join(chunks[:end])
+
+    def render_decision(
+        self, *, supported: bool = True, allow_incomplete: bool = False
+    ) -> capture.RenderDecision:
+        """Applies common safeguards before drawing any frames.
+
+        Args:
+            supported: Whether the renderer supports all observed features.
+            allow_incomplete: Explicit permission to draw marked images.
+
+        Returns:
+            The reason to skip, or the required presentation for every frame.
+
+        Raises:
+            TypeError: The capability or permission flag is not a boolean.
+        """
+        if type(supported) is not bool or type(allow_incomplete) is not bool:
+            raise TypeError("Expected boolean rendering options")
+        decision = capture.RenderDecision
+        if not self.steps:
+            return decision.NO_STEPS
+        if not supported:
+            return decision.UNSUPPORTED
+        if (
+            self.completeness == "incomplete"
+            or self.stop_reason is not None
+            or self.guest_outcome.kind == "uncaught_exception"
+        ):
+            return (
+                decision.MARKED
+                if allow_incomplete
+                else decision.NEEDS_PERMISSION
+            )
+        return decision.RENDER
+
+    @property
+    def cache_eligible(self) -> bool:
+        """Whether execution and capture qualify, subject to workflow checks.
+
+        The caller must still verify label quality, input identity, build
+        identity and the requested reuse mode before publication.
+        """
+        return (
+            self.completeness == "complete"
+            and self.guest_outcome.kind == "success"
+            and self.stop_reason is None
+        )

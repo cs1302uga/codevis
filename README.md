@@ -53,3 +53,43 @@ object can have `Omitted` contents. An `UncertainReference` preserves
 an ambiguous handle and raises `UncertainIdentityError` on lookup or
 alias comparison. A known reference without an entry in the selected
 snapshot makes that observation invalid.
+
+## Inspect an interrupted capture
+
+A deadline can interrupt capture after the guest writes more output.
+Here, the third step saw `A`. The guest then wrote `B` before the next
+snapshot could commit. The last measured input position belongs to
+step 3. The final position and guest outcome remain unknown.
+
+```python
+import codevis_core as core
+
+steps = tuple(
+    core.Snapshot(
+        (),
+        {},
+        input=core.InputCursor("exact", position, "byte"),
+        stdout_chunks=1 if position == 2 else 0,
+    )
+    for position in range(3)
+)
+trace = core.Trace(
+    "java",
+    steps,
+    stdout=core.OutputStream(("A", "B")),
+    completeness="incomplete",
+    stop_reason="deadline",
+)
+assert trace.output("stdout", 3) == "A"
+assert trace.output("stdout") == "AB"
+assert trace.snapshot(3).input.position == 2
+assert trace.final_input.kind == "unknown"
+assert trace.render_decision() is core.RenderDecision.NEEDS_PERMISSION
+assert not trace.cache_eligible
+```
+
+`trace.render_decision(allow_incomplete=True)` requires a warning on
+every exported frame. This permission also applies to complete captures
+that end in an uncaught exception. It cannot override missing renderer
+support or an empty trace. These decisions run in core without drawing
+images, running guest code or writing cache entries.
