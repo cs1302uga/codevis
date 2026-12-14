@@ -142,7 +142,7 @@ class ContributorChecks(unittest.TestCase):
         version = uv["required-version"].removeprefix("==")
         self.assertRegex(uv["required-version"], r"^==\d+\.\d+\.\d+$")
         self.assertIn(f"uv --no-config self update {version}", guide)
-        self.assertEqual(workflow.count("version-file: uv.toml"), 2)
+        self.assertEqual(workflow.count("version-file: uv.toml"), 3)
         for tool in ("ty", "ruff", "prek"):
             pattern = rf"uv tool install '{tool}==(\d+\.\d+\.\d+)'"
             pins = re.findall(pattern, workflow)
@@ -164,8 +164,8 @@ class ContributorChecks(unittest.TestCase):
             ROOT / "packages/tracer-java/pyproject.toml",
             ROOT / "packages/renderer-memory-map/pyproject.toml",
         ]
-        if any(project.exists() for project in projects):
-            for project in projects:
-                with self.subTest(project=project):
-                    metadata = tomllib.loads(project.read_text())["project"]
-                    self.assertEqual(metadata["version"], manifest["."])
+        for project in projects:
+            with self.subTest(project=project):
+                metadata = tomllib.loads(project.read_text())["project"]
+                self.assertEqual(metadata["version"], manifest["."])
+                self.assertEqual(metadata["requires-python"], ">=3.14")

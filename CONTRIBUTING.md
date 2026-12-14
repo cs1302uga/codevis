@@ -2,26 +2,27 @@
 
 Read [AGENTS.md](AGENTS.md) first. Use the [glossary](docs/GLOSSARY.md)
 for Codevis terminology. Humans and coding agents use the same
-[Git rules and labels](.agents/rules/git.md). The current checkout contains
-architecture decisions and contributor automation. The four distributions
-are planned for M2.
+[Git rules and labels](.agents/rules/git.md). One uv workspace builds four distributions.
+The CLI currently supports help and version reporting.
 
 ## Local setup
 
 Use Git, uv 0.13.15, Python 3.14, Node.js 24 or later, npm and ShellCheck.
-Both CI jobs and local commands use the pin in [uv.toml](uv.toml).
+CI and local commands use the pin in [uv.toml](uv.toml).
 For a standalone uv installation, upgrade with
 `uv --no-config self update 0.13.15`. For a package-managed installation,
 use its package manager. Check which binaries your shell finds first.
-Run the commands below from the repository root. The hooks and CI use
-`uv run --no-project python` to select the Python 3.14 series from
-[.python-version](.python-version) before the M2 workspace exists.
+Run the commands below from the repository root. The hooks use
+`uv run --no-project python` for standalone checks. Workspace commands
+use `uv run --locked`. Both select [Python 3.14](.python-version).
 Install the command-line tools if they are missing. Ensure the uv tool bin
 directory and npm global bin directory are on PATH.
 
 ```sh
 uv python install 3.14
-uv run --no-project python --version
+uv lock --check
+uv sync --locked
+uv run --locked python --version
 uv tool install 'prek==0.5.10'
 uv tool install 'ruff==0.17.7'
 uv tool install 'ty==1.4.0'
@@ -47,9 +48,51 @@ to GitHub workflows, run the following command with actionlint installed.
 actionlint .github/workflows/*.yml
 ```
 
-The current build compiles the repository scripts and tests. CI rejects
-empty suites, skips and failures. A required outcome needs a conclusive
-pass on the candidate revision. There is no distribution to publish yet.
+## Build and verify the workspace
+
+Keep one [lockfile](uv.lock) at the root. Change requirements in the
+owning project and run `uv lock` from the root when dependencies change.
+Check the lockfile diff. The root installs all three libraries.
+The renderer needs core. The tracer depends on JPype and can be
+installed independently. Only the root provides the `codevis` command.
+
+| Distribution | Import |
+| --- | --- |
+| codevis | `codevis` |
+| codevis-core | `codevis_core` |
+| codevis-tracer-java | `codevis_tracer_java` |
+| codevis-renderer-memory-map | `codevis_renderer_memory_map` |
+
+```sh
+uv lock --check
+uv sync --locked
+uv build --all-packages
+uv run --locked codevis --help
+uv run --locked codevis --version
+uv run --locked python -m unittest discover -s tests -v
+uv run --locked python .github/scripts/check_wheels.py
+```
+
+The build writes source archives and wheels to `dist/`. The installation
+check builds again in an empty temporary directory outside the checkout.
+It installs each wheel in a fresh environment with its declared dependencies,
+using the local builds and locked third-party versions. It checks imports,
+the installed package set, CLI ownership and unsupported requests with
+Java off PATH. Logs include platform, Python and JPype versions, wheel
+sizes and elapsed build, install and check times. Cache state affects
+these timings. No timing threshold applies at this stage.
+
+Pull requests and nightly runs check standard CPython 3.14 on
+`ubuntu-24.04` (x64), `macos-15` (Apple Silicon) and `windows-2025` (x64).
+The required Ubuntu job also runs the contributor checks and tests.
+Missing, skipped or failing required checks block milestone acceptance.
+Run the same locked checks locally before review. The hook regression
+test submits invalid examples from all four source paths to Prek.
+
+The package markers reserve the import names. The tracer contains no
+engine or bundled Java libraries. Tracing, loading traces, drawing and
+JVM lifecycle checks begin as the corresponding operations arrive.
+Keep package publishing disabled.
 
 ## One issue per short branch
 
