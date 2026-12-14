@@ -32,11 +32,36 @@ and the light theme. Use `theme="dark"` for the dark palette.
 Display the image in a notebook or use `image.svg` for standalone text
 and `image.to_png()` for PNG bytes. Saving requires a new file.
 
+## Choose a layout
+
+The default `layout="desktop"` puts the stack on the left and the heap
+on the right. Use `layout="compact"` to put the heap below the stack in
+a narrow column. A dashed divider separates the regions in both layouts.
+Static fields belong to heap memory. Their box sits above the stack heading
+so you can follow their references without counting them as method calls.
+
+```python
+result = render(trace, step=7, layout="compact", theme="dark")
+```
+
+The two views below use synthetic recordings. Follow the blue dot in
+each value box to its target. In the desktop view, both variables refer
+to one person. In the compact view, follow `next` down and `item` across.
+
+![Two variables share Person@2](images/aliases-desktop-dark.png)
+
+![Three linked nodes point to Cheese, Bread and Milk](images/shopping-compact-light.png)
+
+The compact examples fit in 288 pixels. Long labels, large arrays or many
+reference paths can need more width. Allow horizontal scrolling in the
+surrounding page to keep text at its original size. Choose the layout when
+rendering. Resizing the exported SVG scales the drawing.
+
 ## Reading the arrows
 
 These [synthetic examples](../packages/renderer-memory-map/tests/test_render.py)
-keep both boxes in the heap. Both contain 21. The number after `#` identifies
-the object. Follow the arrows to decide which variables would observe
+keep both boxes in the heap. Both contain 21. The ID after `@` matches the ID
+beside the reference dot. Follow the arrows to decide which variables would observe
 a change to the first box.
 
 | State | Light | Dark |
@@ -47,8 +72,19 @@ a change to the first box.
 
 A recorded `null` means the reference has no target. An unavailable value
 could not be observed. An omission shows its reason when recorded.
-Uncertain handles have no arrows. Heap-to-heap arrows run around the
-right edge, including references back to the same object.
+Uncertain handles have no arrows. The newest frame in each thread is
+on top. A label such as `main:7` gives the method and recorded source line.
+The step number counts observations and can differ from the line number.
+
+String lengths count Java UTF-16 code units. Array lengths count elements.
+Read a two-dimensional array down the outer column and across each row.
+A missing row (`null`) differs from a row of length zero. SVG descriptions
+list the displayed calls, bindings and objects in reading order.
+
+Some recordings start with a single empty `String[]` and an otherwise
+empty `main` frame. The drawing treats that array as an unused argument
+and hides it while empty and unreferenced. A recorded reference makes it
+visible. This convention leaves the saved trace unchanged.
 
 ## Inspect an interrupted run
 
