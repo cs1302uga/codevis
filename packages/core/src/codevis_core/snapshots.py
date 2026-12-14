@@ -1,0 +1,382 @@
+"""Provides independent read access to program states in observation order."""
+
+import dataclasses
+import types
+from collections.abc import Iterable, Mapping
+from typing import Literal
+
+from codevis_core import java, python
+
+
+def _name(value: str) -> None:
+    """Checks an identifier used to find a recorded observation.
+
+    Args:
+        value: The supplied name or opaque ID.
+
+    Raises:
+        ValueError: The identifier is empty or not text.
+    """
+    if not isinstance(value, str) or not value:
+        raise ValueError("Expected a nonempty name or identifier")
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Reference:
+    """A producer-confirmed reference within one trace.
+
+    Attributes:
+        object_id: Stable opaque ID. Compare IDs only within one execution.
+    """
+
+    object_id: str
+
+    def __post_init__(self) -> None:
+        """Checks the ID before it can be used for lookup.
+
+        Raises:
+            ValueError: The ID is missing.
+        """
+        _name(self.object_id)
+
+    @classmethod
+    def from_handle(cls, handle: str, generation: int) -> Reference:
+        """Builds an ID when a producer records reuse of runtime handles.
+
+        Use this scheme consistently for the whole recording. A gap or
+        garbage collection alone gives no reason to advance the generation.
+
+        Args:
+            handle: Opaque runtime handle.
+            generation: Nonnegative producer-confirmed incarnation number.
+
+        Returns:
+            A stable reference for this handle and generation.
+
+        Raises:
+            ValueError: The handle or generation is invalid.
+        """
+        _name(handle)
+        if type(generation) is not int or generation < 0:
+            raise ValueError("Expected a nonnegative handle generation")
+        return cls(f"{generation}:{handle}")
+
+
+class UncertainIdentityError(ValueError):
+    """The recording cannot establish the identity required for a lookup."""
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class UncertainReference:
+    """A legacy observation that cannot establish an object's identity.
+
+    Attributes:
+        handle: Original runtime token. Equal tokens do not establish aliasing.
+    """
+
+    handle: str
+
+    def __post_init__(self) -> None:
+        """Checks the observed token.
+
+        Raises:
+            ValueError: The token is missing.
+        """
+        _name(self.handle)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Omitted:
+    """A value or object state left out of the capture.
+
+    Attributes:
+        reason: Recorded reason for the omission, if known.
+    """
+
+    reason: str | None = None
+
+    def __post_init__(self) -> None:
+        """Validates the reason when one is supplied.
+
+        Raises:
+            ValueError: The supplied reason is empty or not text.
+        """
+        if self.reason is not None:
+            _name(self.reason)
+
+
+Value = Reference | UncertainReference | java.Primitive | Omitted
+type Bindings = Mapping[str, Value]
+
+
+def _bindings(values: Bindings) -> Bindings:
+    """Takes a read-only copy without retaining the caller's mapping.
+
+    Args:
+        values: Named slots in observation order.
+
+    Returns:
+        A mapping with immutable keys and recorded values.
+
+    Raises:
+        ValueError: A name is invalid.
+        TypeError: A binding is not a recorded value.
+    """
+    result = dict(values)
+    for name, value in result.items():
+        _name(name)
+        if not isinstance(value, Value):
+            raise TypeError(f"Invalid binding for {name}")
+    return types.MappingProxyType(result)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ObjectState:
+    """The recorded contents of one object at one step.
+
+    Attributes:
+        type_name: Guest language type.
+        contents: Named fields, ordered elements, scalar state or an omission.
+    """
+
+    type_name: str
+    contents: Bindings | tuple[Value, ...] | python.Integer | Omitted
+
+    def __post_init__(self) -> None:
+        """Copies fields and checks that every element is immutable.
+
+        Raises:
+            ValueError: The type name or a field name is invalid.
+            TypeError: A field, element or payload has an invalid type.
+        """
+        _name(self.type_name)
+        if isinstance(self.contents, Mapping):
+            object.__setattr__(self, "contents", _bindings(self.contents))
+        elif isinstance(self.contents, tuple):
+            if not all(isinstance(v, Value) for v in self.contents):
+                raise TypeError("Invalid array element")
+        elif not isinstance(self.contents, python.Integer | Omitted):
+            raise TypeError("Invalid object contents")
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Frame:
+    """One active call at a recorded location.
+
+    Attributes:
+        id: Trace-wide invocation ID, distinct even for recursive calls.
+        method: Callable name.
+        locals: Local bindings at this step.
+        file: Source file when recorded.
+        line: One-based source line when recorded.
+    """
+
+    id: str
+    method: str
+    locals: Bindings
+    file: str | None = None
+    line: int | None = None
+
+    def __post_init__(self) -> None:
+        """Freezes locals and checks the recorded location.
+
+        Raises:
+            ValueError: A location or name is invalid.
+            TypeError: A local binding has an invalid type.
+        """
+        _name(self.id)
+        _name(self.method)
+        if self.file is not None:
+            _name(self.file)
+        if self.line is not None and (
+            type(self.line) is not int or self.line < 1
+        ):
+            raise ValueError("Expected a positive source line")
+        object.__setattr__(self, "locals", _bindings(self.locals))
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Thread:
+    """One thread's active calls at a step.
+
+    Attributes:
+        id: Trace-wide thread ID.
+        frames: Calls in stack order, oldest first.
+    """
+
+    id: str
+    frames: tuple[Frame, ...]
+
+    def __post_init__(self) -> None:
+        """Checks the thread ID and stack.
+
+        Raises:
+            ValueError: The ID or frame sequence is invalid.
+        """
+        _name(self.id)
+        if not isinstance(self.frames, tuple) or not all(
+            isinstance(f, Frame) for f in self.frames
+        ):
+            raise ValueError("Expected a tuple of frames")
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Snapshot:
+    """An independently inspectable observation of the program.
+
+    Attributes:
+        threads: Threads in observation order.
+        objects: Object states keyed by trace-wide ID at this step only.
+        statics: Static bindings, qualified by their owner.
+    """
+
+    threads: tuple[Thread, ...]
+    objects: Mapping[str, ObjectState]
+    statics: Bindings = dataclasses.field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """Checks every reference edge once, including those in cycles.
+
+        Raises:
+            ValueError: A name is invalid, IDs repeat or a target is absent.
+            TypeError: A static binding or object state has an invalid type.
+        """
+        objects = dict(self.objects)
+        object.__setattr__(self, "objects", types.MappingProxyType(objects))
+        object.__setattr__(self, "statics", _bindings(self.statics))
+        if not isinstance(self.threads, tuple) or not all(
+            isinstance(t, Thread) for t in self.threads
+        ):
+            raise ValueError("Expected a tuple of threads")
+        if len({t.id for t in self.threads}) != len(self.threads):
+            raise ValueError("Duplicate thread ID")
+        frames = [f for t in self.threads for f in t.frames]
+        if len({f.id for f in frames}) != len(frames):
+            raise ValueError("Duplicate invocation ID")
+        for name, state in objects.items():
+            _name(name)
+            if not isinstance(state, ObjectState):
+                raise TypeError(f"Invalid state for {name}")
+            contents = state.contents
+            if isinstance(contents, Mapping):
+                self._check_refs(contents.values())
+            elif isinstance(contents, tuple):
+                self._check_refs(contents)
+        self._check_refs(self.statics.values())
+        for frame in frames:
+            self._check_refs(frame.locals.values())
+
+    def _check_refs(self, values: Iterable[Value]) -> None:
+        """Checks direct references in one group of slots.
+
+        Args:
+            values: Observed slots, possibly including uncertain handles.
+
+        Raises:
+            ValueError: A known reference has no local target.
+        """
+        for value in values:
+            if (
+                isinstance(value, Reference)
+                and value.object_id not in self.objects
+            ):
+                raise ValueError(f"Dangling reference {value.object_id!r}")
+
+    def resolve(self, value: Value) -> ObjectState:
+        """Looks up a reference from this trace at this step.
+
+        Args:
+            value: A binding or element containing a reference.
+
+        Returns:
+            The target's recorded state, including any explicit omission.
+
+        Raises:
+            UncertainIdentityError: The target identity is unknown.
+            TypeError: The value is not a reference.
+            KeyError: This step contains no state for that ID.
+        """
+        if isinstance(value, UncertainReference):
+            raise UncertainIdentityError(
+                f"Uncertain identity for handle {value.handle!r}"
+            )
+        if not isinstance(value, Reference):
+            raise TypeError("Expected an object reference")
+        return self.objects[value.object_id]
+
+    def aliases(self, left: Value, right: Value) -> bool:
+        """Checks whether two references denote the same object.
+
+        Args:
+            left: First reference from this trace.
+            right: Second reference from this trace.
+
+        Returns:
+            True exactly when both references identify one object here.
+
+        Raises:
+            UncertainIdentityError: Either identity is uncertain.
+            TypeError: Either value is not a reference.
+            KeyError: Either target is absent at this step.
+        """
+        self.resolve(left)
+        self.resolve(right)
+        return left == right
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Trace:
+    """An ordered recording of snapshots from one execution.
+
+    Attributes:
+        language: Language of the observed program.
+        steps: Immutable observations in capture order.
+    """
+
+    language: Literal["java", "python"]
+    steps: tuple[Snapshot, ...]
+
+    def __post_init__(self) -> None:
+        """Checks the language and invocation identities across observations.
+
+        Raises:
+            ValueError: The language or an invocation lifetime is invalid.
+            TypeError: The steps are not a tuple of snapshots.
+        """
+        if self.language not in ("java", "python"):
+            raise ValueError("Unsupported language")
+        if not isinstance(self.steps, tuple):
+            raise TypeError("Expected a tuple of snapshots")
+        calls: dict[str, tuple[str, str | None, str]] = {}
+        active: dict[str, set[str]] = {}
+        for step in self.steps:
+            if not isinstance(step, Snapshot):
+                raise TypeError("Expected a snapshot")
+            for thread in step.threads:
+                previous = active.get(thread.id, set())
+                parent = None
+                for frame in thread.frames:
+                    call = (thread.id, parent, frame.method)
+                    if frame.id in calls and (
+                        frame.id not in previous or calls[frame.id] != call
+                    ):
+                        raise ValueError(f"Reused invocation ID {frame.id!r}")
+                    calls[frame.id] = call
+                    parent = frame.id
+                active[thread.id] = {f.id for f in thread.frames}
+
+    def snapshot(self, step: int) -> Snapshot:
+        """Selects an observation directly by its displayed step number.
+
+        Args:
+            step: One-based position in capture order.
+
+        Returns:
+            The selected snapshot.
+
+        Raises:
+            IndexError: The step is outside the recorded range.
+        """
+        if type(step) is not int or not 1 <= step <= len(self.steps):
+            raise IndexError("Step outside the trace")
+        return self.steps[step - 1]

@@ -20,6 +20,8 @@ preview supports CLI help and version reporting. Start with the
   may add tracer implementation. Keep one root `uv.lock`.
 - `.github/` contains workflows, templates and checks. `tests/` covers
   contributor tools and `tests/integration/` checks installed wheels.
+  Keep snapshot tests in `packages/core/tests/`. The isolated core wheel
+  runs them without the other packages or Java.
 
 ## Setup and checks
 
@@ -37,6 +39,7 @@ uv sync --locked
 uv build --all-packages
 uv run --locked python -m compileall -q .github/scripts tests src packages
 uv run --locked python -m unittest discover -s tests -v
+uv run --locked python -m unittest discover -s packages/core/tests -v
 uv run --locked python .github/scripts/check_wheels.py
 uv run --locked ruff check .
 uv run --locked ruff format --check .

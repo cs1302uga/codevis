@@ -7,7 +7,10 @@
           - "*.md"
 "area: tests":
   - changed-files:
-      - any-glob-to-any-file: ["tests/**", "packages/*/tests/**", "**/test_*.py"]
+      - any-glob-to-any-file:
+          - "tests/**"
+          - "packages/*/tests/**"  # Includes isolated core wheel checks.
+          - "**/test_*.py"
 "area: ci":
   - changed-files:
       - any-glob-to-any-file:

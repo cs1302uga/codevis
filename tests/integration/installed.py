@@ -83,4 +83,14 @@ class InstalledWheel(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(argv=[sys.argv[0]])
+    loader = unittest.defaultTestLoader
+    suite = loader.loadTestsFromTestCase(InstalledWheel)
+    if sys.argv[1] == _CORE:
+        root = pathlib.Path(__file__).resolve().parents[2]
+        tests = loader.discover(str(root / "packages/core/tests"))
+        if not tests.countTestCases():
+            sys.exit("Missing core wheel tests")
+        suite.addTests(tests)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    if result.skipped or not result.wasSuccessful():
+        sys.exit("Required wheel checks must run and pass")
