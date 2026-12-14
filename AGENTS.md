@@ -21,7 +21,9 @@ preview supports CLI help and version reporting. Start with the
 - `.github/` contains workflows, templates and checks. `tests/` covers
   contributor tools and `tests/integration/` checks installed wheels.
   Keep snapshot tests in `packages/core/tests/`. The isolated core wheel
-  runs them without the other packages or Java.
+  runs them without the other packages or Java. Keep the
+  [Java result examples](docs/java-results.md) independent of core.
+  Run the paired benchmark separately from the functional tests.
 
 ## Setup and checks
 

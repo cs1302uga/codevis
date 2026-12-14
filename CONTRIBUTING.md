@@ -95,8 +95,11 @@ no other workspace distribution installed. Use constructed examples
 to test identity across mutations, missing observations and handle reuse.
 For [native trace files](docs/native-traces.md), check the reader against
 the hand-authored fixture and inspect writer output independently. Keep
-the fixture independent of the codec. The tracer contains no engine or
-bundled Java libraries. Keep package publishing disabled.
+the fixture independent of the codec. Exercise the
+[Java adapter](docs/java-results.md) with both independent producers.
+Run the paired performance comparison separately on a quiet host.
+The tracer contains no engine or bundled Java libraries. Keep package
+publishing disabled.
 
 ## One issue per short branch
 

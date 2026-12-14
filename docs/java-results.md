@@ -1,0 +1,131 @@
+# Adapt an in-memory Java result
+
+Call `codevis_core.java.adapt(result)` with the observations from one
+request. Core reads attributes by name and ignores extra fields. The
+producer can define its own classes. Adaptation runs without Java, JPype,
+a tracer installation or a JSON conversion.
+
+This preview defines what core consumes. The two
+[example producers](../packages/core/tests/java_examples.py) exercise it
+before integration with a real tracer. The tracer handoff will need its
+own approved specification and conformance review.
+
+## Result and capture
+
+The [type definitions](../packages/core/src/codevis_core/java.py) give the
+tuple shapes and allowed tags. Supply all four attributes of `Result`.
+
+| Attribute | Meaning |
+| --- | --- |
+| `diagnostics` | Tuple of messages in request order, possibly empty. |
+| `label_quality` | Producer's assessment as text, or `None` if absent. |
+| `guest_outcome` | Termination pair, or `None` if no guest ran. |
+| `capture` | Recording, or `None` when the request produced no trace. |
+
+For example, a compilation error leaves the caller with diagnostics.
+
+```python
+from types import SimpleNamespace
+
+from codevis_core import java
+
+result = java.adapt(SimpleNamespace(
+    capture=None,
+    diagnostics=("Main.java:3: cannot find symbol",),
+    label_quality=None,
+    guest_outcome=None,
+))
+assert result.trace is None
+assert result.diagnostics == ("Main.java:3: cannot find symbol",)
+```
+
+A recording with no committed steps still produces a trace. Every capture
+requires a `(kind, exception_type)` pair. Use `("unknown", None)` when
+termination was unobserved. Only `"uncaught_exception"` can carry an
+exception type.
+An observed `"success"` says how the guest ended. Capture completeness
+and the cause of interruption remain independent.
+
+A `Capture` has the following attributes.
+
+- `steps` holds committed observations in order.
+- `stdout` and `stderr` each pair a tuple of text chunks with a truncation
+  flag. Keep any output recorded after the last step.
+- `final_input` describes consumption at capture end, independently of
+  the steps. A cursor is `(kind, position, unit)`. For example,
+  `("exact", 5, "byte")` records five bytes consumed.
+  `("upper_bound", 5, "byte")` records at most five bytes.
+  Use `("unknown", None, None)` without reliable evidence.
+- `completeness` is `"complete"`, `"incomplete"` or `"unknown"`.
+  `stop_reason` is `None`, `"deadline"`, `"limit"`, `"cancelled"` or
+  `"tracer_failure"`. A complete capture cannot have a stop reason.
+- `provenance` maps names to text describing the original execution.
+
+## Snapshot records
+
+Each `Step` supplies its own `input` cursor and `visible_chunks` pair.
+The two counts select prefixes of stdout and stderr respectively. Counts
+cannot decrease or exceed the retained streams.
+
+`threads` is a tuple of `(thread_id, calls)` pairs in observation order.
+Each call in the oldest-first tuple has the form
+`(invocation_id, method, locals, file, line)`. Locations use one-based
+lines and `None` for missing details. Keep invocation IDs distinct across
+recursive calls. Preserve the order of local names, qualified `statics`
+and object fields. Each maps names to slots.
+
+| Slot | Meaning |
+| --- | --- |
+| `("ref", id)` | Stable trace-wide identity with a target at this step. |
+| `("uncertain", handle)` | Token with uncertain identity. |
+| `("primitive", type_name, value)` | Exact Java primitive. |
+| `("null", type_name)` | Observed null of the declared reference type. |
+| `("omitted", reason)` | Deliberate omission. The reason may be `None`. |
+| `("unavailable",)` | Observation could not be obtained. |
+
+Supply float and double bits as hexadecimal strings. Use integers for
+integral types, a boolean for `boolean` and one UTF-16 unit for `char`.
+
+`objects` maps IDs to `("fields", type_name, fields)`,
+`("array", type_name, elements)`, `("omitted", type_name, reason)`
+or `("unavailable", type_name)`. Array elements are a tuple of slots.
+A known target needs a table entry even when its contents are missing.
+
+Keep records stable throughout the call. Unchanged objects may share
+a record across steps. Supply a new record when contents change.
+Equal contents alone never establish identity. Core validates targets
+and capture relationships and releases the producer tables. A producer
+that misreports an exact position as a bound still supplies valid data.
+The [contract tests](../packages/core/tests/test_java_adapter.py) compare
+these meanings against independent expectations.
+
+## Rehearse the adaptation budget
+
+Run from a clean revision with standard CPython 3.14. Save the output
+outside the checkout along with the revision, CPU model, OS and software
+builds. Only a quiet Ubuntu 24.04 x86-64 host with four dedicated cores
+and 16 GiB RAM qualifies for acceptance. A macOS run is a rehearsal.
+
+```sh
+uv run --locked python packages/core/tests/benchmark_java.py
+```
+
+The script writes JSON lines. Each producer gets two warm-up pairs and
+ten measured pairs. Every path runs in a fresh process. Direct construction
+runs first in even-numbered pairs starting at zero. Both paths receive
+the same initial values and mutations. Each snapshot has 1,000 reachable
+objects. Each of the 99 transitions changes 50. Two equal boxes share a
+successor, a chain cycles back to the first box and a third root has
+omitted state.
+
+Timing starts after import and input preparation. It covers construction,
+validation and one full read. The adapted path includes building the
+producer result. Peak resident bytes cover the whole process through that
+read, including interpreter startup and the overlap of both representations.
+A wrong observation or retained producer table fails the run.
+
+Divide each adapted measurement by its direct counterpart. Score each
+producer separately. A median above 1.25 for elapsed time or 1.50 for peak
+memory fails. Otherwise each limit must hold in at least nine measured
+pairs. The outliers can differ. Missing or mixed evidence below that
+threshold is inconclusive and blocks acceptance. Retain every run.
