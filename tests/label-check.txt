@@ -1,0 +1,7 @@
+Public pull request label check
+Opening revision
+Three documentation lines
+Expected labels: area: docs, size/XS
+Updated revision
+Ten lines across documentation and tests
+Expected labels: area: docs, area: tests, size/S
