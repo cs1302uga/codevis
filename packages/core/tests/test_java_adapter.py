@@ -1,0 +1,216 @@
+"""Checks the Java adapter against independent producer and file examples."""
+
+import dataclasses
+import pathlib
+import unittest
+import weakref
+from collections.abc import Mapping
+
+import benchmark_java
+import codevis_core as core
+import java_examples as examples
+from codevis_core import java, native
+from trace_comparison import inspect_pair, observations
+
+
+def _interrupted() -> examples.Recording:
+    """Builds the observations in interrupted.json with different opaque IDs.
+
+    Returns:
+        An incomplete capture with a shared array and a later output suffix.
+    """
+    steps = []
+    for index in range(3):
+        objects = examples.Heap()
+        local = {}
+        if index:
+            local["a"] = ("ref", "array")
+            objects["array"] = ("array", "int[]", (("primitive", "int", 10),))
+        if index == 2:
+            local.update(
+                b=("ref", "array"),
+                c=("null", "java.lang.Object"),
+                d=("unavailable",),
+            )
+            objects["array"] = ("omitted", "int[]", "capture_limit")
+        call = ("call", "Main.main", local, "Main.java", 4 + index)
+        steps.append(
+            examples.Step(
+                objects,
+                {},
+                (("thread", (call,)),),
+                ("exact", index, "byte"),
+                (int(index == 2), 0),
+            )
+        )
+    return examples.Recording(
+        tuple(steps),
+        stdout=(("A", "B"), False),
+        stderr=(("warning",), True),
+        completeness="incomplete",
+        stop_reason="deadline",
+        provenance={"producer": "hand-authored-example", "version": "1"},
+    )
+
+
+class JavaAdapterTest(unittest.TestCase):
+    """Exercises both producers through the same public adapter."""
+
+    def test_interrupted_capture(self) -> None:
+        """Compares every recorded fact with an independently authored file."""
+        expected = native.loads(
+            pathlib.Path(__file__).with_name("interrupted.json").read_bytes()
+        )
+        for producer in examples.PRODUCERS:
+            with self.subTest(producer=producer):
+                source = _interrupted()
+                table = weakref.ref(source.steps[-1].objects)
+                result = java.adapt(
+                    producer(source, ("late",), "fallback", ("unknown", None))
+                )
+                del source
+                self.assertIsNone(table())
+                self.assertEqual(result.diagnostics, ("late",))
+                self.assertEqual(result.label_quality, "fallback")
+                self.assertEqual(result.guest_outcome, expected.guest_outcome)
+                trace = result.trace
+                assert trace is not None
+                self.assertEqual(observations(trace), observations(expected))
+                self.assertTrue(inspect_pair(trace, 3)[0])
+                self.assertEqual(trace.output("stdout", 3), "A")
+                self.assertEqual(trace.output("stdout"), "AB")
+                reloaded = native.loads(native.dumps(trace))
+                self.assertEqual(observations(reloaded), observations(expected))
+
+    def test_changed_cursor_meaning(self) -> None:
+        """Detects semantic drift even when the field and count survive."""
+        exact = ("exact", 5, "byte")
+        bounded = ("upper_bound", 5, "byte")
+        for producer in examples.PRODUCERS:
+            traces = []
+            for cursor in (exact, bounded):
+                step = examples.Step(examples.Heap(), {}, input=cursor)
+                source = examples.Recording((step,), final_input=bounded)
+                trace = java.adapt(
+                    producer(source, (), None, ("success", None))
+                ).trace
+                assert trace is not None
+                self.assertEqual(trace.final_input.kind, "upper_bound")
+                self.assertEqual(trace.final_input.position, 5)
+                self.assertEqual(trace.snapshot(1).input.kind, cursor[0])
+                self.assertEqual(trace.snapshot(1).input.position, 5)
+                traces.append(observations(trace))
+            self.assertNotEqual(*traces)
+
+    def test_fields_statics_and_exception(self) -> None:
+        """Preserves cycles, missing values, uncertain IDs and outcomes."""
+        edge = ("ref", "box")
+        fields = {
+            "self": edge,
+            "missing": ("omitted", "limit"),
+            "unknown": ("uncertain", "token"),
+            "other": ("ref", "other"),
+        }
+        objects = examples.Heap(
+            box=("fields", "Box", fields), other=("unavailable", "Box")
+        )
+        step = examples.Step(objects, {"Main.box": edge})
+        for producer in examples.PRODUCERS:
+            result = java.adapt(
+                producer(
+                    examples.Recording((step,)),
+                    (),
+                    "full",
+                    ("uncaught_exception", "Error"),
+                )
+            )
+            trace = result.trace
+            assert trace is not None
+            self.assertEqual(trace.guest_outcome, result.guest_outcome)
+            self.assertEqual(trace.guest_outcome.exception_type, "Error")
+            snapshot = trace.snapshot(1)
+            box = snapshot.statics["Main.box"]
+            contents = snapshot.resolve(box).contents
+            assert isinstance(contents, Mapping)
+            self.assertTrue(snapshot.aliases(box, contents["self"]))
+            self.assertEqual(contents["missing"], core.Omitted("limit"))
+            self.assertEqual(
+                contents["unknown"], core.UncertainReference("token")
+            )
+            self.assertEqual(
+                snapshot.resolve(contents["other"]).contents, core.Unavailable()
+            )
+
+    def test_shared_state_then_mutation(self) -> None:
+        """Keeps old snapshots stable even if producer storage changes."""
+        fields = {"x": ("primitive", "int", 1)}
+        first = examples.Step(examples.Heap(a=("fields", "Box", fields)), {})
+        changed = examples.Step(
+            examples.Heap(a=("fields", "Box", {"x": ("primitive", "int", 2)})),
+            {},
+        )
+        recording = examples.Recording((first, first, changed))
+        result = examples.RecordResult(recording, (), None, ("success", None))
+        trace = java.adapt(result).trace
+        assert trace is not None
+        fields.clear()
+        for step, expected in zip(trace.steps, (1, 1, 2), strict=True):
+            self.assertEqual(
+                step.objects["a"].contents,
+                {"x": java.Primitive("int", expected)},
+            )
+
+    def test_truncated_records(self) -> None:
+        """Requires explicit unknown observations even for an empty capture."""
+        recording = examples.Recording(())
+        for field in ("stdout", "stderr", "final_input"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                broken = dataclasses.replace(recording, **{field: ()})
+                java.adapt(
+                    examples.TupleResult(broken, (), None, ("unknown", None))
+                )
+
+    def test_invalid_relationships(self) -> None:
+        """Rejects absent targets and captures without a guest."""
+        source = _interrupted()
+        for producer in examples.PRODUCERS:
+            with self.assertRaisesRegex(ValueError, "guest outcome"):
+                java.adapt(producer(source, (), None, None))
+            broken = dataclasses.replace(
+                source,
+                steps=(source.steps[-1]._replace(objects=examples.Heap()),),
+            )
+            with self.assertRaisesRegex(ValueError, "Dangling reference"):
+                java.adapt(producer(broken, (), None, ("unknown", None)))
+
+    def test_compilation_failure(self) -> None:
+        """Retains compilation diagnostics without inventing an execution."""
+        messages = ("Main.java:3: cannot find symbol",)
+        for producer in examples.PRODUCERS:
+            result = java.adapt(producer(None, messages, None, None))
+            self.assertEqual(result.diagnostics, messages)
+            self.assertIsNone(result.trace)
+            self.assertIsNone(result.guest_outcome)
+            self.assertIsNone(result.label_quality)
+
+
+class AdaptationBudgetTest(unittest.TestCase):
+    """Checks the paired decision rules without measuring on CI runners."""
+
+    def test_separate_outliers(self) -> None:
+        """Allows one outlier per metric, including different pairs."""
+        pairs = [(1.25, 1.50)] * 8 + [(1.26, 1.50), (1.25, 1.51)]
+        self.assertEqual(benchmark_java.score(pairs), "pass")
+
+    def test_insufficient_evidence(self) -> None:
+        """Blocks missing pairs and mixed results below nine successes."""
+        pairs = [(1.0, 1.0)] * 8
+        self.assertEqual(benchmark_java.score(pairs), "inconclusive")
+        self.assertEqual(
+            benchmark_java.score(pairs + [(1.4, 1.0)] * 2), "inconclusive"
+        )
+
+    def test_failed_median(self) -> None:
+        """A failed median takes precedence over an inconclusive metric."""
+        pairs = [(1.4, 1.0)] * 2 + [(1.0, 1.6)] * 8
+        self.assertEqual(benchmark_java.score(pairs), "fail")

@@ -1,7 +1,11 @@
-"""Models Java values stored directly in a binding or object slot."""
+"""Models Java values and adapts in-memory results with java.adapt."""
 
 import dataclasses
 import re
+from collections.abc import Mapping
+from typing import Literal, Protocol
+
+from codevis_core import capture, snapshots
 
 _SIGNED_WIDTHS = {"byte": 8, "short": 16, "int": 32, "long": 64}
 
@@ -68,3 +72,302 @@ class Null:
             or self.type_name in ("boolean", "char", "float", "double", "void")
         ):
             raise ValueError("Expected a Java reference type")
+
+
+type Slot = (
+    tuple[Literal["ref", "uncertain", "null"], str]
+    | tuple[Literal["primitive"], str, int | bool | str]
+    | tuple[Literal["omitted"], str | None]
+    | tuple[Literal["unavailable"]]
+)
+type Fields = Mapping[str, Slot]
+type State = (
+    tuple[Literal["fields"], str, Fields]
+    | tuple[Literal["array"], str, tuple[Slot, ...]]
+    | tuple[Literal["omitted"], str, str | None]
+    | tuple[Literal["unavailable"], str]
+)
+type Call = tuple[str, str, Fields, str | None, int | None]
+type Stack = tuple[str, tuple[Call, ...]]
+type Cursor = (
+    tuple[Literal["unknown"], None, None]
+    | tuple[Literal["exact", "upper_bound"], int, str]
+)
+type Stream = tuple[tuple[str, ...], bool]
+type Outcome = tuple[
+    Literal["unknown", "success", "uncaught_exception"], str | None
+]
+
+
+class Step(Protocol):
+    """One committed Java observation. Records stay stable during adaptation."""
+
+    @property
+    def threads(self) -> tuple[Stack, ...]:
+        """Thread IDs with their calls in oldest-first order."""
+        ...
+
+    @property
+    def objects(self) -> Mapping[str, State]:
+        """Complete table keyed by producer-confirmed trace-wide IDs."""
+        ...
+
+    @property
+    def statics(self) -> Fields:
+        """Class-qualified static bindings in observation order."""
+        ...
+
+    @property
+    def input(self) -> Cursor:
+        """Consumption kind, position and unit at this step."""
+        ...
+
+    @property
+    def visible_chunks(self) -> tuple[int, int]:
+        """Counts of retained stdout and stderr chunks visible here."""
+        ...
+
+
+class Capture(Protocol):
+    """Facts about a recording, including output after its last valid step."""
+
+    @property
+    def steps(self) -> tuple[Step, ...]:
+        """Committed snapshots in capture order."""
+        ...
+
+    @property
+    def stdout(self) -> Stream:
+        """Standard output chunks and truncation flag."""
+        ...
+
+    @property
+    def stderr(self) -> Stream:
+        """Standard error chunks and truncation flag."""
+        ...
+
+    @property
+    def final_input(self) -> Cursor:
+        """Independent input measurement at capture end."""
+        ...
+
+    @property
+    def completeness(self) -> Literal["complete", "incomplete", "unknown"]:
+        """Whether capture recorded all required observations."""
+        ...
+
+    @property
+    def stop_reason(
+        self,
+    ) -> Literal["deadline", "limit", "cancelled", "tracer_failure"] | None:
+        """Observed interruption cause, if known."""
+        ...
+
+    @property
+    def provenance(self) -> Mapping[str, str]:
+        """Original execution metadata."""
+        ...
+
+
+class Result(Protocol):
+    """The structural input accepted from a standalone Java producer."""
+
+    @property
+    def capture(self) -> Capture | None:
+        """Recorded observations, absent for a compilation failure."""
+        ...
+
+    @property
+    def diagnostics(self) -> tuple[str, ...]:
+        """Ordered messages for this request."""
+        ...
+
+    @property
+    def label_quality(self) -> str | None:
+        """Producer's assessment of labels, when available."""
+        ...
+
+    @property
+    def guest_outcome(self) -> Outcome | None:
+        """Observed termination or unknown outcome. None means no guest."""
+        ...
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class AdaptedResult:
+    """Request facts and any resulting trace, independent of producer storage.
+
+    Attributes:
+        trace: Validated Java recording, or None without a capture.
+        diagnostics: Ordered messages, including compilation failures.
+        label_quality: Producer's label assessment, if reported.
+        guest_outcome: Guest evidence, or None if there was no guest.
+    """
+
+    trace: snapshots.Trace | None
+    diagnostics: tuple[str, ...]
+    label_quality: str | None
+    guest_outcome: capture.GuestOutcome | None
+
+
+def _value(slot: Slot) -> snapshots.Value:
+    """Translates one slot without following edges in the object graph.
+
+    Args:
+        slot: Tagged Java observation.
+
+    Returns:
+        The corresponding core value.
+
+    Raises:
+        ValueError: The observation is malformed.
+    """
+    match slot:
+        case ("ref", target):
+            return snapshots.Reference(target)
+        case ("uncertain", handle):
+            return snapshots.UncertainReference(handle)
+        case ("primitive", name, value):
+            return Primitive(name, value)
+        case ("null", name):
+            return Null(name)
+        case ("omitted", reason):
+            return snapshots.Omitted(reason)
+        case ("unavailable",):
+            return snapshots.Unavailable()
+        case _:
+            raise ValueError("Invalid Java slot")
+
+
+def _fields(fields: Fields) -> snapshots.Bindings:
+    """Copies a set of bindings in producer order.
+
+    Args:
+        fields: A frame, class or object's named slots.
+
+    Returns:
+        Core values indexed by the original names.
+    """
+    return {name: _value(slot) for name, slot in fields.items()}
+
+
+def _state(state: State) -> snapshots.ObjectState:
+    """Converts the recorded contents of a single Java object.
+
+    Args:
+        state: Tagged state including its type and any omission reason.
+
+    Returns:
+        Immutable contents independent of the producer's table.
+
+    Raises:
+        ValueError: The record has an invalid tag, shape or value.
+    """
+    match state:
+        case ("fields", name, fields):
+            return snapshots.ObjectState(name, _fields(fields))
+        case ("array", name, elements):
+            return snapshots.ObjectState(name, tuple(map(_value, elements)))
+        case ("omitted", name, reason):
+            return snapshots.ObjectState(name, snapshots.Omitted(reason))
+        case ("unavailable", name):
+            return snapshots.ObjectState(name, snapshots.Unavailable())
+        case _:
+            raise ValueError("Invalid Java object state")
+
+
+def _steps(source: Capture) -> tuple[snapshots.Snapshot, ...]:
+    """Adapts stable records, reusing unchanged state at the same ID.
+
+    Args:
+        source: All committed observations in order.
+
+    Returns:
+        Validated snapshots without references to producer tables.
+    """
+    result = []
+    previous: Mapping[str, State] = {}
+    converted: dict[str, snapshots.ObjectState] = {}
+    for step in source.steps:
+        objects = step.objects
+        converted = {
+            key: converted[key]
+            if key in previous and previous[key] is raw
+            else _state(raw)
+            for key, raw in objects.items()
+        }
+        previous = objects
+        threads = tuple(
+            snapshots.Thread(
+                thread,
+                tuple(
+                    snapshots.Frame(call, method, _fields(local), file, line)
+                    for call, method, local, file, line in stack
+                ),
+            )
+            for thread, stack in step.threads
+        )
+        kind, position, unit = step.input
+        stdout, stderr = step.visible_chunks
+        result.append(
+            snapshots.Snapshot(
+                threads,
+                converted,
+                _fields(step.statics),
+                capture.InputCursor(kind, position, unit),
+                stdout,
+                stderr,
+            )
+        )
+    return tuple(result)
+
+
+def adapt(result: Result) -> AdaptedResult:
+    """Adapts a Java result in memory without starting a JVM or reading files.
+
+    Args:
+        result: A structural result whose observations stay stable throughout
+            this call. A capture requires a guest outcome, possibly unknown.
+
+    Returns:
+        Request evidence with a validated trace when a capture exists.
+        Compilation diagnostics survive even when no guest ran.
+
+    Raises:
+        TypeError: A required value has the wrong type.
+        ValueError: Observations are malformed or contradict one another.
+        AttributeError: A required field is absent.
+    """
+    messages = result.diagnostics
+    quality = result.label_quality
+    if not isinstance(messages, tuple) or not all(
+        isinstance(item, str) for item in messages
+    ):
+        raise TypeError("Expected a tuple of diagnostics")
+    if quality is not None and not isinstance(quality, str):
+        raise TypeError("Expected a label quality description")
+    observed = result.guest_outcome
+    outcome = None
+    if observed is not None:
+        termination, exception = observed
+        outcome = capture.GuestOutcome(termination, exception)
+    source = result.capture
+    trace = None
+    if source is not None:
+        if outcome is None:
+            raise ValueError("A capture requires a guest outcome")
+        stdout, out_cut = source.stdout
+        stderr, err_cut = source.stderr
+        kind, position, unit = source.final_input
+        trace = snapshots.Trace(
+            "java",
+            _steps(source),
+            stdout=capture.OutputStream(stdout, out_cut),
+            stderr=capture.OutputStream(stderr, err_cut),
+            final_input=capture.InputCursor(kind, position, unit),
+            completeness=source.completeness,
+            stop_reason=source.stop_reason,
+            guest_outcome=outcome,
+            provenance=source.provenance,
+        )
+    return AdaptedResult(trace, messages, quality, outcome)

@@ -9,7 +9,7 @@
   - changed-files:
       - any-glob-to-any-file:
           - "tests/**"
-          - "packages/*/tests/**"  # Includes isolated core wheel checks.
+          - "packages/*/tests/**"  # Includes wheel tests and benchmarks.
           - "**/test_*.py"
 "area: ci":
   - changed-files:
