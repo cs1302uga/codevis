@@ -77,7 +77,7 @@ jobs:
           shellcheck --version
       - name: Install the locked workspace
         run: |
-          uv lock --check
+          uv run --no-project python .github/scripts/release_versions.py
           uv sync --locked
       - name: Check all tracked files
         run: prek run --all-files

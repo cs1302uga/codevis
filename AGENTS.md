@@ -32,7 +32,7 @@ the [setup guide](CONTRIBUTING.md#local-setup).
 ```sh
 prek install --install-hooks
 prek validate-config prek.toml
-uv lock --check
+uv run --no-project python .github/scripts/release_versions.py
 uv sync --locked
 uv build --all-packages
 uv run --locked python -m compileall -q .github/scripts tests src packages
@@ -50,7 +50,10 @@ Verify the exact staged tree in a disposable checkout before bootstrap.
 Keep historical documents byte-identical. Run the frozen file check
 with `uv run --no-project python .github/scripts/check_frozen.py`.
 CI also checks candidate bytes against the base revision's approved
-digests. For releases, follow the [review process](CONTRIBUTING.md#release-process).
+digests. The release check compares
+the manifest, version file, four project versions and internal ranges,
+then runs `uv lock --check`. Reserve `--write` for a release proposal.
+Follow the [review process](CONTRIBUTING.md#release-process).
 Follow the [Python rules](.agents/rules/python.md) for Google style and
 full docstrings. Prek checks private helpers and complete parameter lists.
 Run the [verification skill](.agents/skills/verify-codevis/SKILL.md)
