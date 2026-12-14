@@ -110,7 +110,15 @@ class Unavailable:
     """A value that could not be observed, distinct from an omission."""
 
 
-Value = Reference | UncertainReference | java.Primitive | Omitted | Unavailable
+Value = (
+    Reference
+    | UncertainReference
+    | java.Primitive
+    | java.Null
+    | python.NoneValue
+    | Omitted
+    | Unavailable
+)
 type Bindings = Mapping[str, Value]
 
 
@@ -360,6 +368,7 @@ class Trace:
         completeness: Whether the capture recorded all required observations.
         stop_reason: Known cause of interruption, if any.
         guest_outcome: Independently observed guest termination.
+        provenance: Original execution metadata as named text values.
     """
 
     language: Literal["java", "python"]
@@ -381,6 +390,13 @@ class Trace:
         default_factory=capture.GuestOutcome
     )
 
+    provenance: Mapping[str, str] = dataclasses.field(default_factory=dict)
+    # Retain compatible input bytes and a digest of the understood fields
+    # across dataclasses.replace edits. Normal 1.0 traces need neither.
+    _native_source: tuple[bytes, bytes] | None = dataclasses.field(
+        default=None, repr=False, compare=False, kw_only=True
+    )
+
     def __post_init__(self) -> None:
         """Checks the language and invocation identities across observations.
 
@@ -389,6 +405,12 @@ class Trace:
                 lifetimes are inconsistent.
             TypeError: Steps or observations have the wrong types.
         """
+        metadata = dict(self.provenance)
+        for key, value in metadata.items():
+            _name(key)
+            if not isinstance(value, str):
+                raise TypeError("Expected text provenance values")
+        object.__setattr__(self, "provenance", types.MappingProxyType(metadata))
         if self.language not in ("java", "python"):
             raise ValueError("Unsupported language")
         if not isinstance(self.steps, tuple):

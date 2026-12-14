@@ -43,3 +43,28 @@ class Primitive:
                 if len(value) == digits and re.fullmatch("[0-9a-fA-F]+", value):
                     return
         raise ValueError(f"Invalid Java primitive for {self.type_name!r}")
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Null:
+    """An observed Java null with its declared reference type.
+
+    Attributes:
+        type_name: The declared class, interface or array type.
+    """
+
+    type_name: str
+
+    def __post_init__(self) -> None:
+        """Checks the declared reference type.
+
+        Raises:
+            ValueError: The type is missing or primitive.
+        """
+        if (
+            not isinstance(self.type_name, str)
+            or not self.type_name.strip()
+            or self.type_name in _SIGNED_WIDTHS
+            or self.type_name in ("boolean", "char", "float", "double", "void")
+        ):
+            raise ValueError("Expected a Java reference type")

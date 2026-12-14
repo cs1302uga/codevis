@@ -7,6 +7,24 @@ from collections.abc import Mapping
 import codevis_core as core
 
 
+def inspect_pair(
+    trace: core.Trace, step: int
+) -> tuple[bool, core.ObjectState, core.ObjectState]:
+    """Inspects two locals at one step without replay or heap traversal.
+
+    Args:
+        trace: Recording whose first thread has locals a and b.
+        step: One-based observation number.
+
+    Returns:
+        Whether the locals alias and the state reached through each.
+    """
+    snapshot = trace.snapshot(step)
+    names = snapshot.threads[0].frames[-1].locals
+    a, b = names["a"], names["b"]
+    return snapshot.aliases(a, b), snapshot.resolve(a), snapshot.resolve(b)
+
+
 def observations(trace: core.Trace) -> tuple:
     """Numbers opaque identities in first-observation order for comparison.
 

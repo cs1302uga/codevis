@@ -1,9 +1,9 @@
 # Codevis
 
 Codevis is a Python workspace for tracing programs and drawing memory maps.
-The core preview supports inspecting constructed snapshots. The CLI
-supports help and version reporting. Tracing, rendering, visualization,
-breakpoint discovery and listing are still unsupported.
+The core preview can inspect snapshots and exchange native trace files.
+The CLI supports help and version reporting. Tracing, rendering,
+visualization, breakpoint discovery and listing are still unsupported.
 
 With uv 0.13.15 and standard CPython 3.14, run these commands from the
 repository root.
@@ -93,3 +93,21 @@ every exported frame. This permission also applies to complete captures
 that end in an uncaught exception. It cannot override missing renderer
 support or an empty trace. These decisions run in core without drawing
 images, running guest code or writing cache entries.
+
+## Exchange a native trace
+
+Run this example from the repository root. It reads the
+[hand-authored trace](packages/core/tests/interrupted.json) with core alone.
+
+```python
+from codevis_core import native
+
+trace = native.load("packages/core/tests/interrupted.json")
+assert trace.output("stdout", 3) == "A"
+assert trace.output("stdout") == "AB"
+assert native.loads(native.dumps(trace)) == trace
+```
+
+Use `native.save(trace, path)` to create a new file. See the
+[native format guide](docs/native-traces.md) for compatibility, exact
+numeric values and the safeguards for editing unfamiliar extensions.
