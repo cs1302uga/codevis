@@ -162,7 +162,7 @@ def render(
             theme,
             warning,
             layout == "compact",
-            trace.snapshot(1),
+            trace,
         )
     except (OSError, _diagram.LayoutError) as error:
         return RenderResult("failed", decision, reason=str(error))

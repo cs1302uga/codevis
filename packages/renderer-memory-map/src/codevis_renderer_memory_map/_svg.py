@@ -222,8 +222,11 @@ class Canvas:
                 self.path(arrow.path, self.paper, 5)
             for arrow in group:
                 self.path(arrow.path, self.blue, 1.8)
+            for x, y, side in dict.fromkeys(
+                (a.end_x, a.end_y, a.side) for a in group
+            ):
                 self.path(
-                    f"M{arrow.end_x} {arrow.end_y} {tips[arrow.side]}",
+                    f"M{x} {y} {tips[side]}",
                     self.blue,
                     solid=True,
                 )
