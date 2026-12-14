@@ -70,6 +70,7 @@ uv build --all-packages
 uv run --locked codevis --help
 uv run --locked codevis --version
 uv run --locked python -m unittest discover -s tests -v
+uv run --locked python -m unittest discover -s packages/core/tests -v
 uv run --locked python .github/scripts/check_wheels.py
 ```
 
@@ -89,9 +90,12 @@ Missing, skipped or failing required checks block milestone acceptance.
 Run the same locked checks locally before review. The hook regression
 test submits invalid examples from all four source paths to Prek.
 
-The package markers reserve the import names. The tracer contains no
-engine or bundled Java libraries. Tracing, loading traces, drawing and
-JVM lifecycle checks begin as the corresponding operations arrive.
+The core wheel runs the snapshot tests in `packages/core/tests/` with
+no other workspace distribution installed. Use constructed examples
+to test identity across mutations, missing observations and handle reuse.
+The tracer contains no engine or bundled Java libraries. Tracing, loading
+traces, drawing and JVM lifecycle checks begin as the corresponding
+operations arrive.
 Keep package publishing disabled.
 
 ## One issue per short branch
