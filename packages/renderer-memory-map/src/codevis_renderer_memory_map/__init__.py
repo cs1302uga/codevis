@@ -103,6 +103,7 @@ def render(
     *,
     step: int = 1,
     theme: Literal["light", "dark"] = "light",
+    layout: Literal["desktop", "compact"] = "desktop",
     allow_incomplete: bool = False,
 ) -> RenderResult:
     """Draws a Java snapshot without starting a tracer or running guest code.
@@ -111,6 +112,8 @@ def render(
         trace: An immutable trace or path to a file readable by core.
         step: One-based snapshot number, defaulting to the first.
         theme: Light or dark palette.
+        layout: Desktop places objects on the right. Compact puts them
+            below the frames for narrow embeds.
         allow_incomplete: Permit marked images of incomplete runs.
 
     Returns:
@@ -118,13 +121,15 @@ def render(
         no steps always skips. The input remains available to the caller.
 
     Raises:
-        ValueError: The file is invalid or the theme is unknown.
+        ValueError: The file is invalid or the theme or layout is unknown.
         OSError: The input file cannot be read.
         TypeError: The permission flag is not a boolean.
         IndexError: The step is outside a nonempty trace.
     """
     if theme not in ("light", "dark"):
         raise ValueError("Expected a light or dark theme")
+    if layout not in ("desktop", "compact"):
+        raise ValueError("Expected a desktop or compact layout")
     if not isinstance(trace, core.Trace):
         trace = core.load(trace)
     snapshot = trace.snapshot(step) if trace.steps else None
@@ -151,7 +156,14 @@ def render(
         if reasons:
             warning += " / " + ", ".join(reasons)
     try:
-        drawing = _diagram.draw(snapshot, step, theme, warning)
+        drawing = _diagram.draw(
+            snapshot,
+            step,
+            theme,
+            warning,
+            layout == "compact",
+            trace.snapshot(1),
+        )
     except (OSError, _diagram.LayoutError) as error:
         return RenderResult("failed", decision, reason=str(error))
     limits = ()

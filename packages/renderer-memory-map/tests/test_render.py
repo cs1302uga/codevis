@@ -63,6 +63,77 @@ def two_steps() -> core.Trace:
     return dataclasses.replace(first, steps=(*first.steps, second))
 
 
+def shopping_list() -> core.Trace:
+    """Creates a linked list with three named items.
+
+    Returns:
+        A synthetic single-frame recording with a null tail.
+    """
+    heap = {}
+    for node, item, name, following in (
+        ("2", "1", "Cheese", "3"),
+        ("3", "4", "Bread", "5"),
+        ("5", "6", "Milk", None),
+    ):
+        link = core.Reference(following) if following else java.Null("Node")
+        heap[item] = core.ObjectState("String", java.String(name))
+        heap[node] = core.ObjectState(
+            "Node",
+            {"item": core.Reference(item), "next": link},
+            declarations={
+                "item": java.Declaration("String"),
+                "next": java.Declaration("Node"),
+            },
+        )
+    frame = core.Frame(
+        "0",
+        "main",
+        {"head": core.Reference("2")},
+        line=7,
+        declarations={"head": java.Declaration("Node")},
+    )
+    return core.Trace(
+        "java", (core.Snapshot((core.Thread("main", (frame,)),), heap),)
+    )
+
+
+def aliases() -> core.Trace:
+    """Creates a second reference before changing the shared name.
+
+    Returns:
+        Three steps with a fixed person and two distinct strings.
+    """
+    steps = []
+    for line, key, name in (
+        (6, "1", "Joe"),
+        (7, "1", "Joe"),
+        (8, "3", "Chris"),
+    ):
+        bindings = {"joe": core.Reference("2")}
+        if line > 6:
+            bindings["chris"] = bindings["joe"]
+        frame = core.Frame(
+            "0",
+            "main",
+            bindings,
+            line=line,
+            declarations={n: java.Declaration("Person") for n in bindings},
+        )
+        heap = {
+            key: core.ObjectState("String", java.String(name)),
+            "2": core.ObjectState(
+                "Person",
+                {"name": core.Reference(key), "age": java.Primitive("int", 37)},
+                declarations={
+                    "name": java.Declaration("String"),
+                    "age": java.Declaration("int"),
+                },
+            ),
+        }
+        steps.append(core.Snapshot((core.Thread("main", (frame,)),), heap))
+    return core.Trace("java", tuple(steps))
+
+
 def _normalize(svg: str) -> str:
     """Normalizes generated identifiers, their links and attribute order.
 
@@ -112,6 +183,7 @@ class MemoryMapTest(unittest.TestCase):
         theme: Literal["light", "dark"] = "light",
         *,
         step: int = 1,
+        layout: Literal["desktop", "compact"] = "desktop",
         allow_incomplete: bool = False,
     ) -> maps.MemoryMap:
         """Renders one eligible trace and diagnoses any rejection.
@@ -120,13 +192,18 @@ class MemoryMapTest(unittest.TestCase):
             source: A recording or its saved path.
             theme: Palette for both exports.
             step: One-based frame number.
+            layout: Requested arrangement of the two regions.
             allow_incomplete: Whether to permit marked frames.
 
         Returns:
             The successfully drawn diagram.
         """
         result = maps.render(
-            source, theme=theme, step=step, allow_incomplete=allow_incomplete
+            source,
+            theme=theme,
+            step=step,
+            layout=layout,
+            allow_incomplete=allow_incomplete,
         )
         self.assertEqual(result.status, "rendered", result.reason)
         if result.image is None:
@@ -160,7 +237,7 @@ class MemoryMapTest(unittest.TestCase):
                 self.assertTrue(pixels != outputs[0][1])
 
     def _check_bindings(self, svg: str, shared: bool, missing: bool) -> None:
-        """Checks visible values and which arrow tips coincide.
+        """Checks visible values and which objects the arrows reach.
 
         Args:
             svg: Normalized drawing.
@@ -169,22 +246,179 @@ class MemoryMapTest(unittest.TestCase):
         """
         root = ElementTree.fromstring(svg)
         labels = [node.text for node in root.iterfind(".//{*}text")]
-        self.assertEqual(labels.count("Box"), 2)
+        self.assertEqual(labels.count("Box@12"), 1)
+        self.assertEqual(labels.count("Box@34"), 1)
         self.assertEqual(labels.count("21"), 2)
         self.assertIn("unavailable" if missing else "null", labels)
         self.assertNotIn("null" if missing else "unavailable", labels)
-        self.assertEqual(labels.count("#12"), 3 if shared else 2)
-        self.assertEqual(labels.count("#34"), 2 if shared else 3)
-        arrows = root.findall(".//{*}path[@marker-end]")
+        self.assertEqual(labels.count("12"), 2 if shared else 1)
+        self.assertEqual(labels.count("34"), 1 if shared else 2)
+        arrows = root.findall(".//{*}path[@stroke-width='1.8']")
         self.assertEqual(len(arrows), 3)
-        # The last vertical and horizontal coordinates locate each arrow tip.
+        # Resolve each tip against the visible card enclosing its label.
+        targets = {}
+        for node in root.iterfind(".//{*}text"):
+            if node.text in ("Box@12", "Box@34"):
+                x, y = int(node.attrib["x"]), int(node.attrib["y"])
+                for rect in root.iterfind(".//{*}rect"):
+                    left, top = int(rect.attrib["x"]), int(rect.attrib["y"])
+                    if (
+                        left < x < left + int(rect.attrib["width"])
+                        and top < y < top + int(rect.attrib["height"])
+                        and left > 0
+                    ):
+                        targets[node.text] = (
+                            left,
+                            top,
+                            top + int(rect.attrib["height"]),
+                        )
         endpoints = {}
         for arrow in arrows:
-            coords = re.findall(r"\d+", arrow.attrib["d"])
-            endpoints[int(coords[1])] = tuple(coords[-2:])
-        a, b, c = (endpoints[y] for y in sorted(endpoints))
-        self.assertNotEqual(a, c)
-        self.assertEqual(b, a if shared else c)
+            coords = [int(n) for n in re.findall(r"\d+", arrow.attrib["d"])]
+            for label, (left, top, bottom) in targets.items():
+                if coords[-1] == left and top < coords[-2] < bottom:
+                    endpoints[coords[1]] = label
+        self.assertEqual(
+            [endpoints[y] for y in sorted(endpoints)],
+            ["Box@12", "Box@12" if shared else "Box@34", "Box@34"],
+        )
+
+    def test_book_layouts(self) -> None:
+        """Keeps alias lanes stable and the book examples legible at 288 px."""
+        for layout in ("desktop", "compact"):
+            for theme in ("light", "dark"):
+                dividers = []
+                for step in (1, 2, 3):
+                    drawing = self._image(
+                        aliases(), theme, layout=layout, step=step
+                    )
+                    root = ElementTree.fromstring(drawing.svg)
+                    desc = root.findtext("{*}desc") or ""
+                    self.assertEqual(
+                        desc.count("refers to object 2"), min(step, 2)
+                    )
+                    self.assertIn("Person@2", desc)
+                    self.assertIn(
+                        'String@1 (length 3). "Joe"'
+                        if step < 3
+                        else 'String@3 (length 5). "Chris"',
+                        desc,
+                    )
+                    self.assertEqual(
+                        len(root.findall("{*}circle")), min(step, 2) + 1
+                    )
+                    dividers.append(
+                        [
+                            n.attrib["d"]
+                            for n in root.findall("{*}path")
+                            if "v5" in n.attrib["d"] or "h5" in n.attrib["d"]
+                        ]
+                    )
+                    if layout == "compact":
+                        self.assertLessEqual(int(root.attrib["width"]), 288)
+                self.assertTrue(dividers[0])
+                self.assertEqual(dividers[0], dividers[1])
+                self.assertEqual(dividers[1], dividers[2])
+                diagram = self._image(shopping_list(), theme, layout=layout)
+                root = ElementTree.fromstring(diagram.svg)
+                labels = {n.text: n.attrib for n in root.findall("{*}text")}
+                self.assertEqual(len(root.findall("{*}circle")), 6)
+                self.assertIn("null", labels)
+                for node, item in (("2", "1"), ("3", "4"), ("5", "6")):
+                    self.assertLess(
+                        int(labels[f"Node@{node}"]["x"]),
+                        int(labels[f"String@{item}"]["x"]),
+                    )
+                if layout == "compact":
+                    self.assertLessEqual(int(root.attrib["width"]), 288)
+                    self.assertGreater(
+                        int(labels["Node@2"]["y"])
+                        - int(labels["Heap memory"]["y"]),
+                        30,
+                    )
+                self.assertTrue(
+                    diagram.to_png()
+                    == self._image(
+                        shopping_list(), theme, layout=layout
+                    ).to_png()
+                )
+
+    def test_class_state_and_arrays(self) -> None:
+        """Separates statics, active calls, array rows and orphan arguments."""
+        ref = core.Reference
+        heap = {
+            "0": core.ObjectState("String[]", ()),
+            "1": core.ObjectState("int[][]", (ref("2"), ref("3"))),
+            "2": core.ObjectState(
+                "int[]", (java.Primitive("int", 1), java.Primitive("int", 2))
+            ),
+            "3": core.ObjectState("int[]", ()),
+            "4": core.ObjectState("String", java.String("a😀")),
+            "5": core.ObjectState("String[]", ()),
+        }
+        caller = core.Frame("0", "main", {"grid": ref("1")}, line=4)
+        callee = core.Frame("2", "visit", {"names": ref("5")}, line=8)
+        step = core.Snapshot(
+            (core.Thread("t", (caller, callee)),),
+            heap,
+            statics={"message": ref("4")},
+        )
+        initial = core.Snapshot(
+            (core.Thread("t", (core.Frame("0", "main", {}),)),),
+            {"0": heap["0"]},
+        )
+        trace = core.Trace("java", (initial, step))
+        root = ElementTree.fromstring(self._image(trace, step=2).svg)
+        standalone = self._image(core.Trace("java", (step,)))
+        self.assertIn("String[]@0", standalone.svg)
+        visible = dataclasses.replace(step, statics={"args": ref("0")})
+        self.assertIn(
+            "String[]@0",
+            self._image(core.Trace("java", (initial, visible)), step=2).svg,
+        )
+        desc = root.findtext("{*}desc") or ""
+        self.assertIn("Static fields heap memory", desc)
+        self.assertIn("String@4 (length 3)", desc)
+        self.assertIn("String[]@5 (length 0)", desc)
+        self.assertNotIn("String[]@0", desc)
+        self.assertIn("0", step.objects)
+        self.assertLess(
+            desc.index("visit:8 active"), desc.index("main:4 waiting")
+        )
+        coords = {n.text: int(n.attrib["y"]) for n in root.findall("{*}text")}
+        self.assertLess(coords["Static fields"], coords["Stack memory"])
+        indexes = [
+            int(n.attrib["y"])
+            for n in root.findall("{*}text")
+            if n.text in ("[0]", "[1]")
+        ]
+        self.assertLess(indexes[0], indexes[1])
+        self.assertEqual(indexes[2], indexes[3])
+        # Neither outer array entry may cut through the first row.
+        for path in root.findall("{*}path[@stroke-width='1.8']"):
+            self.assertNotRegex(
+                path.attrib["d"], rf"V{coords['int[]@3'] - 20}$"
+            )
+
+    def test_compact_warning(self) -> None:
+        """Preserves long exception names without scaling down the map."""
+        error = "java.lang.ArrayIndexOutOfBoundsException"
+        trace = dataclasses.replace(
+            aliases(),
+            guest_outcome=core.GuestOutcome("uncaught_exception", error),
+        )
+        for theme in ("light", "dark"):
+            image = self._image(
+                trace, theme, layout="compact", allow_incomplete=True
+            )
+            root = ElementTree.fromstring(image.svg)
+            self._warning(root)
+            self.assertIn(
+                error, "".join(n.text or "" for n in root.findall("{*}text"))
+            )
+            self.assertLessEqual(_pixels(image.to_png())[0][0], 288)
+        with self.assertRaises(ValueError):
+            maps.render(trace, layout="tiny")  # ty: ignore[invalid-argument-type]
 
     def test_exports(self) -> None:
         """Checks exports, rich display, fonts and overwrite refusal."""
@@ -235,7 +469,9 @@ class MemoryMapTest(unittest.TestCase):
             "Static fields",
         ):
             self.assertIn(expected, labels)
-        self.assertEqual(len(root.findall(".//{*}path[@marker-end]")), 3)
+        self.assertEqual(
+            len(root.findall(".//{*}path[@stroke-width='1.8']")), 3
+        )
 
     def test_selection_and_limits(self) -> None:
         """Distinguishes a chosen step, invalid options and a failed drawing."""
