@@ -14,3 +14,4 @@ that fact without making a license grant.
 | git | `.agents/rules/git.md` | First-party | Codevis contributors | NOASSERTION | None | Original |
 | python | `.agents/rules/python.md` | First-party | Codevis contributors | NOASSERTION | None | Original |
 | architecture | `.agents/rules/architecture.md` | First-party | Codevis contributors | NOASSERTION | None | Original |
+| rehearsal | `.agents/rehearsal.txt` | First-party | Codevis contributors | NOASSERTION | None | Original |
