@@ -1,0 +1,86 @@
+"""Probes one installed distribution from an isolated Python process."""
+
+import importlib
+import importlib.metadata
+import importlib.util
+import pathlib
+import shutil
+import subprocess
+import sys
+import unittest
+
+_CORE = "codevis_core"
+_RENDERER = "codevis_renderer_memory_map"
+_JAVA = "codevis_tracer_java"
+_IMPORTS = {
+    _CORE: {_CORE},
+    _RENDERER: {_RENDERER, _CORE},
+    _JAVA: {_JAVA},
+    "codevis": {"codevis", _CORE, _RENDERER, _JAVA},
+}
+
+
+class InstalledWheel(unittest.TestCase):
+    """Checks imports, dependency boundaries and CLI ownership."""
+
+    def test_installation(self) -> None:
+        """Checks only the expected libraries and root command are present."""
+        name = sys.argv[1]
+        expected = _IMPORTS[name]
+        self.assertIsNone(shutil.which("java"))
+        self.assertIsNone(shutil.which("javac"))
+        installed = {
+            dist.name.lower().replace("-", "_")
+            for dist in importlib.metadata.distributions()
+        }
+        dependencies = {"jpype1", "packaging"} if _JAVA in expected else set()
+        self.assertEqual(installed, expected | dependencies)
+        for module in _IMPORTS:
+            with self.subTest(module=module):
+                if module not in expected:
+                    self.assertIsNone(importlib.util.find_spec(module))
+                    continue
+                package = importlib.import_module(module)
+                if package.__file__ is None:
+                    self.fail(f"{module} has no package file")
+                self.assertTrue(
+                    pathlib.Path(package.__file__)
+                    .resolve()
+                    .is_relative_to(pathlib.Path(sys.prefix).resolve())
+                )
+                self.assertEqual(
+                    importlib.metadata.version(module),
+                    importlib.metadata.version(name),
+                )
+        if _JAVA in expected:
+            jpype = importlib.import_module("jpype")
+            self.assertFalse(jpype.isJVMStarted())
+            print(f"JPype {jpype.__version__}")
+        else:
+            self.assertIsNone(importlib.util.find_spec("jpype"))
+        cli = shutil.which("codevis")
+        if name != "codevis":
+            self.assertIsNone(cli)
+            return
+        self.assertIsNotNone(cli)
+        result = subprocess.run(
+            ["codevis", "--version"], check=True, capture_output=True, text=True
+        )
+        self.assertEqual(
+            result.stdout.strip(), f"codevis {importlib.metadata.version(name)}"
+        )
+        for command in ("trace", "render", "visualize", "breakpoints", "list"):
+            with self.subTest(command=command):
+                result = subprocess.run(
+                    ["codevis", command],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertFalse(result.stdout)
+                self.assertIn("not yet supported", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main(argv=[sys.argv[0]])

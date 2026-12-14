@@ -60,7 +60,7 @@ def _read_message(path: pathlib.Path) -> str:
 ## Verification
 
 Run the commands in [AGENTS.md](../../AGENTS.md). Use the standard library
-for the current checks. Keep local and CI policy in one implementation.
+for contributor checks. Keep local and CI policy in one implementation.
 Use synthetic inputs in tests. Keep external processes and temporary files
 inside a disposable test directory.
 
@@ -73,7 +73,7 @@ inside a disposable test directory.
   exceptions, side effects and the accuracy of descriptions during review.
 - Run ShellCheck for shell scripts and markdownlint for active Markdown.
   Keep historical plans, upstream licenses and frozen evidence intact.
-- In M2, use a single uv workspace and lockfile. Verify exact package
+- Keep one uv workspace and lockfile. Verify exact package
   build, lint and test commands before adding them to the root instructions.
   Exercise public operations from installed distributions outside the
   workspace. A passing import from the checkout can hide a dependency.

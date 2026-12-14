@@ -1,0 +1,29 @@
+[project]
+name = "codevis"
+version = "0.0.0"
+description = "Python and command-line interfaces for Codevis"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "codevis-core>=0.0.0,<0.1.0",
+    "codevis-renderer-memory-map>=0.0.0,<0.1.0",
+    "codevis-tracer-java>=0.0.0,<0.1.0",
+]
+
+[project.scripts]
+codevis = "codevis.cli:main"
+
+[build-system]
+requires = ["uv_build==0.13.15"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = ["ruff==0.17.7", "ty==1.4.0"]
+
+[tool.uv.workspace]
+members = ["packages/core", "packages/renderer-memory-map", "packages/tracer-java"]
+
+[tool.uv.sources]
+codevis-core = { workspace = true }
+codevis-renderer-memory-map = { workspace = true }
+codevis-tracer-java = { workspace = true }

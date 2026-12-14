@@ -5,9 +5,9 @@ Use the same review and verification standards for every contribution.
 
 ## Project and directory map
 
-Codevis will trace program execution and render memory maps. This checkout
-contains contributor automation and architecture decisions. The product
-packages arrive at M2. Start with the [glossary](docs/GLOSSARY.md) and
+Codevis will trace programs and render memory maps. The installation
+preview supports CLI help and version reporting. Start with the
+[glossary](docs/GLOSSARY.md) and
 [decisions](docs/adr/). The working plan in `docs/plan.md` may be local.
 
 - `docs/adr/` records accepted decisions. Keep historical plan copies intact.
@@ -15,14 +15,16 @@ packages arrive at M2. Start with the [glossary](docs/GLOSSARY.md) and
   snapshot. Keep new development outside that directory.
 - `.agents/` holds shared rules, skills, review guidance and license records.
   Keep local notes in ignored `.agents/memory/`. Never store secrets there.
-- `.github/` contains workflows, templates and checks. `tests/` checks the
-  automation. The planned Python workspace uses `src/` and `packages/`.
+- `src/codevis/` owns the CLI. The libraries under `packages/` are
+  `core`, `renderer-memory-map` and `tracer-java`. Only isolated implementers
+  may add tracer implementation. Keep one root `uv.lock`.
+- `.github/` contains workflows, templates and checks. `tests/` covers
+  contributor tools and `tests/integration/` checks installed wheels.
 
 ## Setup and checks
 
 Install the [prerequisites](CONTRIBUTING.md#local-setup). Run these commands
-at the root. The build check compiles the Python automation. There is no
-package build or product test suite yet. Use Python 3.14. The uv commands
+at the root with standard CPython 3.14. The uv commands
 and hooks read [.python-version](.python-version) at the repository root.
 Use the uv version in [uv.toml](uv.toml) and the Ruff and ty pins in
 the [setup guide](CONTRIBUTING.md#local-setup).
@@ -30,8 +32,15 @@ the [setup guide](CONTRIBUTING.md#local-setup).
 ```sh
 prek install --install-hooks
 prek validate-config prek.toml
-uv run --no-project python -m compileall -q .github/scripts tests
-uv run --no-project python -m unittest discover -s tests -v
+uv lock --check
+uv sync --locked
+uv build --all-packages
+uv run --locked python -m compileall -q .github/scripts tests src packages
+uv run --locked python -m unittest discover -s tests -v
+uv run --locked python .github/scripts/check_wheels.py
+uv run --locked ruff check .
+uv run --locked ruff format --check .
+uv run --locked ty check
 uv run --no-project python .github/scripts/check_assets.py
 prek run --all-files
 ```
@@ -43,8 +52,7 @@ with `uv run --no-project python .github/scripts/check_frozen.py`.
 CI also checks candidate bytes against the base revision's approved
 digests. For releases, follow the [review process](CONTRIBUTING.md#release-process).
 Follow the [Python rules](.agents/rules/python.md) for Google style and
-full docstrings. Run `ruff check .` and `ruff format --check .` for quick
-feedback. Prek also checks private helpers and complete parameter lists.
+full docstrings. Prek checks private helpers and complete parameter lists.
 Run the [verification skill](.agents/skills/verify-codevis/SKILL.md)
 before handoff. Report failures, skipped work and unverified behavior.
 

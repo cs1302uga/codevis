@@ -1,16 +1,19 @@
 name: PR lint
 on:
+  schedule:
+    - cron: "17 5 * * *"
   pull_request:
     types: [opened, edited, reopened, synchronize, ready_for_review]
 
 permissions: {}
 
 concurrency:
-  group: pr-lint-${{ github.event.pull_request.number }}
+  group: pr-lint-${{ github.event.pull_request.number || github.event_name }}
   cancel-in-progress: true
 
 jobs:
   metadata:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -51,7 +54,7 @@ jobs:
           uv run --no-config --no-project --python 3.14 python -I "$RUNNER_TEMP/check_frozen.py" --base "$BASE_SHA"
 
   verify:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
@@ -72,12 +75,16 @@ jobs:
           uv tool install 'ruff==0.17.7'
           uv tool install 'ty==1.4.0'
           shellcheck --version
+      - name: Install the locked workspace
+        run: |
+          uv lock --check
+          uv sync --locked
       - name: Check all tracked files
         run: prek run --all-files
-      - name: Test repository automation
+      - name: Test the workspace and contributor checks
         run: |
-          uv run --no-project python -m compileall -q .github/scripts tests
-          uv run --no-project python - <<'PY'
+          uv run --locked python -m compileall -q .github/scripts tests src packages
+          uv run --locked python - <<'PY'
           import unittest
 
           suite = unittest.defaultTestLoader.discover("tests")
@@ -85,12 +92,27 @@ jobs:
           if not result.testsRun or result.skipped or not result.wasSuccessful():
               raise SystemExit("Required checks must run and pass without skips")
           PY
-      - name: Require a complete locked workspace for release candidates
-        if: github.head_ref == 'release-please--branches--main' || hashFiles('pyproject.toml', 'uv.lock') != ''
-        run: |
-          test -f pyproject.toml
-          test -f uv.lock
-          uv lock --check
+      - name: Build and verify isolated wheel installs
+        run: uv run --locked python .github/scripts/check_wheels.py
+
+  workspace:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version-file: uv.toml
+          enable-cache: false
+      - name: Build and verify isolated wheel installs
+        run: uv run --locked python .github/scripts/check_wheels.py
 
   release-review:
     if: github.head_ref == 'release-please--branches--main'
