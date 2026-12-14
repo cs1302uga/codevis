@@ -1,0 +1,40 @@
+name: PR labels
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: labels-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  labels:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      # Use the base branch configuration. Never check out or run PR code here.
+      - uses: actions/labeler@v6
+        with:
+          sync-labels: true
+          dot: true
+      - name: Keep exactly one size label
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const repo = context.repo;
+            const number = context.payload.pull_request.number;
+            const {data: pr} = await github.rest.pulls.get({...repo, pull_number: number});
+            const lines = pr.additions + pr.deletions;
+            const sizes = ['size/XS', 'size/S', 'size/M', 'size/L', 'size/XL'];
+            const size = sizes[[10, 50, 250, 1000].filter(n => lines >= n).length];
+            const issue = {...repo, issue_number: number};
+            await github.rest.issues.addLabels({...issue, labels: [size]});
+            for (const {name} of pr.labels) {
+              if (sizes.includes(name) && name !== size) {
+                await github.rest.issues.removeLabel({...issue, name});
+              }
+            }

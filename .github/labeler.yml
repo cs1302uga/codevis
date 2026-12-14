@@ -1,0 +1,31 @@
+# auto-label.yml computes size from additions plus deletions.
+"area: docs":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "docs/**"  # Includes the plan, glossary and architecture decisions.
+          - "*.md"
+"area: tests":
+  - changed-files:
+      - any-glob-to-any-file: ["tests/**", "packages/*/tests/**", "**/test_*.py"]
+"area: ci":
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/**"
+          - "prek.toml"
+          - ".python-version"
+          - "ruff.toml"
+          - "ty.toml"
+          - "release-please-config.json"
+          - ".release-please-manifest.json"
+          - "version.txt"
+          - "uv.lock"
+          - "tests/test_workflow.py"
+          - "tests/test_policy.py"
+          - "tests/test_docstrings.py"
+          - "tests/test_frozen.py"
+"area: agents":
+  - changed-files:
+      - any-glob-to-any-file: [".agents/**", "AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md"]
+"area: src":
+  - changed-files:
+      - any-glob-to-any-file: ["src/**", "packages/*/src/**", "pyproject.toml", "packages/*/pyproject.toml", "uv.lock"]

@@ -1,0 +1,35 @@
+name: Bug report
+description: Report a reproducible problem with Codevis or the contributor tools.
+title: "fix: "
+labels: ["type: fix", "triage: needed"]
+body:
+  - type: markdown
+    attributes:
+      value: Use a minimal synthetic example. Remove student data, secrets and private paths.
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: How can we reproduce the problem?
+      description: Include the command, input, relevant settings and steps.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: What happened instead?
+      description: Include the exit status and sanitized output or diagram if relevant.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Versions and platform
+      description: Include the revision, operating system and relevant Python, JDK or tool versions.
+    validations:
+      required: true

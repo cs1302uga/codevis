@@ -1,0 +1,29 @@
+name: Feature request
+description: Propose a change to Codevis or its contributor workflow.
+title: "feat: "
+labels: ["type: feat", "triage: needed"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Give a concrete example without student data or credentials.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: How should Codevis behave?
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: How would we know the change works?
+      description: Describe the expected result and any compatibility concerns.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What alternatives have you considered?
