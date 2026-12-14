@@ -1,0 +1,99 @@
+default_install_hook_types = ["pre-commit", "commit-msg"]
+default_stages = ["pre-commit"]
+# Preserve license text and reviewed historical bytes. The always-running
+# frozen file check below verifies the exact document paths independently.
+exclude = '^(\.agents/licenses/.*\.LICENSE|docs/(tracer/plan-draft-5|plan\.before-(holistic-review|proposal-a|review-amendments|testing-and-design))\.md)$'
+
+[[repos]]
+repo = "builtin"
+hooks = [
+  { id = "trailing-whitespace" },
+  { id = "end-of-file-fixer" },
+  { id = "check-yaml" },
+  { id = "check-json" },
+  { id = "check-toml" },
+  { id = "check-merge-conflict" },
+]
+
+[[repos]]
+repo = "local"
+
+[[repos.hooks]]
+id = "markdownlint"
+name = "Lint active Markdown"
+language = "system"
+entry = "markdownlint"
+files = '\.md$'
+exclude = '^CLAUDE\.md$'
+
+[[repos.hooks]]
+id = "shellcheck"
+name = "Check shell scripts"
+language = "system"
+entry = "shellcheck"
+types = ["shell"]
+
+[[repos.hooks]]
+id = "ruff-check"
+name = "Lint Python"
+language = "system"
+entry = "ruff check"
+types = ["python"]
+
+[[repos.hooks]]
+id = "python-docstrings"
+name = "Check all Python docstrings and parameters"
+language = "system"
+entry = "uv run --no-project python .github/scripts/check_docstrings.py"
+types = ["python"]
+
+[[repos.hooks]]
+id = "ruff-format"
+name = "Check Python formatting"
+language = "system"
+entry = "ruff format --check"
+types = ["python"]
+
+[[repos.hooks]]
+id = "ty"
+name = "Check Python types"
+language = "system"
+entry = "ty check"
+types = ["python"]
+
+[[repos.hooks]]
+id = "source-attribution"
+name = "Reject tool signatures in source comments"
+language = "system"
+entry = "uv run --no-project python .github/scripts/check_policy.py comments"
+files = '\.(py|sh|java|js|ts|ya?ml|toml)$'
+
+[[repos.hooks]]
+id = "conventional-commit"
+name = "Check Conventional Commit subject"
+language = "system"
+entry = "uv run --no-project python .github/scripts/check_policy.py subject"
+stages = ["commit-msg"]
+
+[[repos.hooks]]
+id = "no-ai-trailers"
+name = "Reject AI attribution and generated footers"
+language = "system"
+entry = "uv run --no-project python .github/scripts/check_policy.py attribution"
+stages = ["commit-msg"]
+
+[[repos.hooks]]
+id = "agent-registry"
+name = "Check agent asset inventory"
+language = "system"
+entry = "uv run --no-project python .github/scripts/check_assets.py"
+pass_filenames = false
+always_run = true
+
+[[repos.hooks]]
+id = "frozen-documents"
+name = "Verify frozen document bytes"
+language = "system"
+entry = "uv run --no-project python .github/scripts/check_frozen.py"
+pass_filenames = false
+always_run = true

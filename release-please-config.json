@@ -1,0 +1,11 @@
+{
+  "packages": {
+    ".": {
+      "release-type": "simple",
+      "package-name": "codevis",
+      "include-component-in-tag": false,
+      "pull-request-header": "Review the coordinated Codevis version and changelog.",
+      "pull-request-footer": "Confirm the M8 artifact checks and publication approval before merging."
+    }
+  }
+}
