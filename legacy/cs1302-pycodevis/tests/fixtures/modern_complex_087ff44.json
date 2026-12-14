@@ -1,0 +1,406 @@
+{
+  "code": "\nimport java.util.ArrayList;\nimport java.util.LinkedHashMap;\nimport java.util.Map;\n\npublic class Demo {\n    enum Color {\n        RED, GREEN;\n        static int customCount = 7;\n    }\n    static final Color FAVORITE = Color.RED;\n    static class Node {\n        int value;\n        Node next;\n        Node(int v) { this.value = v; }\n    }\n    public static void main(String[] args) {\n        Color c = Color.RED;\n        Node a = new Node(1);\n        Node b = new Node(2);\n        a.next = b;\n        b.next = a;\n        int[][] grid = {{1, 2}, {3, 4}};\n        ArrayList<Integer> list = new ArrayList<>();\n        list.add(10);\n        Map<String, Integer> scores = new LinkedHashMap<>();\n        scores.put(\"alice\", 99);\n        Map<String, Integer> emptyMap = new LinkedHashMap<>();\n        char nul = 0;\n        double nan = Double.NaN;\n        System.out.println(c + \"\" + grid.length + list.size() + scores.size() + emptyMap.size() + (int) nul + nan);\n    }\n}\n",
+  "format": "modern",
+  "stdin": "",
+  "args": [],
+  "steps": [
+    {
+      "step": 1,
+      "line": 32,
+      "file": "Demo.java",
+      "event": "step_line",
+      "method": "main",
+      "callStack": [
+        {
+          "callId": 0,
+          "methodName": "main",
+          "line": 32,
+          "file": "Demo.java",
+          "isHighlighted": true,
+          "this": null,
+          "locals": [
+            {
+              "name": "c",
+              "type": "Color",
+              "value": {
+                "ref": 288
+              },
+              "final": false
+            },
+            {
+              "name": "a",
+              "type": "Node",
+              "value": {
+                "ref": 289
+              },
+              "final": false
+            },
+            {
+              "name": "b",
+              "type": "Node",
+              "value": {
+                "ref": 290
+              },
+              "final": false
+            },
+            {
+              "name": "grid",
+              "type": "int[][]",
+              "value": {
+                "ref": 291
+              },
+              "final": false
+            },
+            {
+              "name": "list",
+              "type": "ArrayList<Integer>",
+              "value": {
+                "ref": 293
+              },
+              "final": false
+            },
+            {
+              "name": "scores",
+              "type": "Map<String, Integer>",
+              "value": {
+                "ref": 295
+              },
+              "final": false
+            },
+            {
+              "name": "emptyMap",
+              "type": "Map<String, Integer>",
+              "value": {
+                "ref": 296
+              },
+              "final": false
+            },
+            {
+              "name": "nul",
+              "type": "char",
+              "value": "\u0000",
+              "final": false
+            },
+            {
+              "name": "nan",
+              "type": "double",
+              "value": "NaN",
+              "final": false
+            }
+          ]
+        }
+      ],
+      "statics": [
+        {
+          "name": "Demo.FAVORITE",
+          "type": "Demo$Color",
+          "value": {
+            "ref": 288
+          },
+          "final": true
+        },
+        {
+          "name": "Demo$Color.RED",
+          "type": "Demo$Color",
+          "value": {
+            "ref": 288
+          },
+          "final": true
+        },
+        {
+          "name": "Demo$Color.GREEN",
+          "type": "Demo$Color",
+          "value": {
+            "ref": 322
+          },
+          "final": true
+        },
+        {
+          "name": "Demo$Color.customCount",
+          "type": "int",
+          "value": 7,
+          "final": false
+        },
+        {
+          "name": "Demo$Color.$VALUES",
+          "type": "Demo$Color[]",
+          "value": {
+            "ref": 323
+          },
+          "final": true
+        }
+      ],
+      "heap": {
+        "288": {
+          "id": 288,
+          "type": "Demo$Color.RED",
+          "kind": "object",
+          "fields": [
+            {
+              "name": "name",
+              "type": "String",
+              "value": {
+                "ref": 328
+              },
+              "final": true
+            },
+            {
+              "name": "ordinal",
+              "type": "int",
+              "value": 0,
+              "final": true
+            },
+            {
+              "name": "hash",
+              "type": "int",
+              "value": 1612341098,
+              "final": false
+            }
+          ],
+          "elements": null,
+          "value": null,
+          "sam": null
+        },
+        "289": {
+          "id": 289,
+          "type": "Demo$Node",
+          "kind": "object",
+          "fields": [
+            {
+              "name": "value",
+              "type": "int",
+              "value": 1,
+              "final": false
+            },
+            {
+              "name": "next",
+              "type": "Node",
+              "value": {
+                "ref": 290
+              },
+              "final": false
+            }
+          ],
+          "elements": null,
+          "value": null,
+          "sam": null
+        },
+        "290": {
+          "id": 290,
+          "type": "Demo$Node",
+          "kind": "object",
+          "fields": [
+            {
+              "name": "value",
+              "type": "int",
+              "value": 2,
+              "final": false
+            },
+            {
+              "name": "next",
+              "type": "Node",
+              "value": {
+                "ref": 289
+              },
+              "final": false
+            }
+          ],
+          "elements": null,
+          "value": null,
+          "sam": null
+        },
+        "322": {
+          "id": 322,
+          "type": "Demo$Color.GREEN",
+          "kind": "object",
+          "fields": [
+            {
+              "name": "name",
+              "type": "String",
+              "value": {
+                "ref": 366
+              },
+              "final": true
+            },
+            {
+              "name": "ordinal",
+              "type": "int",
+              "value": 1,
+              "final": true
+            },
+            {
+              "name": "hash",
+              "type": "int",
+              "value": 792019037,
+              "final": false
+            }
+          ],
+          "elements": null,
+          "value": null,
+          "sam": null
+        },
+        "291": {
+          "id": 291,
+          "type": "int[][]",
+          "kind": "array",
+          "fields": null,
+          "elements": [
+            {
+              "ref": 329
+            },
+            {
+              "ref": 330
+            }
+          ],
+          "value": null,
+          "sam": null
+        },
+        "323": {
+          "id": 323,
+          "type": "Demo$Color[]",
+          "kind": "array",
+          "fields": null,
+          "elements": [
+            {
+              "ref": 288
+            },
+            {
+              "ref": 322
+            }
+          ],
+          "value": null,
+          "sam": null
+        },
+        "293": {
+          "id": 293,
+          "type": "ArrayList<Integer>",
+          "kind": "array",
+          "fields": null,
+          "elements": [
+            {
+              "ref": 348
+            }
+          ],
+          "value": null,
+          "sam": null
+        },
+        "295": {
+          "id": 295,
+          "type": "LinkedHashMap<String, Integer>",
+          "kind": "object",
+          "fields": [
+            {
+              "name": "Reference[ref=362]",
+              "type": "entry",
+              "value": {
+                "ref": 363
+              },
+              "final": false
+            }
+          ],
+          "elements": null,
+          "value": null,
+          "sam": null
+        },
+        "296": {
+          "id": 296,
+          "type": "LinkedHashMap<String, Integer>",
+          "kind": "object",
+          "fields": [],
+          "elements": null,
+          "value": null,
+          "sam": null
+        },
+        "328": {
+          "id": 328,
+          "type": "String",
+          "kind": "string",
+          "fields": null,
+          "elements": null,
+          "value": "RED",
+          "sam": null
+        },
+        "329": {
+          "id": 329,
+          "type": "int[]",
+          "kind": "array",
+          "fields": null,
+          "elements": [
+            1,
+            2
+          ],
+          "value": null,
+          "sam": null
+        },
+        "330": {
+          "id": 330,
+          "type": "int[]",
+          "kind": "array",
+          "fields": null,
+          "elements": [
+            3,
+            4
+          ],
+          "value": null,
+          "sam": null
+        },
+        "362": {
+          "id": 362,
+          "type": "String",
+          "kind": "string",
+          "fields": null,
+          "elements": null,
+          "value": "alice",
+          "sam": null
+        },
+        "363": {
+          "id": 363,
+          "type": "Integer",
+          "kind": "box",
+          "fields": null,
+          "elements": null,
+          "value": 99,
+          "sam": null
+        },
+        "366": {
+          "id": 366,
+          "type": "String",
+          "kind": "string",
+          "fields": null,
+          "elements": null,
+          "value": "GREEN",
+          "sam": null
+        },
+        "348": {
+          "id": 348,
+          "type": "Integer",
+          "kind": "box",
+          "fields": null,
+          "elements": null,
+          "value": 10,
+          "sam": null
+        },
+        "286": {
+          "id": 286,
+          "type": "String[]",
+          "kind": "array",
+          "fields": null,
+          "elements": [],
+          "value": null,
+          "sam": null
+        }
+      },
+      "stdout": "RED21100NaN\n",
+      "stderr": "",
+      "stdinConsumed": "",
+      "stdinOffset": 0,
+      "threads": null,
+      "triggeringThreadId": null
+    }
+  ],
+  "breakpoints": null,
+  "sources": {
+    "Demo.java": "\nimport java.util.ArrayList;\nimport java.util.LinkedHashMap;\nimport java.util.Map;\n\npublic class Demo {\n    enum Color {\n        RED, GREEN;\n        static int customCount = 7;\n    }\n    static final Color FAVORITE = Color.RED;\n    static class Node {\n        int value;\n        Node next;\n        Node(int v) { this.value = v; }\n    }\n    public static void main(String[] args) {\n        Color c = Color.RED;\n        Node a = new Node(1);\n        Node b = new Node(2);\n        a.next = b;\n        b.next = a;\n        int[][] grid = {{1, 2}, {3, 4}};\n        ArrayList<Integer> list = new ArrayList<>();\n        list.add(10);\n        Map<String, Integer> scores = new LinkedHashMap<>();\n        scores.put(\"alice\", 99);\n        Map<String, Integer> emptyMap = new LinkedHashMap<>();\n        char nul = 0;\n        double nan = Double.NaN;\n        System.out.println(c + \"\" + grid.length + list.size() + scores.size() + emptyMap.size() + (int) nul + nan);\n    }\n}\n"
+  },
+  "entryFile": "Demo.java"
+}
