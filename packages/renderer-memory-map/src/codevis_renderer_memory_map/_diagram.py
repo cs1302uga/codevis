@@ -285,7 +285,10 @@ def draw(snapshot: core.Snapshot, step: int, theme: str, warning: str) -> str:
         viewBox=f"0 0 {w} {h}",
         role="img",
     )
-    ElementTree.SubElement(root, "title").text = f"Java memory map, step {step}"
+    title = f"Java memory map, step {step}"
+    if warning:
+        title += f" — {warning}"
+    ElementTree.SubElement(root, "title").text = title
     marker = ElementTree.SubElement(
         ElementTree.SubElement(root, "defs"),
         "marker",
