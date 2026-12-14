@@ -53,7 +53,7 @@ actionlint .github/workflows/*.yml
 Keep one [lockfile](uv.lock) at the root. Change requirements in the
 owning project and run `uv lock` from the root when dependencies change.
 Check the lockfile diff. The root installs all three libraries.
-The renderer needs core. The tracer depends on JPype and can be
+The renderer uses core, Pillow and resvg-py. The tracer needs JPype and can be
 installed independently. Only the root provides the `codevis` command.
 
 | Distribution | Import |
@@ -71,6 +71,8 @@ uv run --locked codevis --help
 uv run --locked codevis --version
 uv run --locked python -m unittest discover -s tests -v
 uv run --locked python -m unittest discover -s packages/core/tests -v
+uv run --locked python -m unittest discover -v \
+  -s packages/renderer-memory-map/tests
 uv run --locked python .github/scripts/check_wheels.py
 ```
 
@@ -101,6 +103,11 @@ Run the paired performance comparison separately on a quiet host.
 For [modern Java imports](docs/modern-java.md), use the archived fixtures
 as data. Check the decoded observations before a native round trip.
 Keep the private teaching recordings outside Git.
+The [renderer](docs/memory-maps.md) wheel runs the tests in
+`packages/renderer-memory-map/tests/` without JPype, the tracer or a JDK.
+Compare normalized SVG and decoded PNG pixels in both themes. Use synthetic
+examples in `docs/images/` for public review. Keep the Recursive font and
+its license together in the renderer package.
 The tracer contains no engine or bundled Java libraries. Keep package
 publishing disabled.
 

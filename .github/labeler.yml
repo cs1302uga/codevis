@@ -3,14 +3,14 @@
   - changed-files:
       - any-glob-to-any-file:
           - "legacy/cs1302-pycodevis/**"
-          - "docs/**"  # Includes the plan, glossary and architecture decisions.
+          - "docs/**"  # Includes rendered examples in docs/images/.
           - "*.md"
 "area: tests":
   - changed-files:
       - any-glob-to-any-file:
           - "tests/**"
           - "legacy/cs1302-pycodevis/tests/fixtures/modern_*.json"
-          - "packages/*/tests/**"  # Includes wheel tests and benchmarks.
+          - "packages/*/tests/**"  # Includes core and renderer wheel tests.
           - "**/test_*.py"
 "area: ci":
   - changed-files:
