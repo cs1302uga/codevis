@@ -63,6 +63,42 @@ def two_steps() -> core.Trace:
     return dataclasses.replace(first, steps=(*first.steps, second))
 
 
+def nested_arrays() -> core.Trace:
+    """Creates two row groups with a missing row and a shared target.
+
+    Returns:
+        A synthetic complete recording with distinct row identities.
+    """
+    ref = core.Reference
+    values = {"counts": ref("10"), "groups": ref("20")}
+    frame = core.Frame(
+        "a",
+        "main",
+        values,
+        line=8,
+        declarations={
+            "counts": java.Declaration("int[][]"),
+            "groups": java.Declaration("Widget[][]"),
+        },
+    )
+    heap = {
+        "10": core.ObjectState(
+            "int[][]", (ref("11"), java.Null("int[]"), ref("12"))
+        ),
+        "11": core.ObjectState("int[]", (java.Primitive("int", 7),)),
+        "12": core.ObjectState("int[]", ()),
+        "20": core.ObjectState("Widget[][]", (ref("21"), ref("22"))),
+        "21": core.ObjectState("Widget[]", (ref("30"),)),
+        "22": core.ObjectState("Widget[]", (java.Null("Widget"), ref("30"))),
+        "30": core.ObjectState("Widget", {"count": java.Primitive("int", 42)}),
+    }
+    return core.Trace(
+        "java",
+        (core.Snapshot((core.Thread("t", (frame,)),), heap),),
+        completeness="complete",
+    )
+
+
 def shopping_list() -> core.Trace:
     """Creates a linked list with three named items.
 
@@ -390,7 +426,7 @@ class MemoryMapTest(unittest.TestCase):
         indexes = [
             int(n.attrib["y"])
             for n in root.findall("{*}text")
-            if n.text in ("[0]", "[1]")
+            if n.text in ("0", "1") and n.get("font-size") == "12"
         ]
         self.assertLess(indexes[0], indexes[1])
         self.assertEqual(indexes[2], indexes[3])
@@ -399,6 +435,155 @@ class MemoryMapTest(unittest.TestCase):
             self.assertNotRegex(
                 path.attrib["d"], rf"V{coords['int[]@3'] - 20}$"
             )
+
+    def test_shared_tips(self) -> None:
+        """Keeps one dot per alias and one tip per shared string or array."""
+        for obj in (
+            core.ObjectState("String", java.String("Tea")),
+            core.ObjectState("int[]", (java.Primitive("int", 42),)),
+        ):
+            frame = core.Frame(
+                "a",
+                "main",
+                {
+                    "a": core.Reference("1"),
+                    "b": core.Reference("1"),
+                    "c": core.Reference("1"),
+                    "d": core.Reference("2"),
+                },
+            )
+            trace = core.Trace(
+                "java",
+                (
+                    core.Snapshot(
+                        (core.Thread("t", (frame,)),), {"1": obj, "2": obj}
+                    ),
+                ),
+            )
+            for layout in ("desktop", "compact"):
+                root = ElementTree.fromstring(
+                    self._image(trace, layout=layout).svg
+                )
+                self.assertEqual(len(root.findall("{*}circle")), 4)
+                self.assertEqual(
+                    len(root.findall("{*}path[@stroke='none']")), 2
+                )
+
+    def test_caller_anchor(self) -> None:
+        """Keeps the caller and heap fixed across nested calls and return."""
+        ref = core.Reference("5")
+        main = core.Frame("1", "main", {"items": ref})
+        edit = core.Frame("2", "update", {"items": ref})
+        inner = core.Frame("3", "set", {"this": core.Reference("7")})
+        cleared = dataclasses.replace(
+            edit, locals={"items": java.Null("Box[]")}
+        )
+        steps = []
+        for calls in ((), (edit,), (edit, inner), (cleared,), ()):
+            heap = {
+                "5": core.ObjectState("Box[]", (core.Reference("7"),)),
+                "7": core.ObjectState(
+                    "Box", {"v": java.Primitive("int", len(steps))}
+                ),
+            }
+            steps.append(
+                core.Snapshot((core.Thread("t", (main, *calls)),), heap)
+            )
+        trace = core.Trace("java", tuple(steps))
+        for layout in ("desktop", "compact"):
+            positions = []
+            for step in range(1, 6):
+                root = ElementTree.fromstring(
+                    self._image(trace, step=step, layout=layout).svg
+                )
+                labels = {
+                    n.text: (n.get("x"), n.get("y"))
+                    for n in root.findall("{*}text")
+                }
+                positions.append(
+                    [labels[k] for k in ("main", "Box[]@5", "Box@7")]
+                )
+                if step == 2:
+                    self.assertEqual(len(root.findall("{*}circle")), 3)
+                    self.assertEqual(
+                        len(root.findall("{*}path[@stroke='none']")), 2
+                    )
+                if step == 4:
+                    self.assertIn("null", labels)
+                    self.assertEqual(len(root.findall("{*}circle")), 2)
+            self.assertEqual(positions, [positions[0]] * 5)
+
+    def test_array_groups(self) -> None:
+        """Shows sibling rows before the shared object and centers indices."""
+        for layout in ("desktop", "compact"):
+            root = ElementTree.fromstring(
+                self._image(nested_arrays(), layout=layout).svg
+            )
+            labels = {
+                n.text: int(n.attrib["y"]) for n in root.findall("{*}text")
+            }
+            self.assertIn("(length 0)", labels)
+            self.assertIn("null", labels)
+            self.assertNotIn("[0]", labels)
+            self.assertLess(labels["Widget[]@21"], labels["Widget[]@22"])
+            self.assertLess(labels["Widget[]@22"], labels["Widget@30"])
+            self.assertEqual(len(root.findall("{*}circle")), 8)
+            self.assertEqual(len(root.findall("{*}path[@stroke='none']")), 7)
+            if layout == "desktop":
+                self.assertLess(labels["groups"], labels["Widget[][]@20"])
+                xs = {n.text: n.get("x") for n in root.findall("{*}text")}
+                self.assertEqual(xs["Widget[][]@20"], xs["main:8"])
+            for index in root.findall("{*}text[@text-anchor='middle']"):
+                if index.text not in ("0", "1"):
+                    continue
+                x, y = int(index.attrib["x"]), int(index.attrib["y"])
+                cells = [
+                    r
+                    for r in root.findall("{*}rect[@rx='3']")
+                    if int(r.attrib["y"]) == y + 5
+                    and int(r.attrib["x"])
+                    < x
+                    < int(r.attrib["x"]) + int(r.attrib["width"])
+                ]
+                self.assertEqual(len(cells), 1)
+                cell = cells[0]
+                self.assertAlmostEqual(
+                    x,
+                    int(cell.attrib["x"]) + int(cell.attrib["width"]) / 2,
+                    delta=0.5,
+                )
+
+    def test_bounds_evidence(self) -> None:
+        """Uses a matching uncaught diagnostic and keeps output separate."""
+        error = "java.lang.ArrayIndexOutOfBoundsException"
+        detail = (
+            f'Exception in thread "main" {error}: '
+            "Index 4 out of bounds for length 4\n"
+            "\tat Boxes.main(Boxes.java:8)\n"
+        )
+        for message, truncated, matched in (
+            (detail, False, True),
+            (detail, True, False),
+            (detail.replace(":8", ":9"), False, False),
+            ("", False, False),
+        ):
+            trace = dataclasses.replace(
+                boxes(),
+                stderr=core.OutputStream((message,), truncated),
+                guest_outcome=core.GuestOutcome("uncaught_exception", error),
+            )
+            root = ElementTree.fromstring(
+                self._image(trace, layout="compact", allow_incomplete=True).svg
+            )
+            labels = [n.text for n in root.findall("{*}text")]
+            self.assertEqual("Program stopped at line 8" in labels, matched)
+            self.assertEqual("Valid indices are 0-3." in labels, matched)
+            self.assertNotIn(
+                "Exception in thread", " ".join(t or "" for t in labels)
+            )
+            self.assertIn(error, root.findtext("{*}title") or "")
+            if matched:
+                self.assertIn(error, root.findtext("{*}desc") or "")
 
     def test_compact_warning(self) -> None:
         """Preserves long exception names without scaling down the map."""
@@ -461,7 +646,7 @@ class MemoryMapTest(unittest.TestCase):
         )
         labels = [node.text for node in root.iterfind(".//{*}text")]
         for expected in (
-            "[3]",
+            "3",
             "omitted (limit)",
             "unavailable",
             "uncertain y",

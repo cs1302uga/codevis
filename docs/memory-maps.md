@@ -34,8 +34,9 @@ and `image.to_png()` for PNG bytes. Saving requires a new file.
 
 ## Choose a layout
 
-The default `layout="desktop"` puts the stack on the left and the heap
-on the right. Use `layout="compact"` to put the heap below the stack in
+The default `layout="desktop"` puts the stack on the left and starts the heap
+on the right. An array group can also fit below the caller under a second
+heap heading. Use `layout="compact"` to put the heap below the stack in
 a narrow column. A dashed divider separates the regions in both layouts.
 Static fields belong to heap memory. Their box sits above the stack heading
 so you can follow their references without counting them as method calls.
@@ -59,6 +60,10 @@ rendering. Resizing the exported SVG scales the drawing.
 
 ## Reading the arrows
 
+Each reference starts at its own dot. Several paths can join at one
+arrowhead. Compare the numbers beside the dots with the ID after `@`
+on the target to check whether the variables share an object.
+
 These [synthetic examples](../packages/renderer-memory-map/tests/test_render.py)
 keep both boxes in the heap. Both contain 21. The ID after `@` matches the ID
 beside the reference dot. Follow the arrows to decide which variables would observe
@@ -75,11 +80,21 @@ could not be observed. An omission shows its reason when recorded.
 Uncertain handles have no arrows. The newest frame in each thread is
 on top. A label such as `main:7` gives the method and recorded source line.
 The step number counts observations and can differ from the line number.
+The renderer reserves space above the oldest call when neighboring steps
+share a caller and heap IDs. Blank space can remain after a method returns.
+New objects, larger labels or a different set of references can change
+the layout. Follow object IDs across steps to check identity.
 
 String lengths count Java UTF-16 code units. Array lengths count elements.
 Read a two-dimensional array down the outer column and across each row.
 A missing row (`null`) differs from a row of length zero. SVG descriptions
 list the displayed calls, bindings and objects in reading order.
+
+In this example, follow the index numbers above the cells. Compare
+`counts[1]`, which is null, with `counts[2]`, which points to an empty
+array. The two rows of `groups` each hold a reference to the same widget.
+
+![Rows with a shared widget and a separate empty row](images/array-rows-light.png)
 
 Some recordings start with a single empty `String[]` and an otherwise
 empty `main` frame. The drawing treats that array as an unused argument
@@ -104,6 +119,12 @@ if result.decision is RenderDecision.NEEDS_PERMISSION:
 The retry never runs the program. It also works for an uncaught exception
 even when the tracer captured the entire run. Permission cannot override
 a missing step or an unsupported language.
+
+For an uncaught array bounds exception, the renderer checks the recorded
+Java diagnostic against the final frame. When the method, file and line
+agree, the warning can give the failing index and valid range. Otherwise
+it keeps the recorded exception name. The warning describes how the run
+ended, even when viewing an earlier step. Console output stays separate.
 
 Here the deadline expired after step 2. The warning applies to both
 images, including the earlier step. Between steps, `b` changes its target
