@@ -98,6 +98,9 @@ the hand-authored fixture and inspect writer output independently. Keep
 the fixture independent of the codec. Exercise the
 [Java adapter](docs/java-results.md) with both independent producers.
 Run the paired performance comparison separately on a quiet host.
+For [modern Java imports](docs/modern-java.md), use the archived fixtures
+as data. Check the decoded observations before a native round trip.
+Keep the private teaching recordings outside Git.
 The tracer contains no engine or bundled Java libraries. Keep package
 publishing disabled.
 

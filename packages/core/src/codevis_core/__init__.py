@@ -6,6 +6,7 @@ from codevis_core.capture import (
     OutputStream,
     RenderDecision,
 )
+from codevis_core.reading import AmbiguousFormatError, load, loads
 from codevis_core.snapshots import (
     Frame,
     ObjectState,
@@ -21,6 +22,7 @@ from codevis_core.snapshots import (
 )
 
 __all__ = [
+    "AmbiguousFormatError",
     "Frame",
     "GuestOutcome",
     "InputCursor",
@@ -36,4 +38,6 @@ __all__ = [
     "UncertainIdentityError",
     "UncertainReference",
     "Value",
+    "load",
+    "loads",
 ]

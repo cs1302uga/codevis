@@ -120,6 +120,32 @@ Value = (
     | Unavailable
 )
 type Bindings = Mapping[str, Value]
+type Declarations = Mapping[str, java.Declaration]
+
+
+def _declarations(values: Bindings, declarations: Declarations) -> Declarations:
+    """Copies Java metadata for the named bindings in one scope.
+
+    Args:
+        values: Local variables, statics or fields in this scope.
+        declarations: Observed types and modifiers by binding name.
+
+    Returns:
+        A read-only copy of the supplied declarations.
+
+    Raises:
+        ValueError: A declaration is invalid or contradicts its binding.
+    """
+    records = dict(declarations)
+    for key, item in records.items():
+        if key not in values or not isinstance(item, java.Declaration):
+            raise ValueError(f"Invalid declaration for {key!r}")
+        value = values[key]
+        if isinstance(value, java.Primitive | java.Null) and (
+            value.type_name != item.type_name
+        ):
+            raise ValueError(f"Declared type disagrees for {key!r}")
+    return types.MappingProxyType(records)
 
 
 def _bindings(values: Bindings) -> Bindings:
@@ -150,11 +176,21 @@ class ObjectState:
     Attributes:
         type_name: Guest language type.
         contents: Named fields, ordered elements, scalar state or missing state.
+        declarations: Java types and modifiers recorded for fields.
     """
 
     type_name: str
     contents: (
-        Bindings | tuple[Value, ...] | python.Integer | Omitted | Unavailable
+        Bindings
+        | tuple[Value, ...]
+        | python.Integer
+        | java.String
+        | java.Primitive
+        | Omitted
+        | Unavailable
+    )
+    declarations: Declarations = dataclasses.field(
+        default_factory=dict, kw_only=True
     )
 
     def __post_init__(self) -> None:
@@ -165,11 +201,21 @@ class ObjectState:
             TypeError: A field, element or payload has an invalid type.
         """
         _name(self.type_name)
+        fields = self.contents if isinstance(self.contents, Mapping) else {}
+        object.__setattr__(
+            self, "declarations", _declarations(fields, self.declarations)
+        )
         if isinstance(self.contents, Mapping):
             object.__setattr__(self, "contents", _bindings(self.contents))
         elif isinstance(self.contents, tuple):
             if not all(isinstance(v, Value) for v in self.contents):
                 raise TypeError("Invalid array element")
+        elif isinstance(self.contents, java.String):
+            if self.type_name not in ("String", "java.lang.String"):
+                raise ValueError("Expected a Java String object")
+        elif isinstance(self.contents, java.Primitive):
+            if java.box_type(self.type_name) != self.contents.type_name:
+                raise ValueError("Java wrapper and primitive disagree")
         elif not isinstance(
             self.contents, python.Integer | Omitted | Unavailable
         ):
@@ -186,6 +232,7 @@ class Frame:
         locals: Local bindings at this step.
         file: Source file when recorded.
         line: One-based source line when recorded.
+        declarations: Java types and modifiers recorded for locals.
     """
 
     id: str
@@ -193,6 +240,9 @@ class Frame:
     locals: Bindings
     file: str | None = None
     line: int | None = None
+    declarations: Declarations = dataclasses.field(
+        default_factory=dict, kw_only=True
+    )
 
     def __post_init__(self) -> None:
         """Freezes locals and checks the recorded location.
@@ -210,6 +260,9 @@ class Frame:
         ):
             raise ValueError("Expected a positive source line")
         object.__setattr__(self, "locals", _bindings(self.locals))
+        object.__setattr__(
+            self, "declarations", _declarations(self.locals, self.declarations)
+        )
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -248,6 +301,7 @@ class Snapshot:
         input: Position observed when this step committed.
         stdout_chunks: Number of retained stdout chunks visible at this step.
         stderr_chunks: Number of retained stderr chunks visible at this step.
+        declarations: Java types and modifiers recorded for statics.
     """
 
     threads: tuple[Thread, ...]
@@ -258,6 +312,9 @@ class Snapshot:
     )
     stdout_chunks: int = 0
     stderr_chunks: int = 0
+    declarations: Declarations = dataclasses.field(
+        default_factory=dict, kw_only=True
+    )
 
     def __post_init__(self) -> None:
         """Checks every reference edge once, including those in cycles.
@@ -275,6 +332,9 @@ class Snapshot:
         objects = dict(self.objects)
         object.__setattr__(self, "objects", types.MappingProxyType(objects))
         object.__setattr__(self, "statics", _bindings(self.statics))
+        object.__setattr__(
+            self, "declarations", _declarations(self.statics, self.declarations)
+        )
         if not isinstance(self.threads, tuple) or not all(
             isinstance(t, Thread) for t in self.threads
         ):

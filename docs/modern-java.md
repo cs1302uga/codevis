@@ -1,0 +1,85 @@
+# Read modern Java traces
+
+Use `codevis_core.load(path)` or `codevis_core.loads(data)` for native
+Codevis and modern Java JSON. Both return a validated, immutable trace.
+They need only the core package and never execute guest code.
+
+This example reads the archived [person trace](../legacy/cs1302-pycodevis/tests/fixtures/modern_person_087ff44.json)
+from the repository root. The constructor's receiver becomes the person
+in `main`. The greeting refers to the same String as the person's name.
+
+```python
+from pathlib import Path
+
+import codevis_core as core
+from codevis_core import java
+
+fixtures = Path("legacy/cs1302-pycodevis/tests/fixtures")
+trace = core.load(fixtures / "modern_person_087ff44.json")
+receiver = trace.snapshot(2).threads[0].frames[1].locals["this"]
+last = trace.snapshot(7)
+local = last.threads[0].frames[0].locals
+assert last.aliases(receiver, local["alice"])
+fields = last.resolve(receiver).contents
+assert last.aliases(fields["name"], local["greeting"])
+assert last.resolve(local["greeting"]).contents == java.String("Alice")
+assert trace.output("stdout") == "Alice3\n"
+```
+
+## Reader selection
+
+Pass `format="codevis"` or `format="modern"` to require a particular reader.
+With no selection, a `codevis.trace` identifier commits the read to the
+[native codec](native-traces.md). A bad native version, missing field or
+unsupported required feature cannot fall through to Java.
+
+A `modern` identifier selects Java. Older unmarked documents need a
+`steps` array starting with a `callStack` observation or a `breakpoints`
+object. An unmarked empty array needs explicit selection. A null
+`breakpoints` alongside `steps` is common in existing files.
+
+| Condition | Exception |
+| --- | --- |
+| Unknown identifier or unrecognized shape | `native.UnknownFormatError` |
+| Competing step sources or layouts | `core.AmbiguousFormatError` |
+| Unsupported feature, kind or stack | `native.UnsupportedTraceError` |
+| Malformed JSON, duplicate keys or contradictory data | `ValueError` |
+
+All format errors derive from `ValueError`. Python Tutor input and Java
+result envelopes are outside this reader. Core writes only native files.
+
+## What an imported step means
+
+- Chronological steps keep their order. Breakpoint groups use recorded
+  step numbers when supplied. Otherwise groups sort by file and numeric
+  line, preserving the order of hits within a group.
+- The single stack uses the local thread ID `main`. Calls run oldest
+  first. A receiver appears once as `this`. Its explicit local, if
+  present, must agree. Separate thread stacks require a later reader.
+- `Frame.declarations`, `Snapshot.declarations` and
+  `ObjectState.declarations` describe locals, statics and fields.
+  The declared type can differ from the runtime class. Missing `final`
+  information stays unknown.
+- Heap keys identify objects. A reference with no corresponding entry
+  keeps its handle as an `UncertainReference`. Lookup and alias tests
+  raise `UncertainIdentityError`. An explicit `omitted` or `unavailable`
+  heap record still identifies its object. Conflicting keys and IDs fail.
+- Java null includes a null reference, a null `ref` and the archived
+  convention of a missing reference value. A primitive cannot be null.
+  A missing or null primitive value is unavailable. The reader also
+  accepts explicit slot markers `{"unavailable": true}` and
+  `{"omitted": "reason"}`.
+- String objects keep text. Boxed objects keep the wrapped primitive.
+  A quoted `NaN` carries no payload bits, so conversion uses the standard
+  quiet NaN for its width. Arrays keep element order. Map labels stay
+  literal, even when they resemble references.
+- Each stream contains the changes between cumulative observations.
+  Repeated text appears once. Earlier output cannot disappear.
+  Treat `stdinOffset` conservatively as an upper bound in producer units.
+  The legacy files do not distinguish logical consumption from buffering.
+  A missing offset and the independent final cursor remain unknown.
+- The reader retains the entry file and main class when present. It
+  imports program state and output, leaving source bundles, launch
+  arguments, raw input and presentation hints outside the trace.
+  Capture completeness and guest outcome remain unknown. Even text that
+  looks like an exception on stderr does not establish how the guest ended.

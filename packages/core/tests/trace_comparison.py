@@ -102,6 +102,7 @@ def observations(trace: core.Trace) -> tuple:
                     f.file,
                     f.line,
                     bindings(f.locals),
+                    f.declarations,
                 )
                 for f in thread.frames
             )
@@ -122,13 +123,18 @@ def observations(trace: core.Trace) -> tuple:
                     payload = ("elements", tuple(map(value, contents)))
                 else:
                     payload = contents
-                heap[objects[target]] = (state.type_name, payload)
+                heap[objects[target]] = (
+                    state.type_name,
+                    payload,
+                    state.declarations,
+                )
         return (
             step.input,
             step.stdout_chunks,
             step.stderr_chunks,
             stacks,
             statics,
+            step.declarations,
             heap,
         )
 

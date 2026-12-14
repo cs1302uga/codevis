@@ -24,6 +24,8 @@ preview supports CLI help and version reporting. Start with the
   runs them without the other packages or Java. Keep the
   [Java result examples](docs/java-results.md) independent of core.
   Run the paired benchmark separately from the functional tests.
+  Test [modern Java import](docs/modern-java.md) against the frozen JSON
+  fixtures without importing or executing the archived package.
 
 ## Setup and checks
 
