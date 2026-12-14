@@ -1,0 +1,3 @@
+Temporary path-label fixture.
+Use only in the hosted rehearsal.
+Close without merging.
