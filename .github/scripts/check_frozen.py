@@ -1,9 +1,15 @@
-"""Verifies immutable documents against digests from the reviewed revision."""
+"""Verifies immutable files against digests from the reviewed revision."""
 
 import argparse
 import hashlib
 import subprocess
 import sys
+
+# cs1302-pycodevis at 9bd6c5e59ab04053a48c199e5e4bdb8b6f432f55
+ARCHIVE = "legacy/cs1302-pycodevis"
+ARCHIVE_TREE = (
+    "09ec59411067ed7ea51647a561195c179256f7ea359296536329925f438a96db"
+)
 
 # cs1302-pytracer at a8f49cd30c0288d0c761366901dd1227d374065e
 DIGESTS = {
@@ -32,7 +38,7 @@ def check(base: str | None) -> list[str]:
         base: Trusted commit or None to compare against the local HEAD.
 
     Returns:
-        Paths of missing or modified documents with the reason for failure.
+        Diagnostics for changes to the archive or pinned documents.
 
     Raises:
         OSError: Git or a document cannot be read.
@@ -48,11 +54,18 @@ def check(base: str | None) -> list[str]:
             "--diff-filter=D",
             *([base] if base else []),
             "--",
+            ARCHIVE,
             *DIGESTS,
         ],
         text=True,
     ).splitlines()
     errors = [f"{name}: cannot remove a frozen document" for name in removed]
+    tree = subprocess.check_output(["git", "write-tree"], text=True).strip()
+    entry = subprocess.check_output(
+        ["git", "ls-tree", tree, "--", ARCHIVE], text=True
+    )
+    if entry and entry != f"040000 tree {ARCHIVE_TREE}\t{ARCHIVE}\n":
+        errors.append(f"{ARCHIVE}: frozen visualization tree changed")
     tracked = subprocess.check_output(
         ["git", "ls-files", "--stage", "--", *DIGESTS], text=True
     ).splitlines()

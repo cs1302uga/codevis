@@ -1,3 +1,4 @@
+extend-exclude = ["legacy/cs1302-pycodevis"]
 target-version = "py314"
 line-length = 80
 

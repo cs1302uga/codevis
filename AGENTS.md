@@ -11,6 +11,8 @@ packages arrive at M2. Start with the [glossary](docs/GLOSSARY.md) and
 [decisions](docs/adr/). The working plan in `docs/plan.md` may be local.
 
 - `docs/adr/` records accepted decisions. Keep historical plan copies intact.
+- `legacy/cs1302-pycodevis/` is reserved for the frozen visualization
+  snapshot. Keep new development outside that directory.
 - `.agents/` holds shared rules, skills, review guidance and license records.
   Keep local notes in ignored `.agents/memory/`. Never store secrets there.
 - `.github/` contains workflows, templates and checks. `tests/` checks the
