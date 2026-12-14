@@ -39,3 +39,15 @@ a dashed divider, outer brackets or shaded regions. The desktop screenshot
 shows the dashed divider beside the shopping list. The divider leaves
 space for references to pass through. All three designs retain revision 3
 object headers and arrow paths. This comparison is pending review.
+
+## Revision 5
+
+The phone shopping list compares 4A with three revisions. In 5A, the
+divider leaves gaps only for visible arrows. In 5B, centered headings
+identify each region. The phone list gains 14 px above the two heap
+columns. The arrow from head keeps its bends and extends to the first
+node. In 5C, phones keep the headings and omit the dashes. Desktop 5C
+matches 5A. The dark desktop example shows the fixed divider gaps in
+5B when both variables refer to the same Person.
+
+These are proposed designs. The control uses the original 4A capture.
