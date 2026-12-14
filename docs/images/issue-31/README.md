@@ -23,3 +23,11 @@ the alias exercise before printing at 390 px and the same exercise after
 printing at 1440 px. The proposal borrows object notation, the Recursive
 monospace face and value boxes from the course. The arrow paths, arrowheads
 and origin dots retain the first proposal's coordinates in all 20 views.
+
+## Revision 3
+
+Every heap object now has an inset header. String lengths share the
+identifier's baseline when space permits. At the narrowest width the
+length wraps inside that header. The three new screenshots show the
+shopping list and the first alias step on a phone, plus the final alias
+step on desktop. All reference routes match revision 2.
