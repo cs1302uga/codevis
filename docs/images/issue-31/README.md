@@ -15,3 +15,11 @@ belong to the book. These images do not represent changes to the live site.
 [nodes]: https://cs1302book.com/java/adt-and-links/node-introduction.html
 [refs]: https://cs1302book.com/java/variables/overview.html
 [license]: https://creativecommons.org/licenses/by-nc-sa/4.0/
+
+## Revision 2
+
+The three files with `rev2` in their names show the shopping list at 390 px,
+the alias exercise before printing at 390 px and the same exercise after
+printing at 1440 px. The proposal borrows object notation, the Recursive
+monospace face and value boxes from the course. The arrow paths, arrowheads
+and origin dots retain the first proposal's coordinates in all 20 views.
