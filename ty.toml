@@ -1,2 +1,5 @@
 [environment]
 python-version = "3.14"
+
+[src]
+exclude = ["legacy/cs1302-pycodevis"]

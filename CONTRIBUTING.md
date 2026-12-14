@@ -117,6 +117,10 @@ may be absent before import. After import, deletion or replacement fails.
 Review new digests against their sources before adding the corresponding
 documents. Keep active documentation and new migration records under lint.
 
+The frozen file checker also compares the staged visualization archive
+under `legacy/cs1302-pycodevis/` with its approved SHA-256 tree ID.
+Keep original files and modes intact. Make changes in the active packages.
+
 Verify a clean checkout of the reviewed merge. Only the named maintainer
 may use the separately authorized one-time exception to land that merge
 with its parents intact. Restore normal protections immediately and record

@@ -1,8 +1,8 @@
 default_install_hook_types = ["pre-commit", "commit-msg"]
 default_stages = ["pre-commit"]
-# Preserve license text and reviewed historical bytes. The always-running
-# frozen file check below verifies the exact document paths independently.
-exclude = '^(\.agents/licenses/.*\.LICENSE|docs/(tracer/plan-draft-5|plan\.before-(holistic-review|proposal-a|review-amendments|testing-and-design))\.md)$'
+# Leave historical bytes intact. The frozen file check verifies the
+# staged visualization tree and pinned documents even on archive-only edits.
+exclude = '^(legacy/cs1302-pycodevis/.*|\.agents/licenses/.*\.LICENSE|docs/(tracer/plan-draft-5|plan\.before-(holistic-review|proposal-a|review-amendments|testing-and-design))\.md)$'
 
 [[repos]]
 repo = "builtin"

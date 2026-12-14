@@ -2,6 +2,7 @@
 "area: docs":
   - changed-files:
       - any-glob-to-any-file:
+          - "legacy/cs1302-pycodevis/**"
           - "docs/**"  # Includes the plan, glossary and architecture decisions.
           - "*.md"
 "area: tests":
