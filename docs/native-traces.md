@@ -37,6 +37,8 @@ contents were omitted. Reading the earlier array would invent a value.
 | Value or state | Kind | Other fields |
 | --- | --- | --- |
 | Java primitive | `primitive` | `type`, `value` |
+| Java String object | `string` | String `type` and text `value` |
+| Java wrapper object | `box` | Wrapper `type` and a tagged primitive `value` |
 | Java null | `null` | Declared reference `type` |
 | Python None | `none` | None |
 | Python integer object | `integer` | `type` of `int`, decimal `value` string |
@@ -45,6 +47,12 @@ contents were omitted. Reading the earlier array would invent a value.
 | Missing observation | `unavailable` | Guest `type` for object states |
 | Omission | `omitted` | Optional `reason`, guest `type` for object states |
 | Uncertain identity | `uncertain_ref` | Original `handle` |
+
+[Modern Java imports](modern-java.md) use the string and box records
+in the object table. References point to those entries by ID. Java
+local, static and field values may include a `declaration` object with
+`type_name` and an optional boolean `final`. An absent flag means the
+modifier was unreported. Array elements carry no declarations.
 
 Java integers use decimal strings, booleans use JSON booleans and a
 char holds one UTF-16 code unit. Java float and double payloads use

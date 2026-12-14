@@ -14,7 +14,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from codevis_core import capture, java, python, snapshots
+from codevis_core import _json, capture, java, python, snapshots
 
 _FORMAT = "codevis.trace"
 type _Record = dict[str, Any]
@@ -25,7 +25,7 @@ class UnknownFormatError(ValueError):
 
 
 class UnsupportedTraceError(ValueError):
-    """A native document requires unsupported semantics."""
+    """A trace requires unsupported semantics."""
 
 
 class UnsafeEditError(ValueError):
@@ -90,11 +90,16 @@ def _value(item: snapshots.Value, language: str) -> _Record:
             raise ValueError(f"Invalid value for {language}")
 
 
-def _bindings(slots: Mapping[str, snapshots.Value], language: str) -> _Record:
+def _bindings(
+    slots: Mapping[str, snapshots.Value],
+    language: str,
+    declarations: snapshots.Declarations,
+) -> _Record:
     """Encodes fields or variables in observation order.
 
     Args:
         slots: The observed bindings.
+        declarations: Recorded Java types and modifiers, if available.
         language: Language of the recording.
 
     Returns:
@@ -103,7 +108,15 @@ def _bindings(slots: Mapping[str, snapshots.Value], language: str) -> _Record:
     Raises:
         ValueError: A value does not belong to this language.
     """
-    return {key: _value(value, language) for key, value in slots.items()}
+    result = {key: _value(value, language) for key, value in slots.items()}
+    if declarations and language != "java":
+        raise ValueError("Unexpected Java declarations")
+    for key, declaration in declarations.items():
+        info: _Record = {"type_name": declaration.type_name}
+        if declaration.final is not None:
+            info["final"] = declaration.final
+        result[key]["declaration"] = info
+    return result
 
 
 def _state(state: snapshots.ObjectState, language: str) -> _Record:
@@ -122,11 +135,20 @@ def _state(state: snapshots.ObjectState, language: str) -> _Record:
     contents = state.contents
     record: _Record = {"type": state.type_name}
     if isinstance(contents, Mapping):
-        record.update(kind="object", fields=_bindings(contents, language))
+        record.update(
+            kind="object",
+            fields=_bindings(contents, language, state.declarations),
+        )
     elif isinstance(contents, tuple):
         record.update(
             kind="array", elements=[_value(v, language) for v in contents]
         )
+    elif isinstance(contents, java.String):
+        if language != "java":
+            raise ValueError("Expected a Java trace for String contents")
+        record.update(kind="string", value=contents.value)
+    elif isinstance(contents, java.Primitive):
+        record.update(kind="box", value=_value(contents, language))
     elif isinstance(contents, python.Integer):
         if language != "python" or state.type_name != "int":
             raise ValueError("Expected a Python int object")
@@ -158,7 +180,7 @@ def _step(step: snapshots.Snapshot, language: str) -> _Record:
             entry: _Record = {
                 "id": frame.id,
                 "method": frame.method,
-                "locals": _bindings(frame.locals, language),
+                "locals": _bindings(frame.locals, language, frame.declarations),
             }
             if frame.file is not None:
                 entry["file"] = frame.file
@@ -173,7 +195,7 @@ def _step(step: snapshots.Snapshot, language: str) -> _Record:
             "stderr": step.stderr_chunks,
         },
         "threads": threads,
-        "statics": _bindings(step.statics, language),
+        "statics": _bindings(step.statics, language, step.declarations),
         "objects": {
             key: _state(state, language) for key, state in step.objects.items()
         },
@@ -274,70 +296,6 @@ def save(
         output.write(data)
 
 
-def _unique(pairs: list[tuple[str, Any]]) -> _Record:
-    """Checks every JSON object before converting its entries to a mapping.
-
-    Args:
-        pairs: Entries in source order.
-
-    Returns:
-        A dictionary retaining all entries.
-
-    Raises:
-        ValueError: A key appears more than once, even inside extensions.
-    """
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("Duplicate JSON key")
-    return result
-
-
-def _invalid_number(token: str) -> None:
-    """Rejects nonstandard JSON numbers in the parser.
-
-    Args:
-        token: A bare NaN or infinity token.
-
-    Raises:
-        ValueError: Always, since these tokens are not JSON.
-    """
-    raise ValueError(f"Invalid JSON number {token}")
-
-
-def _array(value: Any) -> list:
-    """Validates a JSON array without coercing strings or objects.
-
-    Args:
-        value: Parsed input.
-
-    Returns:
-        The validated list.
-
-    Raises:
-        TypeError: The input is not an array.
-    """
-    if not isinstance(value, list):
-        raise TypeError("Expected a JSON array")
-    return value
-
-
-def _mapping(value: Any) -> _Record:
-    """Checks the container for a record or a map with arbitrary keys.
-
-    Args:
-        value: Parsed input.
-
-    Returns:
-        The validated object.
-
-    Raises:
-        TypeError: The input is not an object.
-    """
-    if not isinstance(value, dict):
-        raise TypeError("Expected a JSON object")
-    return value
-
-
 def _integer(value: Any) -> int:
     """Reads a signed decimal payload without changing Python's digit limit.
 
@@ -380,7 +338,7 @@ class _Reader:
             ValueError: An extension name is empty.
         """
         if "extensions" in record:
-            extensions = _mapping(record.pop("extensions"))
+            extensions = _json.record(record.pop("extensions"))
             if any(not namespace.strip() for namespace in extensions):
                 raise ValueError("Empty extension name")
             self._extensions = True
@@ -399,7 +357,7 @@ class _Reader:
         Raises:
             ValueError: A field is missing, unexpected, null or malformed.
         """
-        record = _mapping(raw)
+        record = _json.record(raw)
         self._take_extensions(record)
         keys = set(required.split())
         missing = keys - record.keys()
@@ -425,7 +383,7 @@ class _Reader:
         Raises:
             ValueError: The supplied kind and measurement disagree.
         """
-        if _mapping(raw).get("kind") == "unknown":
+        if _json.record(raw).get("kind") == "unknown":
             self._record(raw, "kind")
             return capture.InputCursor()
         item = self._record(raw, "kind position unit")
@@ -443,7 +401,7 @@ class _Reader:
         Raises:
             ValueError: The tag, fields or payload are invalid.
         """
-        kind = _mapping(raw).get("kind")
+        kind = _json.record(raw).get("kind")
         match kind:
             case "ref":
                 return snapshots.Reference(self._record(raw, "kind id")["id"])
@@ -474,19 +432,32 @@ class _Reader:
                     f"Invalid {self._language} value kind {kind!r}"
                 )
 
-    def _bindings(self, raw: Any) -> dict[str, snapshots.Value]:
+    def _bindings(
+        self, raw: Any
+    ) -> tuple[snapshots.Bindings, snapshots.Declarations]:
         """Reads named slots in their original order.
 
         Args:
             raw: Named value records.
 
         Returns:
-            Typed bindings ready for freezing.
+            Typed bindings and optional Java declarations.
 
         Raises:
             ValueError: A binding is malformed.
         """
-        return {key: self._value(item) for key, item in _mapping(raw).items()}
+        values = {}
+        declarations = {}
+        for key, item in _json.record(raw).items():
+            if self._language == "java" and "declaration" in _json.record(item):
+                info = self._record(
+                    item.pop("declaration"), "type_name", "final"
+                )
+                declarations[key] = java.Declaration(
+                    info["type_name"], info.get("final")
+                )
+            values[key] = self._value(item)
+        return values, declarations
 
     def _state(self, raw: Any) -> snapshots.ObjectState:
         """Reads a typed object state or an explicit placeholder.
@@ -499,20 +470,30 @@ class _Reader:
 
         Raises:
             ValueError: The object representation is invalid.
+            TypeError: A boxed payload is not a primitive.
         """
-        item = _mapping(raw)
+        item = _json.record(raw)
         name = item.get("type")
         if not isinstance(name, str) or not name:
             raise ValueError("Missing object type")
+        declarations = {}
         match item.get("kind"):
             case "object":
                 self._record(item, "type kind fields")
-                contents = self._bindings(item["fields"])
+                contents, declarations = self._bindings(item["fields"])
             case "array":
                 self._record(item, "type kind elements")
                 contents = tuple(
-                    self._value(v) for v in _array(item["elements"])
+                    self._value(v) for v in _json.array(item["elements"])
                 )
+            case "string" if self._language == "java":
+                self._record(item, "type kind value")
+                contents = java.String(item["value"])
+            case "box" if self._language == "java":
+                self._record(item, "type kind value")
+                contents = self._value(item["value"])
+                if not isinstance(contents, java.Primitive):
+                    raise TypeError("Expected a boxed Java primitive")
             case "integer" if self._language == "python" and name == "int":
                 self._record(item, "type kind value")
                 contents = python.Integer(_integer(item["value"]))
@@ -524,7 +505,7 @@ class _Reader:
                 contents = snapshots.Unavailable()
             case _:
                 raise ValueError(f"Invalid object state for {name}")
-        return snapshots.ObjectState(name, contents)
+        return snapshots.ObjectState(name, contents, declarations=declarations)
 
     def _step(self, raw: Any) -> snapshots.Snapshot:
         """Builds one snapshot without consulting another step.
@@ -543,28 +524,32 @@ class _Reader:
         )
         counts = self._record(item["visible_chunks"], "stdout stderr")
         threads = []
-        for thread in _array(item["threads"]):
+        for thread in _json.array(item["threads"]):
             self._record(thread, "id frames")
             frames = []
-            for frame in _array(thread["frames"]):
+            for frame in _json.array(thread["frames"]):
                 self._record(frame, "id method locals", "file line")
+                local, declarations = self._bindings(frame["locals"])
                 frames.append(
                     snapshots.Frame(
                         frame["id"],
                         frame["method"],
-                        self._bindings(frame["locals"]),
+                        local,
                         frame.get("file"),
                         frame.get("line"),
+                        declarations=declarations,
                     )
                 )
             threads.append(snapshots.Thread(thread["id"], tuple(frames)))
+        statics, declarations = self._bindings(item.get("statics", {}))
         return snapshots.Snapshot(
             tuple(threads),
             {
                 key: self._state(v)
-                for key, v in _mapping(item["objects"]).items()
+                for key, v in _json.record(item["objects"]).items()
             },
-            self._bindings(item.get("statics", {})),
+            statics,
+            declarations=declarations,
             input=self._cursor(item["input"]),
             stdout_chunks=counts["stdout"],
             stderr_chunks=counts["stderr"],
@@ -585,7 +570,7 @@ class _Reader:
         """
         item = self._record(raw, "chunks truncated")
         return capture.OutputStream(
-            tuple(_array(item["chunks"])), item["truncated"]
+            tuple(_json.array(item["chunks"])), item["truncated"]
         )
 
     def read(self, doc: _Record, original: bytes) -> snapshots.Trace:
@@ -613,7 +598,7 @@ class _Reader:
             raise UnsupportedTraceError(
                 f"Unsupported trace major {version['major']}"
             )
-        features = _array(doc.get("required_features"))
+        features = _json.array(doc.get("required_features"))
         if any(not isinstance(f, str) or not f for f in features):
             raise ValueError("Invalid required feature")
         if features:
@@ -630,11 +615,11 @@ class _Reader:
             doc["capture"], "completeness final_input", "stop_reason"
         )
         outcome = self._record(doc["guest_outcome"], "kind", "type")
-        provenance = _mapping(doc["provenance"])
+        provenance = _json.record(doc["provenance"])
         self._take_extensions(provenance)
         trace = snapshots.Trace(
             doc["language"],
-            tuple(self._step(step) for step in _array(doc["steps"])),
+            tuple(self._step(step) for step in _json.array(doc["steps"])),
             stdout=self._stream(streams["stdout"]),
             stderr=self._stream(streams["stderr"]),
             final_input=self._cursor(facts["final_input"]),
@@ -666,14 +651,24 @@ def loads(data: bytes | str) -> snapshots.Trace:
         ValueError: Invalid UTF-8, JSON, fields or trace relationships.
         TypeError: Input is neither bytes nor text.
     """
-    if not isinstance(data, (bytes, str)):
-        raise TypeError("Expected UTF-8 bytes or text")
-    original = data.encode() if isinstance(data, str) else data
-    doc = json.loads(
-        original.decode("utf-8"),
-        object_pairs_hook=_unique,
-        parse_constant=_invalid_number,
-    )
+    doc, original = _json.parse(data)
+    return _decode(doc, original)
+
+
+def _decode(doc: Any, original: bytes) -> snapshots.Trace:
+    """Checks the native header before decoding the observations.
+
+    Args:
+        doc: Parsed JSON document.
+        original: Exact bytes for retaining unfamiliar extensions.
+
+    Returns:
+        The validated native trace.
+
+    Raises:
+        UnknownFormatError: The native identifier is absent.
+        ValueError: The native document is invalid or unsupported.
+    """
     if not isinstance(doc, dict) or doc.get("format") != _FORMAT:
         raise UnknownFormatError("Expected a codevis.trace document")
     try:

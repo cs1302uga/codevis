@@ -5,7 +5,8 @@ import re
 from collections.abc import Mapping
 from typing import Literal, Protocol
 
-from codevis_core import capture, snapshots
+import codevis_core as core
+from codevis_core import capture
 
 _SIGNED_WIDTHS = {"byte": 8, "short": 16, "int": 32, "long": 64}
 
@@ -72,6 +73,78 @@ class Null:
             or self.type_name in ("boolean", "char", "float", "double", "void")
         ):
             raise ValueError("Expected a Java reference type")
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Declaration:
+    """Java facts about a binding, independent of the referenced object.
+
+    Attributes:
+        type_name: Declared type, which may differ from the runtime class.
+        final: Whether the binding is final, or None if unreported.
+    """
+
+    type_name: str
+    final: bool | None = None
+
+    def __post_init__(self) -> None:
+        """Checks that recorded modifiers have their literal meaning.
+
+        Raises:
+            ValueError: The type or final flag is malformed.
+        """
+        if not isinstance(self.type_name, str) or not self.type_name.strip():
+            raise ValueError("Expected a declared Java type")
+        if self.final is not None and type(self.final) is not bool:
+            raise ValueError("Expected a boolean final flag")
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class String:
+    """The text stored in a Java String object.
+
+    Attributes:
+        value: The recorded text, including any unpaired UTF-16 units.
+    """
+
+    value: str
+
+    def __post_init__(self) -> None:
+        """Checks the payload without interpreting escape sequences.
+
+        Raises:
+            TypeError: The payload is not text.
+        """
+        if not isinstance(self.value, str):
+            raise TypeError("Expected Java string text")
+
+
+def box_type(name: str) -> str:
+    """Looks up the primitive type inside a Java wrapper object.
+
+    Args:
+        name: Simple or java.lang-qualified wrapper type.
+
+    Returns:
+        The corresponding primitive name.
+
+    Raises:
+        ValueError: The type is not a primitive wrapper.
+    """
+    wrappers = {
+        "Boolean": "boolean",
+        "Byte": "byte",
+        "Short": "short",
+        "Integer": "int",
+        "Long": "long",
+        "Character": "char",
+        "Float": "float",
+        "Double": "double",
+    }
+    try:
+        return wrappers[name.removeprefix("java.lang.")]
+    except KeyError as error:
+        raise ValueError(f"Unknown Java wrapper {name!r}") from error
 
 
 type Slot = (
@@ -204,13 +277,13 @@ class AdaptedResult:
         guest_outcome: Guest evidence, or None if there was no guest.
     """
 
-    trace: snapshots.Trace | None
+    trace: core.Trace | None
     diagnostics: tuple[str, ...]
     label_quality: str | None
     guest_outcome: capture.GuestOutcome | None
 
 
-def _value(slot: Slot) -> snapshots.Value:
+def _value(slot: Slot) -> core.Value:
     """Translates one slot without following edges in the object graph.
 
     Args:
@@ -224,22 +297,22 @@ def _value(slot: Slot) -> snapshots.Value:
     """
     match slot:
         case ("ref", target):
-            return snapshots.Reference(target)
+            return core.Reference(target)
         case ("uncertain", handle):
-            return snapshots.UncertainReference(handle)
+            return core.UncertainReference(handle)
         case ("primitive", name, value):
             return Primitive(name, value)
         case ("null", name):
             return Null(name)
         case ("omitted", reason):
-            return snapshots.Omitted(reason)
+            return core.Omitted(reason)
         case ("unavailable",):
-            return snapshots.Unavailable()
+            return core.Unavailable()
         case _:
             raise ValueError("Invalid Java slot")
 
 
-def _fields(fields: Fields) -> snapshots.Bindings:
+def _fields(fields: Fields) -> Mapping[str, core.Value]:
     """Copies a set of bindings in producer order.
 
     Args:
@@ -251,7 +324,7 @@ def _fields(fields: Fields) -> snapshots.Bindings:
     return {name: _value(slot) for name, slot in fields.items()}
 
 
-def _state(state: State) -> snapshots.ObjectState:
+def _state(state: State) -> core.ObjectState:
     """Converts the recorded contents of a single Java object.
 
     Args:
@@ -265,18 +338,18 @@ def _state(state: State) -> snapshots.ObjectState:
     """
     match state:
         case ("fields", name, fields):
-            return snapshots.ObjectState(name, _fields(fields))
+            return core.ObjectState(name, _fields(fields))
         case ("array", name, elements):
-            return snapshots.ObjectState(name, tuple(map(_value, elements)))
+            return core.ObjectState(name, tuple(map(_value, elements)))
         case ("omitted", name, reason):
-            return snapshots.ObjectState(name, snapshots.Omitted(reason))
+            return core.ObjectState(name, core.Omitted(reason))
         case ("unavailable", name):
-            return snapshots.ObjectState(name, snapshots.Unavailable())
+            return core.ObjectState(name, core.Unavailable())
         case _:
             raise ValueError("Invalid Java object state")
 
 
-def _steps(source: Capture) -> tuple[snapshots.Snapshot, ...]:
+def _steps(source: Capture) -> tuple[core.Snapshot, ...]:
     """Adapts stable records, reusing unchanged state at the same ID.
 
     Args:
@@ -287,7 +360,7 @@ def _steps(source: Capture) -> tuple[snapshots.Snapshot, ...]:
     """
     result = []
     previous: Mapping[str, State] = {}
-    converted: dict[str, snapshots.ObjectState] = {}
+    converted: dict[str, core.ObjectState] = {}
     for step in source.steps:
         objects = step.objects
         converted = {
@@ -298,10 +371,10 @@ def _steps(source: Capture) -> tuple[snapshots.Snapshot, ...]:
         }
         previous = objects
         threads = tuple(
-            snapshots.Thread(
+            core.Thread(
                 thread,
                 tuple(
-                    snapshots.Frame(call, method, _fields(local), file, line)
+                    core.Frame(call, method, _fields(local), file, line)
                     for call, method, local, file, line in stack
                 ),
             )
@@ -310,7 +383,7 @@ def _steps(source: Capture) -> tuple[snapshots.Snapshot, ...]:
         kind, position, unit = step.input
         stdout, stderr = step.visible_chunks
         result.append(
-            snapshots.Snapshot(
+            core.Snapshot(
                 threads,
                 converted,
                 _fields(step.statics),
@@ -359,7 +432,7 @@ def adapt(result: Result) -> AdaptedResult:
         stdout, out_cut = source.stdout
         stderr, err_cut = source.stderr
         kind, position, unit = source.final_input
-        trace = snapshots.Trace(
+        trace = core.Trace(
             "java",
             _steps(source),
             stdout=capture.OutputStream(stdout, out_cut),

@@ -9,6 +9,7 @@
   - changed-files:
       - any-glob-to-any-file:
           - "tests/**"
+          - "legacy/cs1302-pycodevis/tests/fixtures/modern_*.json"
           - "packages/*/tests/**"  # Includes wheel tests and benchmarks.
           - "**/test_*.py"
 "area: ci":
