@@ -8,7 +8,11 @@ are planned for M2.
 
 ## Local setup
 
-Use Git, uv, Python 3.14, Node.js 24 or later, npm and ShellCheck.
+Use Git, uv 0.13.15, Python 3.14, Node.js 24 or later, npm and ShellCheck.
+Both CI jobs and local commands use the pin in [uv.toml](uv.toml).
+For a standalone uv installation, upgrade with
+`uv --no-config self update 0.13.15`. For a package-managed installation,
+use its package manager. Check which binaries your shell finds first.
 Run the commands below from the repository root. The hooks and CI use
 `uv run --no-project python` to select the Python 3.14 series from
 [.python-version](.python-version) before the M2 workspace exists.
@@ -19,8 +23,8 @@ directory and npm global bin directory are on PATH.
 uv python install 3.14
 uv run --no-project python --version
 uv tool install 'prek==0.5.10'
-uv tool install 'ruff==0.17.4'
-uv tool install 'ty==0.0.99'
+uv tool install 'ruff==0.17.7'
+uv tool install 'ty==1.4.0'
 npm install --global markdownlint-cli@0.50.0
 prek install --install-hooks
 prek run --all-files

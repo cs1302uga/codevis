@@ -38,6 +38,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@v7
         with:
+          version-file: uv.toml
           enable-cache: false
       - name: Check metadata and frozen bytes against the trusted base
         env:
@@ -62,13 +63,14 @@ jobs:
           node-version: 24
       - uses: astral-sh/setup-uv@v7
         with:
+          version-file: uv.toml
           enable-cache: false
       - name: Install contributor checks
         run: |
           npm install --global markdownlint-cli@0.50.0
           uv tool install 'prek==0.5.10'
-          uv tool install 'ruff==0.17.4'
-          uv tool install 'ty==0.0.99'
+          uv tool install 'ruff==0.17.7'
+          uv tool install 'ty==1.4.0'
           shellcheck --version
       - name: Check all tracked files
         run: prek run --all-files

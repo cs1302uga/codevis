@@ -15,6 +15,7 @@
           - ".python-version"
           - "ruff.toml"
           - "ty.toml"
+          - "uv.toml"
           - "release-please-config.json"
           - ".release-please-manifest.json"
           - "version.txt"

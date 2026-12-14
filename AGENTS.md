@@ -22,6 +22,8 @@ Install the [prerequisites](CONTRIBUTING.md#local-setup). Run these commands
 at the root. The build check compiles the Python automation. There is no
 package build or product test suite yet. Use Python 3.14. The uv commands
 and hooks read [.python-version](.python-version) at the repository root.
+Use the uv version in [uv.toml](uv.toml) and the Ruff and ty pins in
+the [setup guide](CONTRIBUTING.md#local-setup).
 
 ```sh
 prek install --install-hooks

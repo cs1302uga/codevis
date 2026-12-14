@@ -138,6 +138,11 @@ class ContributorChecks(unittest.TestCase):
         """Requires the same explicit tool versions in CI and local setup."""
         workflow = (ROOT / ".github/workflows/pr-lint.yml").read_text()
         guide = (ROOT / "CONTRIBUTING.md").read_text()
+        uv = tomllib.loads((ROOT / "uv.toml").read_text())
+        version = uv["required-version"].removeprefix("==")
+        self.assertRegex(uv["required-version"], r"^==\d+\.\d+\.\d+$")
+        self.assertIn(f"uv --no-config self update {version}", guide)
+        self.assertEqual(workflow.count("version-file: uv.toml"), 2)
         for tool in ("ty", "ruff", "prek"):
             pattern = rf"uv tool install '{tool}==(\d+\.\d+\.\d+)'"
             pins = re.findall(pattern, workflow)
