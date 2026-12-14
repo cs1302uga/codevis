@@ -1,0 +1,15 @@
+target-version = "py314"
+line-length = 80
+
+[format]
+# Markdown has its own checks and includes historical plan snapshots.
+exclude = ["*.md"]
+
+[lint]
+# Opt in to the specific preview checks for returns, yields and raises.
+preview = true
+explicit-preview-rules = true
+extend-select = ["D", "DOC201", "DOC402", "DOC501", "E501", "I", "N", "UP"]
+
+[lint.pydocstyle]
+convention = "google"
