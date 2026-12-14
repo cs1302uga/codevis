@@ -50,6 +50,34 @@ could not be observed. An omission shows its reason when recorded.
 Uncertain handles have no arrows. Heap-to-heap arrows run around the
 right edge, including references back to the same object.
 
+## Inspect an interrupted run
+
+When a deadline stops a capture, each saved step still shows a valid
+program state. Rendering skips the run by default. Check the decision
+before retrying with the same trace and explicit permission.
+
+```python
+from codevis_core import RenderDecision
+from codevis_renderer_memory_map import render
+
+result = render(trace, step=1)
+if result.decision is RenderDecision.NEEDS_PERMISSION:
+    result = render(trace, step=1, allow_incomplete=True)
+```
+
+The retry never runs the program. It also works for an uncaught exception
+even when the tracer captured the entire run. Permission cannot override
+a missing step or an unsupported language.
+
+Here the deadline expired after step 2. The warning applies to both
+images, including the earlier step. Between steps, `b` changes its target
+from box 12 to box 34. The SVG title includes the warning and its cause.
+
+| Step | Light | Dark |
+| --- | --- | --- |
+| 1 | ![Deadline, b points to 12](images/deadline-1-light.png) | ![Deadline, b points to 12 in dark mode](images/deadline-1-dark.png) |
+| 2 | ![Deadline, b points to 34](images/deadline-2-light.png) | ![Deadline, b points to 34 in dark mode](images/deadline-2-dark.png) |
+
 ## Results and limits
 
 - `rendered` includes an image. Review `limitations` for unknown capture
