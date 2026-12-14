@@ -1,0 +1,14 @@
+.agents/memory/*
+!.agents/memory/.gitkeep
+!.agents/licenses/
+!.agents/licenses/**
+
+.venv/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+.ty/
+build/
+dist/
+*.egg-info/
