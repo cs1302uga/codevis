@@ -93,10 +93,10 @@ test submits invalid examples from all four source paths to Prek.
 The core wheel runs the snapshot tests in `packages/core/tests/` with
 no other workspace distribution installed. Use constructed examples
 to test identity across mutations, missing observations and handle reuse.
-The tracer contains no engine or bundled Java libraries. Tracing, loading
-traces, drawing and JVM lifecycle checks begin as the corresponding
-operations arrive.
-Keep package publishing disabled.
+For [native trace files](docs/native-traces.md), check the reader against
+the hand-authored fixture and inspect writer output independently. Keep
+the fixture independent of the codec. The tracer contains no engine or
+bundled Java libraries. Keep package publishing disabled.
 
 ## One issue per short branch
 

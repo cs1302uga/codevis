@@ -1,0 +1,63 @@
+{
+  "format": "codevis.trace",
+  "version": {"major": 1, "minor": 0},
+  "required_features": [],
+  "language": "java",
+  "provenance": {"producer": "hand-authored-example", "version": "1"},
+  "streams": {
+    "stdout": {"chunks": ["A", "B"], "truncated": false},
+    "stderr": {"chunks": ["warning"], "truncated": true}
+  },
+  "steps": [
+    {
+      "input": {"kind": "exact", "unit": "byte", "position": 0},
+      "visible_chunks": {"stdout": 0, "stderr": 0},
+      "threads": [
+        {"id": "t1", "frames": [
+          {"id": "f1", "method": "Main.main", "file": "Main.java",
+           "line": 4, "locals": {}}
+        ]}
+      ],
+      "objects": {}
+    },
+    {
+      "input": {"kind": "exact", "unit": "byte", "position": 1},
+      "visible_chunks": {"stdout": 0, "stderr": 0},
+      "threads": [
+        {"id": "t1", "frames": [
+          {"id": "f1", "method": "Main.main", "file": "Main.java",
+           "line": 5, "locals": {"a": {"kind": "ref", "id": "o1"}}}
+        ]}
+      ],
+      "objects": {
+        "o1": {"type": "int[]", "kind": "array", "elements": [
+          {"kind": "primitive", "type": "int", "value": "10"}
+        ]}
+      }
+    },
+    {
+      "input": {"kind": "exact", "unit": "byte", "position": 2},
+      "visible_chunks": {"stdout": 1, "stderr": 0},
+      "threads": [
+        {"id": "t1", "frames": [
+          {"id": "f1", "method": "Main.main", "file": "Main.java",
+           "line": 6, "locals": {
+             "a": {"kind": "ref", "id": "o1"},
+             "b": {"kind": "ref", "id": "o1"},
+             "c": {"kind": "null", "type": "java.lang.Object"},
+             "d": {"kind": "unavailable"}
+           }}
+        ]}
+      ],
+      "objects": {
+        "o1": {"type": "int[]", "kind": "omitted", "reason": "capture_limit"}
+      }
+    }
+  ],
+  "capture": {
+    "completeness": "incomplete",
+    "stop_reason": "deadline",
+    "final_input": {"kind": "unknown"}
+  },
+  "guest_outcome": {"kind": "unknown"}
+}

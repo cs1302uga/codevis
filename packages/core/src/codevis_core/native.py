@@ -1,0 +1,698 @@
+"""Reads and writes native Codevis JSON without running guest code.
+
+Use loads and dumps for UTF-8 data, or load and save for filesystem paths.
+The decoder handles only native documents. A recognized document with
+unsupported features or invalid observations must never enter another reader.
+"""
+
+import dataclasses
+import decimal
+import hashlib
+import json
+import pathlib
+import re
+from collections.abc import Mapping
+from typing import Any
+
+from codevis_core import capture, java, python, snapshots
+
+_FORMAT = "codevis.trace"
+type _Record = dict[str, Any]
+
+
+class UnknownFormatError(ValueError):
+    """The document has no Codevis trace identifier."""
+
+
+class UnsupportedTraceError(ValueError):
+    """A native document requires unsupported semantics."""
+
+
+class UnsafeEditError(ValueError):
+    """Rewriting a trace could invalidate unfamiliar optional data."""
+
+
+def _cursor(cursor: capture.InputCursor) -> _Record:
+    """Encodes only observed input facts.
+
+    Args:
+        cursor: One step's measurement or the final one.
+
+    Returns:
+        A tagged measurement with a count and unit only when known.
+    """
+    if cursor.kind == "unknown":
+        return {"kind": "unknown"}
+    return {
+        "kind": cursor.kind,
+        "position": cursor.position,
+        "unit": cursor.unit,
+    }
+
+
+def _value(item: snapshots.Value, language: str) -> _Record:
+    """Encodes one guest value without converting floating-point bits.
+
+    Args:
+        item: A recorded slot.
+        language: Language of the recording.
+
+    Returns:
+        A tagged native value.
+
+    Raises:
+        ValueError: The value belongs to another language.
+    """
+    match item:
+        case snapshots.Reference(key):
+            return {"kind": "ref", "id": key}
+        case snapshots.UncertainReference(handle):
+            return {"kind": "uncertain_ref", "handle": handle}
+        case snapshots.Omitted(reason):
+            return (
+                {"kind": "omitted"}
+                if reason is None
+                else {"kind": "omitted", "reason": reason}
+            )
+        case snapshots.Unavailable():
+            return {"kind": "unavailable"}
+        case java.Null(name) if language == "java":
+            return {"kind": "null", "type": name}
+        case java.Primitive(name, payload) if language == "java":
+            return {
+                "kind": "primitive",
+                "type": name,
+                "value": str(payload) if type(payload) is int else payload,
+            }
+        case python.NoneValue() if language == "python":
+            return {"kind": "none"}
+        case _:
+            raise ValueError(f"Invalid value for {language}")
+
+
+def _bindings(slots: Mapping[str, snapshots.Value], language: str) -> _Record:
+    """Encodes fields or variables in observation order.
+
+    Args:
+        slots: The observed bindings.
+        language: Language of the recording.
+
+    Returns:
+        A JSON object with tagged slot values.
+
+    Raises:
+        ValueError: A value does not belong to this language.
+    """
+    return {key: _value(value, language) for key, value in slots.items()}
+
+
+def _state(state: snapshots.ObjectState, language: str) -> _Record:
+    """Encodes the local state of a single object.
+
+    Args:
+        state: Object contents or a placeholder.
+        language: Language of the recording.
+
+    Returns:
+        A record that retains the guest type even for missing state.
+
+    Raises:
+        ValueError: The contents are inconsistent with the recording.
+    """
+    contents = state.contents
+    record: _Record = {"type": state.type_name}
+    if isinstance(contents, Mapping):
+        record.update(kind="object", fields=_bindings(contents, language))
+    elif isinstance(contents, tuple):
+        record.update(
+            kind="array", elements=[_value(v, language) for v in contents]
+        )
+    elif isinstance(contents, python.Integer):
+        if language != "python" or state.type_name != "int":
+            raise ValueError("Expected a Python int object")
+        record.update(
+            kind="integer", value=str(decimal.Decimal(contents.value))
+        )
+    else:
+        record.update(_value(contents, language))
+    return record
+
+
+def _step(step: snapshots.Snapshot, language: str) -> _Record:
+    """Encodes one self-contained snapshot with separate stream boundaries.
+
+    Args:
+        step: One committed observation.
+        language: Language of the recording.
+
+    Returns:
+        A record whose references use the original IDs.
+
+    Raises:
+        ValueError: A value does not belong to the recorded language.
+    """
+    threads = []
+    for thread in step.threads:
+        frames = []
+        for frame in thread.frames:
+            entry: _Record = {
+                "id": frame.id,
+                "method": frame.method,
+                "locals": _bindings(frame.locals, language),
+            }
+            if frame.file is not None:
+                entry["file"] = frame.file
+            if frame.line is not None:
+                entry["line"] = frame.line
+            frames.append(entry)
+        threads.append({"id": thread.id, "frames": frames})
+    return {
+        "input": _cursor(step.input),
+        "visible_chunks": {
+            "stdout": step.stdout_chunks,
+            "stderr": step.stderr_chunks,
+        },
+        "threads": threads,
+        "statics": _bindings(step.statics, language),
+        "objects": {
+            key: _state(state, language) for key, state in step.objects.items()
+        },
+    }
+
+
+def _encode(trace: snapshots.Trace) -> bytes:
+    """Serializes the fields understood by this codec in version 1.0.
+
+    Args:
+        trace: Validated recording.
+
+    Returns:
+        The UTF-8 representation of the known observations.
+
+    Raises:
+        ValueError: The recording mixes incompatible language values.
+    """
+    if "extensions" in trace.provenance:
+        raise ValueError("The provenance key 'extensions' is reserved")
+    guest: _Record = {"kind": trace.guest_outcome.kind}
+    if trace.guest_outcome.exception_type is not None:
+        guest["type"] = trace.guest_outcome.exception_type
+    facts: _Record = {
+        "completeness": trace.completeness,
+        "final_input": _cursor(trace.final_input),
+    }
+    if trace.stop_reason is not None:
+        facts["stop_reason"] = trace.stop_reason
+    document = {
+        "format": _FORMAT,
+        "version": {"major": 1, "minor": 0},
+        "required_features": [],
+        "language": trace.language,
+        "provenance": dict(trace.provenance),
+        "streams": {
+            "stdout": dataclasses.asdict(trace.stdout),
+            "stderr": dataclasses.asdict(trace.stderr),
+        },
+        "steps": [_step(step, trace.language) for step in trace.steps],
+        "capture": facts,
+        "guest_outcome": guest,
+    }
+    return json.dumps(document, separators=(",", ":"), allow_nan=False).encode()
+
+
+def dumps(trace: snapshots.Trace, *, discard_extensions: bool = False) -> bytes:
+    """Encodes a trace, retaining compatible source data on unchanged resave.
+
+    Args:
+        trace: A constructed or loaded recording.
+        discard_extensions: Explicit permission to drop all opaque extensions
+            and write the known fields as version 1.0 after editing.
+
+    Returns:
+        A single UTF-8 JSON document.
+
+    Raises:
+        UnsafeEditError: Changed observations may invalidate opaque fields.
+        ValueError: The trace contains incompatible guest values.
+        TypeError: The discard flag is not a boolean.
+    """
+    if type(discard_extensions) is not bool:
+        raise TypeError("Expected boolean discard permission")
+    data = _encode(trace)
+    if trace._native_source is not None:
+        original, digest = trace._native_source
+        if hashlib.sha256(data).digest() == digest:
+            return original
+        if not discard_extensions:
+            raise UnsafeEditError(
+                "Editing this trace requires discarding optional data"
+            )
+    return data
+
+
+def save(
+    trace: snapshots.Trace,
+    path: str | pathlib.Path,
+    *,
+    discard_extensions: bool = False,
+) -> None:
+    """Writes a new native file after validating the entire recording.
+
+    Args:
+        trace: Recording to save.
+        path: New file to create. Existing files are never replaced.
+        discard_extensions: Permit losing all optional data on edit.
+
+    Raises:
+        FileExistsError: The path already exists.
+        OSError: The file could not be created or written.
+        ValueError: The trace is incompatible or an edit would lose data.
+        TypeError: The discard flag is not a boolean.
+    """
+    data = dumps(trace, discard_extensions=discard_extensions)
+    with pathlib.Path(path).open("xb") as output:
+        output.write(data)
+
+
+def _unique(pairs: list[tuple[str, Any]]) -> _Record:
+    """Checks every JSON object before converting its entries to a mapping.
+
+    Args:
+        pairs: Entries in source order.
+
+    Returns:
+        A dictionary retaining all entries.
+
+    Raises:
+        ValueError: A key appears more than once, even inside extensions.
+    """
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate JSON key")
+    return result
+
+
+def _invalid_number(token: str) -> None:
+    """Rejects nonstandard JSON numbers in the parser.
+
+    Args:
+        token: A bare NaN or infinity token.
+
+    Raises:
+        ValueError: Always, since these tokens are not JSON.
+    """
+    raise ValueError(f"Invalid JSON number {token}")
+
+
+def _array(value: Any) -> list:
+    """Validates a JSON array without coercing strings or objects.
+
+    Args:
+        value: Parsed input.
+
+    Returns:
+        The validated list.
+
+    Raises:
+        TypeError: The input is not an array.
+    """
+    if not isinstance(value, list):
+        raise TypeError("Expected a JSON array")
+    return value
+
+
+def _mapping(value: Any) -> _Record:
+    """Checks the container for a record or a map with arbitrary keys.
+
+    Args:
+        value: Parsed input.
+
+    Returns:
+        The validated object.
+
+    Raises:
+        TypeError: The input is not an object.
+    """
+    if not isinstance(value, dict):
+        raise TypeError("Expected a JSON object")
+    return value
+
+
+def _integer(value: Any) -> int:
+    """Reads a signed decimal payload without changing Python's digit limit.
+
+    Args:
+        value: An integer encoded as text.
+
+    Returns:
+        Its exact integer value.
+
+    Raises:
+        ValueError: The payload is not a decimal integer string.
+    """
+    if not isinstance(value, str) or not re.fullmatch(
+        r"-?(0|[1-9][0-9]*)", value
+    ):
+        raise ValueError("Expected a decimal integer string")
+    return int(decimal.Decimal(value))
+
+
+class _Reader:
+    """Validates known records and tracks opaque extensions for one document."""
+
+    def __init__(self, language: str) -> None:
+        """Sets the guest language and starts with no extensions seen.
+
+        Args:
+            language: Document's declared language.
+        """
+        self._language = language
+        self._extensions = False
+
+    def _take_extensions(self, record: _Record) -> None:
+        """Marks opaque data for retention outside the typed observations.
+
+        Args:
+            record: A schema record, never a guest binding or object table.
+
+        Raises:
+            TypeError: Extensions are not a JSON object.
+            ValueError: An extension name is empty.
+        """
+        if "extensions" in record:
+            extensions = _mapping(record.pop("extensions"))
+            if any(not namespace.strip() for namespace in extensions):
+                raise ValueError("Empty extension name")
+            self._extensions = True
+
+    def _record(self, raw: Any, required: str, optional: str = "") -> _Record:
+        """Validates a record before constructing its typed counterpart.
+
+        Args:
+            raw: Parsed record to consume.
+            required: Space-separated mandatory field names.
+            optional: Space-separated optional field names.
+
+        Returns:
+            The record's known fields.
+
+        Raises:
+            ValueError: A field is missing, unexpected, null or malformed.
+        """
+        record = _mapping(raw)
+        self._take_extensions(record)
+        keys = set(required.split())
+        missing = keys - record.keys()
+        extra = record.keys() - keys - set(optional.split())
+        if missing:
+            raise ValueError(f"Missing fields {sorted(missing)}")
+        if extra:
+            raise ValueError(f"Unexpected fields {sorted(extra)}")
+        for field, value in record.items():
+            if value is None:
+                raise ValueError(f"Unexpected null in {field}")
+        return record
+
+    def _cursor(self, raw: Any) -> capture.InputCursor:
+        """Reads a cursor without guessing missing measurements.
+
+        Args:
+            raw: A cursor record.
+
+        Returns:
+            The exact, bounded or unknown observation.
+
+        Raises:
+            ValueError: The supplied kind and measurement disagree.
+        """
+        if _mapping(raw).get("kind") == "unknown":
+            self._record(raw, "kind")
+            return capture.InputCursor()
+        item = self._record(raw, "kind position unit")
+        return capture.InputCursor(item["kind"], item["position"], item["unit"])
+
+    def _value(self, raw: Any) -> snapshots.Value:
+        """Reads one tagged value, enforcing guest-specific representations.
+
+        Args:
+            raw: A binding or array element.
+
+        Returns:
+            A typed value preserving reference and omission information.
+
+        Raises:
+            ValueError: The tag, fields or payload are invalid.
+        """
+        kind = _mapping(raw).get("kind")
+        match kind:
+            case "ref":
+                return snapshots.Reference(self._record(raw, "kind id")["id"])
+            case "uncertain_ref":
+                return snapshots.UncertainReference(
+                    self._record(raw, "kind handle")["handle"]
+                )
+            case "omitted":
+                return snapshots.Omitted(
+                    self._record(raw, "kind", "reason").get("reason")
+                )
+            case "unavailable":
+                self._record(raw, "kind")
+                return snapshots.Unavailable()
+            case "null" if self._language == "java":
+                return java.Null(self._record(raw, "kind type")["type"])
+            case "none" if self._language == "python":
+                self._record(raw, "kind")
+                return python.NoneValue()
+            case "primitive" if self._language == "java":
+                item = self._record(raw, "kind type value")
+                name, payload = item["type"], item["value"]
+                if name in ("byte", "short", "int", "long"):
+                    payload = _integer(payload)
+                return java.Primitive(name, payload)
+            case _:
+                raise ValueError(
+                    f"Invalid {self._language} value kind {kind!r}"
+                )
+
+    def _bindings(self, raw: Any) -> dict[str, snapshots.Value]:
+        """Reads named slots in their original order.
+
+        Args:
+            raw: Named value records.
+
+        Returns:
+            Typed bindings ready for freezing.
+
+        Raises:
+            ValueError: A binding is malformed.
+        """
+        return {key: self._value(item) for key, item in _mapping(raw).items()}
+
+    def _state(self, raw: Any) -> snapshots.ObjectState:
+        """Reads a typed object state or an explicit placeholder.
+
+        Args:
+            raw: A member of one snapshot's object table.
+
+        Returns:
+            The recorded contents for this step alone.
+
+        Raises:
+            ValueError: The object representation is invalid.
+        """
+        item = _mapping(raw)
+        name = item.get("type")
+        if not isinstance(name, str) or not name:
+            raise ValueError("Missing object type")
+        match item.get("kind"):
+            case "object":
+                self._record(item, "type kind fields")
+                contents = self._bindings(item["fields"])
+            case "array":
+                self._record(item, "type kind elements")
+                contents = tuple(
+                    self._value(v) for v in _array(item["elements"])
+                )
+            case "integer" if self._language == "python" and name == "int":
+                self._record(item, "type kind value")
+                contents = python.Integer(_integer(item["value"]))
+            case "omitted":
+                self._record(item, "type kind", "reason")
+                contents = snapshots.Omitted(item.get("reason"))
+            case "unavailable":
+                self._record(item, "type kind")
+                contents = snapshots.Unavailable()
+            case _:
+                raise ValueError(f"Invalid object state for {name}")
+        return snapshots.ObjectState(name, contents)
+
+    def _step(self, raw: Any) -> snapshots.Snapshot:
+        """Builds one snapshot without consulting another step.
+
+        Args:
+            raw: A step from the ordered steps array.
+
+        Returns:
+            An independently validated snapshot.
+
+        Raises:
+            ValueError: A step is malformed or contains a dangling reference.
+        """
+        item = self._record(
+            raw, "input visible_chunks threads objects", "statics"
+        )
+        counts = self._record(item["visible_chunks"], "stdout stderr")
+        threads = []
+        for thread in _array(item["threads"]):
+            self._record(thread, "id frames")
+            frames = []
+            for frame in _array(thread["frames"]):
+                self._record(frame, "id method locals", "file line")
+                frames.append(
+                    snapshots.Frame(
+                        frame["id"],
+                        frame["method"],
+                        self._bindings(frame["locals"]),
+                        frame.get("file"),
+                        frame.get("line"),
+                    )
+                )
+            threads.append(snapshots.Thread(thread["id"], tuple(frames)))
+        return snapshots.Snapshot(
+            tuple(threads),
+            {
+                key: self._state(v)
+                for key, v in _mapping(item["objects"]).items()
+            },
+            self._bindings(item.get("statics", {})),
+            input=self._cursor(item["input"]),
+            stdout_chunks=counts["stdout"],
+            stderr_chunks=counts["stderr"],
+        )
+
+    def _stream(self, raw: Any) -> capture.OutputStream:
+        """Reads one retained stream without combining it with another.
+
+        Args:
+            raw: The stream record.
+
+        Returns:
+            Chunks in capture order with the original truncation flag.
+
+        Raises:
+            ValueError: The stream structure is malformed.
+            TypeError: A chunk or truncation flag has the wrong type.
+        """
+        item = self._record(raw, "chunks truncated")
+        return capture.OutputStream(
+            tuple(_array(item["chunks"])), item["truncated"]
+        )
+
+    def read(self, doc: _Record, original: bytes) -> snapshots.Trace:
+        """Checks the version before interpreting any guest observations.
+
+        Args:
+            doc: Parsed native object.
+            original: Immutable input for lossless compatible resaves.
+
+        Returns:
+            The validated recording.
+
+        Raises:
+            UnsupportedTraceError: A major version or feature is unsupported.
+            ValueError: A record or cross-step relationship is invalid.
+            TypeError: A field has the wrong type.
+        """
+        version = self._record(doc.get("version"), "major minor")
+        if any(
+            type(version[k]) is not int or version[k] < 0
+            for k in ("major", "minor")
+        ):
+            raise ValueError("Invalid native trace version")
+        if version["major"] != 1:
+            raise UnsupportedTraceError(
+                f"Unsupported trace major {version['major']}"
+            )
+        features = _array(doc.get("required_features"))
+        if any(not isinstance(f, str) or not f for f in features):
+            raise ValueError("Invalid required feature")
+        if features:
+            raise UnsupportedTraceError(
+                f"Unsupported required features {features}"
+            )
+        self._record(
+            doc,
+            "format version required_features language provenance "
+            "streams steps capture guest_outcome",
+        )
+        streams = self._record(doc["streams"], "stdout stderr")
+        facts = self._record(
+            doc["capture"], "completeness final_input", "stop_reason"
+        )
+        outcome = self._record(doc["guest_outcome"], "kind", "type")
+        provenance = _mapping(doc["provenance"])
+        self._take_extensions(provenance)
+        trace = snapshots.Trace(
+            doc["language"],
+            tuple(self._step(step) for step in _array(doc["steps"])),
+            stdout=self._stream(streams["stdout"]),
+            stderr=self._stream(streams["stderr"]),
+            final_input=self._cursor(facts["final_input"]),
+            completeness=facts["completeness"],
+            stop_reason=facts.get("stop_reason"),
+            guest_outcome=capture.GuestOutcome(
+                outcome["kind"], outcome.get("type")
+            ),
+            provenance=provenance,
+        )
+        if self._extensions or version["minor"] > 0:
+            digest = hashlib.sha256(_encode(trace)).digest()
+            return dataclasses.replace(trace, _native_source=(original, digest))
+        return trace
+
+
+def loads(data: bytes | str) -> snapshots.Trace:
+    """Decodes a single UTF-8 native trace without format fallback.
+
+    Args:
+        data: JSON bytes or already decoded text.
+
+    Returns:
+        A validated trace independent of the original file.
+
+    Raises:
+        UnknownFormatError: No native format identifier was found.
+        UnsupportedTraceError: A required feature or major version is unknown.
+        ValueError: Invalid UTF-8, JSON, fields or trace relationships.
+        TypeError: Input is neither bytes nor text.
+    """
+    if not isinstance(data, (bytes, str)):
+        raise TypeError("Expected UTF-8 bytes or text")
+    original = data.encode() if isinstance(data, str) else data
+    doc = json.loads(
+        original.decode("utf-8"),
+        object_pairs_hook=_unique,
+        parse_constant=_invalid_number,
+    )
+    if not isinstance(doc, dict) or doc.get("format") != _FORMAT:
+        raise UnknownFormatError("Expected a codevis.trace document")
+    try:
+        return _Reader(doc.get("language")).read(doc, original)
+    except TypeError as error:
+        raise ValueError(f"Invalid native record: {error}") from error
+
+
+def load(path: str | pathlib.Path) -> snapshots.Trace:
+    """Reads a native trace from disk and closes the file.
+
+    Args:
+        path: File containing one UTF-8 Codevis trace.
+
+    Returns:
+        A validated, independently inspectable recording.
+
+    Raises:
+        OSError: The file could not be read.
+        ValueError: The file is unrecognized, unsupported or malformed.
+    """
+    return loads(pathlib.Path(path).read_bytes())

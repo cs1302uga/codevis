@@ -1,0 +1,90 @@
+# Native trace files
+
+The `codevis_core.native` preview reads and writes one UTF-8 JSON object.
+The [example file](../packages/core/tests/interrupted.json) records a
+deadline after three committed steps. Core needs neither Java nor a
+guest execution to inspect it. This format is still under review.
+
+| Operation | Result |
+| --- | --- |
+| `native.load(path)` | Read a file and return an immutable trace. |
+| `native.loads(data)` | Read UTF-8 bytes or decoded text. |
+| `native.dumps(trace)` | Return UTF-8 bytes. |
+| `native.save(trace, path)` | Validate the encoding and create a new file. |
+
+Saving to an existing path raises `FileExistsError`.
+
+## Header and observations
+
+A new file identifies itself with `"format": "codevis.trace"`,
+`"version": {"major": 1, "minor": 0}` and `"required_features": []`.
+The format version is independent of the package version. The `language`
+is `java` or `python`. The `provenance` object contains named text values
+from the original run. Use an empty object when none are known.
+
+The `steps` array contains only committed snapshots. Each step has
+`threads`, `objects`, `input` and `visible_chunks`. Optional `statics`
+hold qualified names. Threads carry an `id` and an ordered `frames`
+array, oldest call first. Each frame has an invocation `id`, `method`,
+`locals` and optional `file` and one-based `line`. Preserve the
+observation order of bindings.
+
+A `ref` carries a trace-wide string `id`. Look up its state in that step's
+`objects` table. A missing entry is an error. In the example, `o1` holds
+an array at step 2. At step 3 both aliases still identify `o1`, but its
+contents were omitted. Reading the earlier array would invent a value.
+
+| Value or state | Kind | Other fields |
+| --- | --- | --- |
+| Java primitive | `primitive` | `type`, `value` |
+| Java null | `null` | Declared reference `type` |
+| Python None | `none` | None |
+| Python integer object | `integer` | `type` of `int`, decimal `value` string |
+| Object | `object` | Guest `type` and named `fields` |
+| Array | `array` | Guest `type` and ordered `elements` |
+| Missing observation | `unavailable` | Guest `type` for object states |
+| Omission | `omitted` | Optional `reason`, guest `type` for object states |
+| Uncertain identity | `uncertain_ref` | Original `handle` |
+
+Java integers use decimal strings, booleans use JSON booleans and a
+char holds one UTF-16 code unit. Java float and double payloads use
+exactly 8 and 16 hexadecimal digits respectively, preserving signed zero
+and NaN payloads. Python names refer to integer objects by ID. Java null
+and Python None each have their own tagged record.
+
+## Where capture stopped
+
+Each of `streams.stdout` and `streams.stderr` stores ordered text `chunks`
+and a boolean `truncated`. Each step's `visible_chunks` gives the number of
+chunks visible on each stream. Counts cannot decrease or exceed the
+retained chunks. In the example, step 3 sees `A`. The whole trace includes
+the later `B` exactly once. The file implies no order between streams.
+
+Each step's `input` and `capture.final_input` are independent. The
+`exact` and `upper_bound` kinds require a nonnegative integer `position`
+and a `unit`. An `unknown` observation has neither field. Record
+`capture.completeness` and any `capture.stop_reason` independently
+of `guest_outcome`. The example's deadline leaves the guest outcome
+unknown. An independently observed uncaught exception can retain its
+exception `type` even after a capture failure.
+
+## Compatible files and edits
+
+Optional data belongs in a record's `extensions` object under a
+namespaced key such as `example.org/teaching`. Core keeps the original
+bytes for files with extensions or a newer compatible minor version.
+An unchanged resave retains the version and all scoped data.
+
+When editing a loaded trace, use `dataclasses.replace` on the original
+trace to retain its compatibility information. Constructing a fresh
+`Trace` starts a new document. An extension could refer to an old object
+ID, so the preview conservatively raises `native.UnsafeEditError` on
+changes to known fields of a retained document. Pass
+`discard_extensions=True` only to authorize dropping **all** optional
+extension data and writing the changed core observations as version 1.0.
+
+`native.UnknownFormatError` means the parsed document lacks the native
+identifier. `native.UnsupportedTraceError` means an unsupported major
+version or required feature. Invalid JSON, duplicate keys, malformed
+records and dangling references raise `ValueError`. A recognized native
+file must never fall through to a different reader.

@@ -21,3 +21,8 @@ class Integer:
         """
         if type(self.value) is not int:
             raise ValueError("Expected an integer payload")
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class NoneValue:
+    """An observed Python None, distinct from a missing observation."""
