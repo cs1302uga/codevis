@@ -20,7 +20,33 @@ jobs:
       issues: write
     steps:
       - uses: googleapis/release-please-action@v4
+        id: proposal
         with:
           target-branch: main
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+
+      - uses: actions/checkout@v6
+        if: steps.proposal.outputs.pr != ''
+      - uses: astral-sh/setup-uv@v7
+        if: steps.proposal.outputs.pr != ''
+        with:
+          version-file: uv.toml
+          enable-cache: false
+      - name: Synchronize the proposed release
+        if: steps.proposal.outputs.pr != ''
+        run: |
+          branch=release-please--branches--main
+          git fetch --depth=1 origin "refs/heads/$branch"
+          # Only accept Release Please's three generated files on this base.
+          git diff --quiet HEAD FETCH_HEAD -- . ':!CHANGELOG.md' \
+            ':!version.txt' ':!.release-please-manifest.json'
+          git switch --detach FETCH_HEAD
+          uv run --no-project python .github/scripts/release_versions.py --write
+          uv run --no-project python .github/scripts/release_versions.py
+          git add -- pyproject.toml packages/*/pyproject.toml uv.lock
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'chore(release): synchronize package versions and lock'
+          git push origin "HEAD:refs/heads/$branch"

@@ -181,8 +181,33 @@ before resuming. Preserve intervening work and reconcile discrepancies.
 Keep the repository variable `CODEVIS_RELEASES_ENABLED` unset until the
 release workflow is authorized. The initial `0.0.0` in version.txt and
 the Release Please manifest is a bootstrap value, not a published release.
-At M2, configure and verify coordinated version updates for all four
-package files and the uv lockfile before enabling releases.
+The first changelog starts after the import merge. Release Please proposes
+the changelog, manifest and version file on a single branch. The release
+job checks that only those files differ from its main revision, updates
+all four projects and the lockfile, and pushes a follow-up commit to the
+proposal branch. If the branch changes during the job, inspect it before
+retrying. Never force the update.
+
+Run the read-only check from the workspace root on any branch.
+
+```sh
+uv run --no-project python .github/scripts/release_versions.py
+```
+
+To reproduce the update locally on a disposable copy of a release
+proposal, first confirm that the manifest and version file agree on
+a stable `major.minor.patch` version. Then run both commands.
+
+```sh
+uv run --no-project python .github/scripts/release_versions.py --write
+uv run --no-project python .github/scripts/release_versions.py
+```
+
+Review all four version fields and the four internal dependency ranges.
+Each consumer accepts its own patch or a newer patch in the same minor
+release. For example, 0.1.2 requires `>=0.1.2,<0.2.0`. The renderer
+constrains core even when installed alone. Check ranges separately from
+`uv lock --check` because workspace resolution can hide stale bounds.
 
 Before enabling releases, configure required reviewers on the
 `codevis-release-review` environment and prevent self-review. Keep it
