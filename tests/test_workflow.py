@@ -1,0 +1,166 @@
+"""Run automation checks offline without modifying the contributor checkout."""
+
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / ".github/scripts"
+
+
+class ContributorChecks(unittest.TestCase):
+    """Exercises contributor tools against disposable inputs.
+
+    Attributes:
+        work: Temporary directory for the current test.
+    """
+
+    def setUp(self) -> None:
+        """Creates a fresh directory and schedules cleanup after the test."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.work = pathlib.Path(temp.name)
+
+    def test_registry_detects_unlogged_and_missing_license(self) -> None:
+        """Requires a registry entry and a license for an external asset."""
+
+        def audit() -> subprocess.CompletedProcess[str]:
+            """Runs the audit on the current temporary registry.
+
+            Returns:
+                The audit process result, including its diagnostics.
+            """
+            return subprocess.run(
+                [sys.executable, str(SCRIPTS / "check_assets.py")],
+                cwd=self.work,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+
+        agents = self.work / ".agents"
+        (agents / "licenses").mkdir(parents=True)
+        registry = agents / "licenses/ATTRIBUTIONS.md"
+        lines = (
+            (ROOT / ".agents/licenses/ATTRIBUTIONS.md").read_text().splitlines()
+        )
+        header = [line for line in lines if line.startswith("|")][:2]
+        registry.write_text("\n".join(header) + "\n")
+        (agents / "example.md").write_text("example")
+        self.assertIn("Unregistered", audit().stderr)
+        with registry.open("a") as file:
+            file.write(
+                "| example | .agents/example.md | https://example.org/source "
+                "v1 | A | MIT | .agents/licenses/example.LICENSE | None |\n"
+            )
+        self.assertIn(".LICENSE", audit().stderr)
+        (agents / "licenses/example.LICENSE").write_text("test fixture")
+        self.assertEqual(audit().returncode, 0)
+
+    def test_label_preview(self) -> None:
+        """Checks that the label preview only deletes defaults on request."""
+        script = SCRIPTS / "setup-labels.sh"
+
+        def preview(*args: str) -> str:
+            """Previews label operations without contacting GitHub.
+
+            Args:
+                *args: Additional options for the label setup script.
+
+            Returns:
+                The commands the script would execute.
+
+            Raises:
+                subprocess.CalledProcessError: The preview fails.
+            """
+            return subprocess.check_output(
+                [str(script), "--dry-run", *args], text=True
+            )
+
+        plan = preview()
+        self.assertEqual(plan.count("gh label create "), 27)
+        self.assertNotIn("gh label delete", plan)
+        self.assertIn("gh label delete bug", preview("--prune-defaults"))
+
+    def test_label_updates_and_pruning(self) -> None:
+        """Checks fork targeting and preservation of custom labels."""
+        fake = self.work / "gh"
+        fake.write_text(
+            "#!/bin/sh\n"
+            'printf "%s\\n" "$*" >> calls\n'
+            'if [ "$2" = list ]; then\n'
+            '  printf "bug\\ngood first issue\\ncustom\\n"\n'
+            "fi\n"
+        )
+        fake.chmod(0o755)
+        subprocess.run(
+            [
+                str(SCRIPTS / "setup-labels.sh"),
+                "--repo",
+                "example/fork",
+                "--prune-defaults",
+            ],
+            cwd=self.work,
+            env={
+                **os.environ,
+                "PATH": f"{self.work}{os.pathsep}{os.environ['PATH']}",
+            },
+            check=True,
+        )
+        calls = (self.work / "calls").read_text().splitlines()
+        creates = [line for line in calls if line.startswith("label create ")]
+        self.assertEqual(len(set(creates)), 27)
+        self.assertTrue(
+            all("--repo example/fork --force" in line for line in creates)
+        )
+        self.assertEqual(
+            [line for line in calls if line.startswith("label delete ")],
+            ["label delete bug --repo example/fork --yes"],
+        )
+
+    def test_python_targets(self) -> None:
+        """Keeps Ruff and ty aligned with the repository's Python series."""
+        version = (ROOT / ".python-version").read_text().strip()
+        ruff = tomllib.loads((ROOT / "ruff.toml").read_text())
+        ty = tomllib.loads((ROOT / "ty.toml").read_text())
+        self.assertEqual(
+            ruff["target-version"], "py" + version.replace(".", "")
+        )
+        self.assertEqual(ty["environment"]["python-version"], version)
+
+    def test_tool_pins(self) -> None:
+        """Requires the same explicit tool versions in CI and local setup."""
+        workflow = (ROOT / ".github/workflows/pr-lint.yml").read_text()
+        guide = (ROOT / "CONTRIBUTING.md").read_text()
+        for tool in ("ty", "ruff", "prek"):
+            pattern = rf"uv tool install '{tool}==(\d+\.\d+\.\d+)'"
+            pins = re.findall(pattern, workflow)
+            self.assertEqual(len(pins), 1, tool)
+            self.assertEqual(re.findall(pattern, guide), pins, tool)
+
+    def test_import_and_release_baseline(self) -> None:
+        """Checks the shared instruction pointer and release version files."""
+        self.assertEqual((ROOT / "CLAUDE.md").read_text().strip(), "@AGENTS.md")
+        manifest = json.loads(
+            (ROOT / ".release-please-manifest.json").read_text()
+        )
+        self.assertEqual(
+            manifest["."], (ROOT / "version.txt").read_text().strip()
+        )
+        projects = [
+            ROOT / "pyproject.toml",
+            ROOT / "packages/core/pyproject.toml",
+            ROOT / "packages/tracer-java/pyproject.toml",
+            ROOT / "packages/renderer-memory-map/pyproject.toml",
+        ]
+        if any(project.exists() for project in projects):
+            for project in projects:
+                with self.subTest(project=project):
+                    metadata = tomllib.loads(project.read_text())["project"]
+                    self.assertEqual(metadata["version"], manifest["."])

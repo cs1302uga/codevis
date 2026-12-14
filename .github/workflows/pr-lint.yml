@@ -1,0 +1,103 @@
+name: PR lint
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: pr-lint-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  metadata:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: amannn/action-semantic-pull-request@v6
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          types: |
+            feat
+            fix
+            chore
+            docs
+            refactor
+            ci
+            build
+            perf
+            test
+            style
+            revert
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      - name: Check metadata and frozen bytes against the trusted base
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          for script in check_policy.py check_frozen.py; do
+            git show "$BASE_SHA:.github/scripts/$script" > "$RUNNER_TEMP/$script"
+          done
+          uv run --no-config --no-project --python 3.14 python -I "$RUNNER_TEMP/check_policy.py" pr
+          uv run --no-config --no-project --python 3.14 python -I "$RUNNER_TEMP/check_frozen.py" --base "$BASE_SHA"
+
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      - name: Install contributor checks
+        run: |
+          npm install --global markdownlint-cli@0.50.0
+          uv tool install 'prek==0.5.10'
+          uv tool install 'ruff==0.17.4'
+          uv tool install 'ty==0.0.99'
+          shellcheck --version
+      - name: Check all tracked files
+        run: prek run --all-files
+      - name: Test repository automation
+        run: |
+          uv run --no-project python -m compileall -q .github/scripts tests
+          uv run --no-project python - <<'PY'
+          import unittest
+
+          suite = unittest.defaultTestLoader.discover("tests")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.testsRun or result.skipped or not result.wasSuccessful():
+              raise SystemExit("Required checks must run and pass without skips")
+          PY
+      - name: Require a complete locked workspace for release candidates
+        if: github.head_ref == 'release-please--branches--main' || hashFiles('pyproject.toml', 'uv.lock') != ''
+        run: |
+          test -f pyproject.toml
+          test -f uv.lock
+          uv lock --check
+
+  release-review:
+    if: github.head_ref == 'release-please--branches--main'
+    needs: [metadata, verify]
+    runs-on: ubuntu-latest
+    permissions: {}
+    environment: codevis-release-review
+    steps:
+      - name: Record the candidate covered by the environment review
+        env:
+          CANDIDATE: ${{ github.event.pull_request.head.sha }}
+        run: echo "Reviewed release candidate $CANDIDATE" >> "$GITHUB_STEP_SUMMARY"

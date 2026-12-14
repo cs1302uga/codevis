@@ -36,6 +36,8 @@ Prek checks tracked files and may fix whitespace. Inspect the diff.
 Verify the exact staged tree in a disposable checkout before bootstrap.
 Keep historical documents byte-identical. Run the frozen file check
 with `uv run --no-project python .github/scripts/check_frozen.py`.
+CI also checks candidate bytes against the base revision's approved
+digests. For releases, follow the [review process](CONTRIBUTING.md#release-process).
 Follow the [Python rules](.agents/rules/python.md) for Google style and
 full docstrings. Run `ruff check .` and `ruff format --check .` for quick
 feedback. Prek also checks private helpers and complete parameter lists.

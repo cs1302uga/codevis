@@ -1,0 +1,154 @@
+# Contributing to Codevis
+
+Read [AGENTS.md](AGENTS.md) first. Use the [glossary](docs/GLOSSARY.md)
+for Codevis terminology. Humans and coding agents use the same
+[Git rules and labels](.agents/rules/git.md). The current checkout contains
+architecture decisions and contributor automation. The four distributions
+are planned for M2.
+
+## Local setup
+
+Use Git, uv, Python 3.14, Node.js 24 or later, npm and ShellCheck.
+Run the commands below from the repository root. The hooks and CI use
+`uv run --no-project python` to select the Python 3.14 series from
+[.python-version](.python-version) before the M2 workspace exists.
+Install the command-line tools if they are missing. Ensure the uv tool bin
+directory and npm global bin directory are on PATH.
+
+```sh
+uv python install 3.14
+uv run --no-project python --version
+uv tool install 'prek==0.5.10'
+uv tool install 'ruff==0.17.4'
+uv tool install 'ty==0.0.99'
+npm install --global markdownlint-cli@0.50.0
+prek install --install-hooks
+prek run --all-files
+```
+
+Use the pinned tools above. Tests compare the local and CI pins.
+Use the same Ruff version as CI because the docstring checks include
+preview rules. Follow the [Python rules](.agents/rules/python.md) for
+Google style and full docstrings. Prek runs Ruff and checks every Python
+definition, including private and nested helpers. Review the documented
+behavior against the tests, including exceptions from called functions.
+
+Installation prepares the pre-commit and commit-msg hooks. Run it once
+per clone and again after changing hook stages. Check the diff after
+whitespace fixes and stage only the intended edits. Run the build, tests
+and registry audit in [AGENTS.md](AGENTS.md#setup-and-checks). For changes
+to GitHub workflows, run the following command with actionlint installed.
+
+```sh
+actionlint .github/workflows/*.yml
+```
+
+The current build compiles the repository scripts and tests. CI rejects
+empty suites, skips and failures. A required outcome needs a conclusive
+pass on the candidate revision. There is no distribution to publish yet.
+
+## One issue per short branch
+
+1. Open a bug or feature issue. For maintenance, describe the desired
+   workflow change in the feature form. Maintainers assign priority and
+   remove the triage label once they choose a next step.
+2. Branch from current main. For issue 42, a docs change could use
+   `chore/42-trace-guide`. Make atomic commits such as
+   `docs(core): explain trace identity`. Rebase your unpublished branch
+   before review. Keep main releasable.
+3. Open a PR using the template. Put `Closes #42` on its own line outside
+   fenced examples. Report
+   checks, gaps and any required human review. Update AGENTS.md,
+   .github/labeler.yml and CONTRIBUTING.md for layout or workflow changes.
+4. Review the merged result and resolve failing checks. Squash with the
+   approved Conventional Commit title, inspect the final message and
+   delete the branch after merge. Never include agent signatures.
+   Preserve upstream notices and use the
+   [attribution skill](.agents/skills/manage-attributions/SKILL.md).
+
+## Maintainer setup
+
+Check that the GitHub remote supports this checkout's Git object format
+before migration. Have a named maintainer verify a clean checkout of the
+exact initial tree, including the asset registry and both policy scripts.
+Bootstrap the reviewed files on main before relying on base-branch
+workflows. Require pull requests, current reviews and the PR lint jobs
+`metadata`, `verify` and `release-review` on main. Dismiss stale approvals.
+Use squash merges with the PR title. Restrict bypass and direct pushes.
+
+Use an authenticated GitHub CLI account with permission to manage labels.
+The default target is `cs1302uga/codevis`. Preview the commands offline.
+The next command creates missing labels and updates managed labels in place.
+
+```sh
+.github/scripts/setup-labels.sh --dry-run
+.github/scripts/setup-labels.sh
+```
+
+Use `--repo OWNER/REPO` for a fork. Only use `--prune-defaults` after
+checking its dry run. It deletes the listed GitHub starter labels and
+removes their assignments. Custom labels and `good first issue` remain.
+Install labels before opening issues or enabling automatic labeling.
+
+PR lint runs the base revision's message and frozen-document checks
+against the candidate. It tests proposed
+changes with read-only permissions. Labeling runs
+on the base branch without checking out PR code. Verify issue forms,
+welcome comments, size changes and fork PRs in GitHub after setup.
+Use [the reviewer instructions](.agents/personas/code-reviewer.md)
+for the checks that need judgment.
+
+## History import
+
+Rehearse with disposable histories first. Record the authorized maintainer,
+expected tips and protection settings. Verify the independent inventories,
+restored bundles, full ID mappings and all moved files. Keep historical
+messages intact. Check every newly authored commit, including the path
+moves and merge. Never add a branch-name bypass to the ordinary PR checks.
+
+Prek omits the exact historical paths in its configuration from formatting
+and checks their staged blobs against the approved SHA-256 digests in
+[the frozen file checker](.github/scripts/check_frozen.py). These paths
+may be absent before import. After import, deletion or replacement fails.
+Review new digests against their sources before adding the corresponding
+documents. Keep active documentation and new migration records under lint.
+
+Verify a clean checkout of the reviewed merge. Only the named maintainer
+may use the separately authorized one-time exception to land that merge
+with its parents intact. Restore normal protections immediately and record
+the result. Verify the destination tip, both source ancestors, mapped notes
+and side refs. Confirm a nonconforming ordinary PR is blocked. Record the
+merge as the first changelog cutoff before enabling releases.
+
+In each source, update only from the expected cutoff, verifying known refs
+in the same local transaction. Compare the full inventories again to catch
+new refs. On interruption verify the mappings and any completed update
+before resuming. Preserve intervening work and reconcile discrepancies.
+
+## Release process
+
+Keep the repository variable `CODEVIS_RELEASES_ENABLED` unset until the
+release workflow is authorized. The initial `0.0.0` in version.txt and
+the Release Please manifest is a bootstrap value, not a published release.
+At M2, configure and verify coordinated version updates for all four
+package files and the uv lockfile before enabling releases.
+
+Before enabling releases, configure required reviewers on the
+`codevis-release-review` environment and prevent self-review. Keep it
+free of secrets. The workflow alone cannot configure those protections.
+After M7, allow GitHub Actions to create pull requests in repository
+settings and set the variable to `true` when authorized. Run Coordinated
+release on main or push a reviewed merge. Release Please maintains a
+version and changelog PR. If GitHub's default token suppresses PR checks,
+have a maintainer close and reopen the release PR to trigger them.
+Only a PR from `github-actions[bot]` on this repository's
+`release-please--branches--main` branch into `main` can skip branch and
+issue-link checks. Verify the generated body and commit messages too.
+
+The release PR needs the four coordinated project versions and a current
+lockfile. For the exact head revision, verify the M8 matrix, archive
+contents, artifact digests and publication authorization before approving
+the environment job. A changed candidate needs new evidence and approval.
+The job records the revision and skips ordinary PRs. Merge triggers the GitHub
+Release and tag. The workflow does not upload Python packages. Clear the
+variable to pause release automation.
