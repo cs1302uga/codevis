@@ -3,7 +3,6 @@
 import json
 import os
 import pathlib
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,17 +21,40 @@ _PROJECTS = (
 
 
 class ReleaseVersions(unittest.TestCase):
-    """Checks release inputs against the declared consumer relationships."""
+    """Checks release inputs against the declared consumer relationships.
+
+    Attributes:
+        root: Disposable workspace with only local dependencies.
+    """
 
     def setUp(self) -> None:
-        """Copies just the metadata into an isolated workspace."""
+        """Creates a four-project fixture that needs no registry metadata."""
         self.root = pathlib.Path(
             self.enterContext(tempfile.TemporaryDirectory())
         )
-        for name in (*_PROJECTS, "uv.lock", "uv.toml", ".python-version"):
+        for name in _PROJECTS:
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(_ROOT / name, target)
+            source = tomllib.loads((_ROOT / name).read_text())
+            project = source["project"]
+            deps = [
+                dep
+                for dep in project["dependencies"]
+                if dep.startswith("codevis")
+            ]
+            text = (
+                f'[project]\nname = "{project["name"]}"\n'
+                f'version = "{project["version"]}"\n'
+                'requires-python = ">=3.14"\n'
+                f"dependencies = {json.dumps(deps)}\n"
+            )
+            if name == "pyproject.toml":
+                text += '[tool.uv.workspace]\nmembers = ["packages/*"]\n'
+            if deps:
+                text += "[tool.uv.sources]\n"
+                for dep in deps:
+                    text += dep.split(">=")[0] + " = { workspace = true }\n"
+            target.write_text(text, encoding="utf-8")
 
     def _propose(self, version: str) -> None:
         """Writes the two version inputs supplied by Release Please.
@@ -58,7 +80,12 @@ class ReleaseVersions(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, "-I", _SCRIPT, *args],
             cwd=self.root,
-            env={**os.environ, "UV_OFFLINE": "1"},
+            env={
+                **os.environ,
+                "UV_OFFLINE": "1",
+                "UV_CACHE_DIR": str(self.root / "empty-cache"),
+                "UV_PYTHON": sys.executable,
+            },
             capture_output=True,
             text=True,
             check=False,
