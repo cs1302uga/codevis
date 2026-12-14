@@ -5,8 +5,8 @@ Use the same review and verification standards for every contribution.
 
 ## Project and directory map
 
-Codevis will trace programs and render memory maps. The installation
-preview supports CLI help and version reporting. Start with the
+Codevis reads saved Java traces and draws [memory maps](docs/memory-maps.md)
+in Python. The CLI preview supports help and version reporting. Start with the
 [glossary](docs/GLOSSARY.md) and
 [decisions](docs/adr/). The working plan in `docs/plan.md` may be local.
 
@@ -24,6 +24,9 @@ preview supports CLI help and version reporting. Start with the
   runs them without the other packages or Java. Keep the
   [Java result examples](docs/java-results.md) independent of core.
   Run the paired benchmark separately from the functional tests.
+  Keep drawing tests in `packages/renderer-memory-map/tests/`. Run them
+  with the isolated renderer wheel and core, without Java or the tracer.
+  Use synthetic images in `docs/images/` for public examples.
   Test [modern Java import](docs/modern-java.md) against the frozen JSON
   fixtures without importing or executing the archived package.
 
@@ -44,6 +47,8 @@ uv build --all-packages
 uv run --locked python -m compileall -q .github/scripts tests src packages
 uv run --locked python -m unittest discover -s tests -v
 uv run --locked python -m unittest discover -s packages/core/tests -v
+uv run --locked python -m unittest discover -v \
+  -s packages/renderer-memory-map/tests
 uv run --locked python .github/scripts/check_wheels.py
 uv run --locked ruff check .
 uv run --locked ruff format --check .

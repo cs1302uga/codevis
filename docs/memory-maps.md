@@ -1,0 +1,71 @@
+# Draw a Java memory map
+
+Install `codevis-renderer-memory-map` to draw a recorded step in Python.
+It uses core to load [native files](native-traces.md) and
+[modern Java JSON](modern-java.md). No tracer, JPype or JDK is required.
+Rendering never runs the program.
+
+From the repository root, try the last step of the archived person example.
+It shows two references to the same string, one from a local variable and
+one from a field on the person.
+
+```python
+from pathlib import Path
+
+import codevis_core as core
+from codevis_renderer_memory_map import render
+
+path = Path("legacy/cs1302-pycodevis/tests/fixtures/modern_person_087ff44.json")
+trace = core.load(path)
+result = render(trace, step=7, theme="light")
+if result.image is None:
+    raise RuntimeError(result.reason)
+for limitation in result.limitations:
+    print(limitation)
+result.image.save("person.svg")
+result.image.save("person.png")
+```
+
+Pass `path` directly to `render` for a single view. For several steps,
+load the trace once. Steps start at 1. The defaults are the first step
+and the light theme. Use `theme="dark"` for the dark palette.
+Display the image in a notebook or use `image.svg` for standalone text
+and `image.to_png()` for PNG bytes. Saving requires a new file.
+
+## Reading the arrows
+
+These [synthetic examples](../packages/renderer-memory-map/tests/test_render.py)
+keep both boxes in the heap. Both contain 21. The number after `#` identifies
+the object. Follow the arrows to decide which variables would observe
+a change to the first box.
+
+| State | Light | Dark |
+| --- | --- | --- |
+| `a` and `b` share box 12 | ![b points to 12](images/boxes-shared-light.png) | ![b points to 12 in dark mode](images/boxes-shared-dark.png) |
+| Only `b` changes target | ![b points to 34](images/boxes-distinct-light.png) | ![b points to 34 in dark mode](images/boxes-distinct-dark.png) |
+| Same arrows as the first row, but `next` was unavailable | ![next is unavailable](images/boxes-missing-light.png) | ![next is unavailable in dark mode](images/boxes-missing-dark.png) |
+
+A recorded `null` means the reference has no target. An unavailable value
+could not be observed. An omission shows its reason when recorded.
+Uncertain handles have no arrows. Heap-to-heap arrows run around the
+right edge, including references back to the same object.
+
+## Results and limits
+
+- `rendered` includes an image. Review `limitations` for unknown capture
+  completeness in older files.
+- `skipped` includes a reason and core's decision. An empty trace or an
+  unsupported language cannot be drawn. For a known incomplete run,
+  `allow_incomplete=True` permits an image marked with the known cause.
+  See the [rendering decision](adr/0002-rendering-eligibility-and-recovery.md).
+- `failed` reports a drawing problem such as an oversized diagram. Each
+  side is limited to 16,384 pixels and the total to 32 million pixels.
+  The renderer keeps the caller's trace intact.
+- Invalid inputs and export errors raise exceptions. A failed save leaves
+  the image available for another export.
+
+Both formats use Recursive 1.085 from the archived visualization project.
+The renderer includes the [font license](../packages/renderer-memory-map/src/codevis_renderer_memory_map/assets/LICENSE-OFL.txt)
+with the font and embeds both in standalone SVG. PNG export uses the same
+font with system font loading disabled. Labels escape non-ASCII characters
+and control characters so a missing glyph cannot hide the recorded value.

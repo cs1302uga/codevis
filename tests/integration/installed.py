@@ -34,6 +34,8 @@ class InstalledWheel(unittest.TestCase):
             for dist in importlib.metadata.distributions()
         }
         dependencies = {"jpype1", "packaging"} if _JAVA in expected else set()
+        if _RENDERER in expected:
+            dependencies.update({"pillow", "resvg_py"})
         self.assertEqual(installed, expected | dependencies)
         for module in _IMPORTS:
             with self.subTest(module=module):
@@ -85,11 +87,12 @@ class InstalledWheel(unittest.TestCase):
 if __name__ == "__main__":
     loader = unittest.defaultTestLoader
     suite = loader.loadTestsFromTestCase(InstalledWheel)
-    if sys.argv[1] == _CORE:
+    package = {_CORE: "core", _RENDERER: "renderer-memory-map"}.get(sys.argv[1])
+    if package:
         root = pathlib.Path(__file__).resolve().parents[2]
-        tests = loader.discover(str(root / "packages/core/tests"))
+        tests = loader.discover(str(root / "packages" / package / "tests"))
         if not tests.countTestCases():
-            sys.exit("Missing core wheel tests")
+            sys.exit(f"Missing {package} wheel tests")
         suite.addTests(tests)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     if result.skipped or not result.wasSuccessful():
