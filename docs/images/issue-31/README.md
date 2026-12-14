@@ -31,3 +31,11 @@ identifier's baseline when space permits. At the narrowest width the
 length wraps inside that header. The three new screenshots show the
 shopping list and the first alias step on a phone, plus the final alias
 step on desktop. All reference routes match revision 2.
+
+## Revision 4
+
+The three phone screenshots show the same step of the alias exercise with
+a dashed divider, outer brackets or shaded regions. The desktop screenshot
+shows the dashed divider beside the shopping list. The divider leaves
+space for references to pass through. All three designs retain revision 3
+object headers and arrow paths. This comparison is pending review.
