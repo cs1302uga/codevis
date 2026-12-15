@@ -192,7 +192,8 @@ type Cursor = (
 )
 type Stream = tuple[tuple[str, ...], bool]
 type Outcome = tuple[
-    Literal["unknown", "success", "uncaught_exception"], str | None
+    Literal["unknown", "success", "nonzero_exit", "uncaught_exception"],
+    str | None,
 ]
 
 
@@ -270,7 +271,8 @@ class Result(Protocol):
     """The structural input accepted from a standalone Java producer.
 
     A producer may also supply guest_exit_code, an integer when observed
-    and None otherwise. Older producers can omit that attribute.
+    and None otherwise. A nonzero_exit outcome requires a nonzero code.
+    Older producers can omit the attribute for other outcomes.
     """
 
     @property

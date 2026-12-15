@@ -593,8 +593,7 @@ class Trace:
         if (
             self.completeness == "incomplete"
             or self.stop_reason is not None
-            or self.guest_outcome.kind == "uncaught_exception"
-            or self.guest_outcome.exit_code not in (None, 0)
+            or self.guest_outcome.kind in ("uncaught_exception", "nonzero_exit")
         ):
             return (
                 decision.MARKED

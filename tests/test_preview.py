@@ -343,11 +343,12 @@ class PreviewTest(unittest.TestCase):
         status, data, _ = self._cli("Main.java", "-o", "-")
         self.assertEqual(status, 1)
         failed = core.loads(data)
-        self.assertEqual(failed.guest_outcome, core.GuestOutcome(exit_code=7))
+        self.assertEqual(failed.guest_outcome.kind, "nonzero_exit")
+        self.assertEqual(failed.guest_outcome.exit_code, 7)
         self.assertIsNone(failed.stop_reason)
         self.response["counters"].clear()
         _, data, _ = self._cli("Main.java", "-o", "-")
-        self.assertIsNone(core.loads(data).guest_outcome.exit_code)
+        self.assertEqual(core.loads(data).guest_outcome, core.GuestOutcome())
 
     def test_stops(self) -> None:
         """Keeps later output separate and never guesses a guest result."""

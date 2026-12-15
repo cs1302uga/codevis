@@ -201,7 +201,7 @@ def render(
             reasons.append(trace.stop_reason.replace("_", " "))
         if outcome.kind == "uncaught_exception":
             reasons.append(outcome.exception_type or "uncaught exception")
-        elif outcome.exit_code not in (None, 0):
+        elif outcome.kind == "nonzero_exit":
             reasons.append("nonzero guest exit")
         warning = "Incomplete run"
         if reasons:

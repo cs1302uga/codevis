@@ -6,9 +6,11 @@ import unittest
 from types import SimpleNamespace
 
 import codevis_core as core
+import java_examples as examples
 from codevis_core import java, native
 
 _FEATURE = "guest.exit_code"
+_NONZERO = "guest.nonzero_exit"
 
 
 class ExitCodeTest(unittest.TestCase):
@@ -44,9 +46,13 @@ class ExitCodeTest(unittest.TestCase):
                 assert adapted.trace is not None
                 data = native.dumps(adapted.trace)
                 doc = json.loads(data)
-                self.assertEqual(doc["required_features"], [_FEATURE])
+                kind = "nonzero_exit" if code else "unknown"
+                self.assertCountEqual(
+                    doc["required_features"],
+                    [_FEATURE, _NONZERO] if code else [_FEATURE],
+                )
                 self.assertEqual(
-                    doc["guest_outcome"], {"kind": "unknown", "exit_code": code}
+                    doc["guest_outcome"], {"kind": kind, "exit_code": code}
                 )
                 loaded = native.loads(data)
                 self.assertEqual(loaded.guest_outcome, adapted.guest_outcome)
@@ -72,11 +78,65 @@ class ExitCodeTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             java.adapt(result)
 
+    def test_typed_exit(self) -> None:
+        """Retains an explicit failed exit even without a capture."""
+        for producer in examples.PRODUCERS:
+            result = producer(
+                capture=None,
+                diagnostics=(),
+                label_quality=None,
+                guest_outcome=("nonzero_exit", None),
+                guest_exit_code=7,
+            )
+            adapted = java.adapt(result)
+            self.assertIsNone(adapted.trace)
+            self.assertEqual(
+                adapted.guest_outcome,
+                core.GuestOutcome("nonzero_exit", exit_code=7),
+            )
+
+    def test_previous_encoding(self) -> None:
+        """Classifies earlier records while preserving opaque extensions."""
+        doc = json.loads(native.dumps(core.Trace("java", ())))
+        doc["required_features"] = [_FEATURE]
+        doc["guest_outcome"] = {"kind": "unknown", "exit_code": 7}
+        trace = native.loads(json.dumps(doc))
+        self.assertEqual(trace.guest_outcome.kind, "nonzero_exit")
+        self.assertEqual(trace.guest_outcome.exit_code, 7)
+        updated = json.loads(native.dumps(trace))
+        self.assertEqual(updated["guest_outcome"]["kind"], "nonzero_exit")
+        self.assertCountEqual(
+            updated["required_features"], [_FEATURE, _NONZERO]
+        )
+        doc["guest_outcome"]["extensions"] = {"example.org/label": "old"}
+        original = json.dumps(doc).encode()
+        retained = native.loads(original)
+        self.assertEqual(retained.guest_outcome, trace.guest_outcome)
+        self.assertEqual(native.dumps(retained), original)
+
+    def test_nonzero_contract(self) -> None:
+        """Requires a nonzero integer and features matching the encoded kind."""
+        for code in (None, 0, False, True):
+            with self.subTest(code=code), self.assertRaises(ValueError):
+                core.GuestOutcome("nonzero_exit", exit_code=code)
+        with self.assertRaises(ValueError):
+            core.GuestOutcome("nonzero_exit", "ExampleError", 7)
+        doc = json.loads(native.dumps(core.Trace("java", ())))
+        doc["guest_outcome"] = {"kind": "nonzero_exit", "exit_code": 7}
+        for flags in ([_FEATURE], [_NONZERO], [_FEATURE, _NONZERO, _NONZERO]):
+            doc["required_features"] = flags
+            with self.assertRaises(ValueError):
+                native.loads(json.dumps(doc))
+        doc["required_features"] = [_FEATURE, _NONZERO]
+        doc["guest_outcome"]["kind"] = "unknown"
+        with self.assertRaises(ValueError):
+            native.loads(json.dumps(doc))
+
     def test_outcomes(self) -> None:
         """Keeps exception evidence and requires permission for failed exits."""
         trace = core.loads('{"steps":[{"callStack":[]}]}')
         for outcome in (
-            core.GuestOutcome(exit_code=7),
+            core.GuestOutcome("nonzero_exit", exit_code=7),
             core.GuestOutcome("uncaught_exception", "ExampleError", 1),
         ):
             saved = native.dumps(

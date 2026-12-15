@@ -47,11 +47,16 @@ An observed `"success"` says how the guest ended. Capture completeness
 and the cause of interruption remain independent.
 
 If you observed the guest process exit, supply an additional integer
-attribute `guest_exit_code` on the result. Keep the termination pair
-unchanged. For example, `("uncaught_exception", "java.lang.Error")` and
-`guest_exit_code=1` preserve both observations. Omit the attribute or
-use `None` for an unknown code. A result without a guest cannot supply
-a code. Never substitute the launcher's status or a forced cleanup code.
+attribute `guest_exit_code` on the result. For a nonzero code, use
+`("nonzero_exit", None)` unless you observed an uncaught exception.
+For example, `("uncaught_exception", "java.lang.Error")` and
+`guest_exit_code=1` preserve both observations. Core also recognizes a
+nonzero exit from an older producer that supplies `("unknown", None)`
+with a nonzero code.
+
+Omit the attribute or use `None` for an unknown code. A result without
+a guest cannot supply a code. Never substitute the launcher's status or
+a forced cleanup code.
 Read the value from `result.guest_outcome.exit_code` after adaptation
 and from [the saved trace](native-traces.md#guest-process-exit-codes)
 after reload.
