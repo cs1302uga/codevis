@@ -148,14 +148,18 @@ def _state(key: str, heap: _Record) -> snapshots.ObjectState:
     if not isinstance(name, str) or not name:
         raise ValueError("Missing modern object type")
     kind = record["kind"]
+    if kind != "lambda" and record.get("sam") is not None:
+        raise ValueError("Unexpected method text on a non-lambda object")
     payload = {
         "object": "fields",
+        "lambda": "fields",
         "array": "elements",
         "string": "value",
         "box": "value",
     }.get(kind)
     if kind in (
         "object",
+        "lambda",
         "array",
         "string",
         "box",
@@ -167,7 +171,14 @@ def _state(key: str, heap: _Record) -> snapshots.ObjectState:
     ):
         raise ValueError(f"Conflicting state for modern object {key}")
     declarations = {}
+    method = None
     match kind:
+        case "lambda":
+            method = java.Lambda(record.get("sam", ""))
+            if record.get("fields") is None:
+                contents = snapshots.Unavailable()
+            else:
+                contents, declarations = _bindings(record["fields"], heap)
         case "object":
             contents, declarations = _bindings(record["fields"], heap)
         case "array":
@@ -189,7 +200,9 @@ def _state(key: str, heap: _Record) -> snapshots.ObjectState:
             raise native.UnsupportedTraceError(
                 f"Unsupported modern kind {kind!r}"
             )
-    return snapshots.ObjectState(name, contents, declarations=declarations)
+    return snapshots.ObjectState(
+        name, contents, declarations=declarations, lambda_method=method
+    )
 
 
 def _frame(frame: _Record, heap: _Record, location: _Record) -> snapshots.Frame:

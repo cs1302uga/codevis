@@ -73,6 +73,12 @@ result envelopes are outside this reader. Core writes only native files.
   A quoted `NaN` carries no payload bits, so conversion uses the standard
   quiet NaN for its width. Arrays keep element order. Map labels stay
   literal, even when they resemble references.
+- A `lambda` object keeps the reconstructed method in `sam`. Missing or
+  null `fields` means the producer did not report them. An empty list
+  means it reported none. Ordinary objects with a null or absent `sam`
+  keep their fields, even when the type name ends in `λ`. Non-null method
+  text on another kind is a conflict. See the
+  [native feature](native-traces.md#reconstructed-methods).
 - Each stream contains the changes between cumulative observations.
   Repeated text appears once. Earlier output cannot disappear.
   Treat `stdinOffset` conservatively as an upper bound in producer units.

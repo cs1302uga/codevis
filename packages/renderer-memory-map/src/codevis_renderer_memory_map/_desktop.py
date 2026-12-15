@@ -38,6 +38,7 @@ class _Slot:
         kind: Object presentation used for grouping.
         lane: Position within the group of side objects.
         exits: Maximum number of outgoing references.
+        code_height: Maximum space for reconstructed Java method text.
     """
 
     width: int = 0
@@ -53,6 +54,7 @@ class _Slot:
     kind: str = ""
     lane: int = 0
     exits: int = 0
+    code_height: int = 0
 
     def reserve(self, card: _Card, length: Callable[[str], float]) -> None:
         """Expands this slot to accommodate the observed labels and boxes.
@@ -80,6 +82,9 @@ class _Slot:
             return math.ceil(max(length(text) / 14, len(text) * 0.6) * size)
 
         self.kind = card.kind
+        self.code_height = max(self.code_height, card.code_height)
+        for line in card.code:
+            self.width = max(self.width, width(line) + 20)
         self.count = max(self.count, len(card.rows))
         self.exits = max(self.exits, len(diagram._targets(card)))
         label = 0
@@ -175,6 +180,8 @@ class _Slot:
                 )
         elif self.kind == "string":
             self.height = 82
+        elif self.code_height:
+            self.height = 24 + 42 * self.count + self.code_height
         else:
             self.height = (42 if self.kind == "outer" else 24) + max(
                 1, self.count
@@ -577,7 +584,9 @@ def _paint(c: Canvas, card: _Card, s: _Slot) -> list[tuple[int, int, str]]:
                     if bands
                     else 46
                 )
-        c.rect(x, y, w, max(18, body), c.paper, c.edge, 4)
+        c.rect(x, y, w, max(18, body + card.code_height), c.paper, c.edge, 4)
+        if card.code:
+            card.paint_code(c, x, y + body, w)
     dots = []
     for i, r in enumerate(card.rows):
         mid = y + 21 + i * 42

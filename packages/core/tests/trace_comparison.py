@@ -127,6 +127,7 @@ def observations(trace: core.Trace) -> tuple:
                     state.type_name,
                     payload,
                     state.declarations,
+                    state.lambda_method,
                 )
         return (
             step.input,

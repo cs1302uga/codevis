@@ -323,6 +323,38 @@ class MemoryMapTest(unittest.TestCase):
             ["Box@12", "Box@12" if shared else "Box@34", "Box@34"],
         )
 
+    def test_lambda_references(self) -> None:
+        """Draws reconstructed code without turning mentions into edges."""
+        method = java.Lambda(
+            'boolean test() {\n    return x < 2 && word.equals("A");\n}'
+        )
+        frame = core.Frame("0", "main", {"f": core.Reference("7")})
+        for captured in (False, True):
+            obj = core.ObjectState(
+                "Readerλ",
+                {"word": core.Reference("6")}
+                if captured
+                else core.Unavailable(),
+                lambda_method=method,
+            )
+            heap = {"7": obj, "6": core.ObjectState("String", java.String("A"))}
+            state = core.Snapshot((core.Thread("main", (frame,)),), heap)
+            trace = dataclasses.replace(boxes(), steps=(state,))
+            for layout in ("desktop", "compact"):
+                for theme in ("light", "dark"):
+                    drawing = self._image(trace, theme, layout=layout)
+                    root = ElementTree.fromstring(drawing.svg)
+                    labels = [node.text for node in root.iterfind(".//{*}text")]
+                    for line in method.sam.splitlines():
+                        self.assertIn(line, labels)
+                    self.assertIn("Readerλ@7", labels)
+                    desc = root.findtext("{*}desc") or ""
+                    self.assertIn("Reconstructed method", desc)
+                    self.assertEqual("refers to object 6" in desc, captured)
+                    arrows = root.findall(".//{*}path[@stroke-width='1.8']")
+                    self.assertEqual(len(arrows), 1 + int(captured))
+                    self.assertTrue(drawing.to_png())
+
     def test_book_layouts(self) -> None:
         """Keeps alias lanes stable and the book examples legible at 288 px."""
         for layout in ("desktop", "compact"):

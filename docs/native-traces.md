@@ -17,7 +17,8 @@ Saving to an existing path raises `FileExistsError`.
 ## Header and observations
 
 A new file identifies itself with `"format": "codevis.trace"`,
-`"version": {"major": 1, "minor": 0}` and `"required_features": []`.
+`"version": {"major": 1, "minor": 0}` and a `required_features` array.
+The array is empty unless an observation requires additional support.
 The format version is independent of the package version. The `language`
 is `java` or `python`. The `provenance` object contains named text values
 from the original run. Use an empty object when none are known.
@@ -38,6 +39,7 @@ contents were omitted. Reading the earlier array would invent a value.
 | --- | --- | --- |
 | Java primitive | `primitive` | `type`, `value` |
 | Java String object | `string` | String `type` and text `value` |
+| Java lambda | `lambda` | Guest `type`, method text `sam`, optional `fields` |
 | Java wrapper object | `box` | Wrapper `type` and a tagged primitive `value` |
 | Java null | `null` | Declared reference `type` |
 | Python None | `none` | None |
@@ -59,6 +61,23 @@ char holds one UTF-16 code unit. Java float and double payloads use
 exactly 8 and 16 hexadecimal digits respectively, preserving signed zero
 and NaN payloads. Python names refer to integer objects by ID. Java null
 and Python None each have their own tagged record.
+
+## Reconstructed methods
+
+Include `"java.lambda"` once in `required_features` if any snapshot
+contains a `lambda` record. Omit the feature otherwise. A reader that
+does not support it must refuse the file. A missing or redundant flag
+is invalid. The writer recomputes the list after edits.
+
+```json
+{"kind":"lambda","type":"lambda","sam":"int read() { return x; }"}
+```
+
+The nonblank `sam` string preserves the reconstructed single abstract
+method exactly, including line endings. In this example no fields were
+reported. An explicit `"fields": {}` records an observed empty set.
+Populated fields use the same bindings and references as ordinary
+objects. Names in the method text supply no evidence of a field or alias.
 
 ## Where capture stopped
 

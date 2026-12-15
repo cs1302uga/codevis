@@ -157,6 +157,20 @@ empty `main` frame. The drawing treats that array as an unused argument
 and hides it while empty and unreferenced. A recorded reference makes it
 visible. This convention leaves the saved trace unchanged.
 
+## Read a lambda and a bound method reference
+
+In this example, `compute` and `bound` both supply a length. The tracer
+reconstructed the method inside `lambda@7`. The name `word` appears in
+the code, but the tracer reported no field for it. Follow the arrow from
+`receiver` in the second object to find the String it retained.
+
+![Lambda code and a recorded receiver](images/lambda-desktop-light.png)
+
+The compact layout uses the same rule. Code appears on separate lines.
+Only a recorded reference gets a dot and an arrow.
+
+![Compact view of the two objects](images/lambda-compact-dark.png)
+
 ## Inspect an interrupted run
 
 When a deadline stops a capture, each saved step still shows a valid
@@ -209,5 +223,6 @@ from box 12 to box 34. The SVG title includes the warning and its cause.
 Both formats use Recursive 1.085 from the archived visualization project.
 The renderer includes the [font license](../packages/renderer-memory-map/src/codevis_renderer_memory_map/assets/LICENSE-OFL.txt)
 with the font and embeds both in standalone SVG. PNG export uses the same
-font with system font loading disabled. Labels escape non-ASCII characters
-and control characters so a missing glyph cannot hide the recorded value.
+font with system font loading disabled. Type names can display the
+bundled λ glyph. Labels escape other non-ASCII characters and controls
+so a missing glyph cannot hide the recorded value.
