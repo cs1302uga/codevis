@@ -104,7 +104,9 @@ A gap in the recording alone tells you nothing about garbage collection.
 
 String lengths count Java UTF-16 code units. Array lengths count elements.
 Read a two-dimensional array down the outer column and across each row.
-On desktop a long row can wrap within one outline. Follow the indices
+On desktop, a short row can have a narrower outline than its caption.
+The first arrow can turn left toward an object directly below the array.
+A long row can wrap within one outline. Follow the indices
 across the line break. Allow horizontal scrolling when a label, value or
 collection of arrows needs more than the book's 640 px column.
 A missing row (`null`) differs from a row of length zero. SVG descriptions

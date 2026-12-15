@@ -27,6 +27,9 @@ class _Slot:
         width: Maximum measured width in pixels.
         height: Maximum body height including its caption.
         cell: Maximum value box width.
+        packed: Use the smaller cells for nested and reference arrays.
+        below: ID directly below an unwrapped array, if any.
+        index: Space before the value box in an outer array.
         count: Maximum observed number of elements.
         columns: Number of elements per visual row.
         x: Horizontal position of the left edge.
@@ -39,6 +42,9 @@ class _Slot:
     width: int = 0
     height: int = 0
     cell: int = 0
+    packed: bool = False
+    below: str | None = None
+    index: int = 28
     count: int = 0
     columns: int = 1
     x: int = 0
@@ -78,13 +84,28 @@ class _Slot:
         label = 0
         for row in card.rows:
             ref = row.target is not None
-            self.cell = max(
-                self.cell,
-                width("@" + row.value, 13) + 22
-                if ref
-                else width(row.value) + 14,
-                54 if ref else 34,
-            )
+            if card.kind in ("array", "outer"):
+                reference_cell = ref or row.value == "null"
+                self.packed |= card.kind == "outer" or reference_cell
+                value_width = (
+                    width("@" + row.value, 13) + 20
+                    if ref
+                    else width(row.value) + 12
+                )
+                self.cell = max(
+                    self.cell,
+                    value_width,
+                    56 if reference_cell else 30,
+                    width(row.name, 12) + 8,
+                )
+            else:
+                self.cell = max(
+                    self.cell,
+                    width("@" + row.value, 13) + 22
+                    if ref
+                    else width(row.value) + 14,
+                    54 if ref else 34,
+                )
             label = max(
                 label,
                 width(row.name, 12 if card.kind == "outer" else 14),
@@ -106,29 +127,51 @@ class _Slot:
             )
             if card.kind == "array":
                 self.width = max(self.width, self.cell + 16)
+            elif card.kind == "outer":
+                self.index = max(self.index, label + 20)
+                self.width = max(self.width, self.index + self.cell + 11)
             elif card.kind == "string":
                 self.width = max(self.width, self.cell + 14)
             else:
                 self.width = max(self.width, label + self.cell + 29, 86)
 
-    def fit(self, available: int) -> None:
+    @property
+    def band_height(self) -> int:
+        """Height of a horizontal array row including its exit lanes."""
+        return (56 if self.packed else 58) + 10 * min(self.exits, self.columns)
+
+    @property
+    def single_row(self) -> bool:
+        """Whether an array can send its first arrow directly down and left."""
+        return (
+            self.kind == "array" and self.packed and self.count <= self.columns
+        )
+
+    def fit(self, available: int, *, side: bool = False) -> None:
         """Wraps array cells before falling back to horizontal scrolling.
 
         Args:
             available: Maximum preferred width of the object in pixels.
+            side: Whether the slot sits beside its parent.
         """
         if self.kind == "array":
-            self.columns = max(
-                1, min(self.count, (available - 10) // (self.cell + 6))
-            )
+            if not self.packed:
+                self.cell = max(34, self.cell + 2)
+            # Keep room for captions and arrow lanes even when a short
+            # outline occupies only part of its slot.
+            pitch = max(40, self.cell + 8) if self.packed else self.cell + 6
+            self.columns = max(1, min(self.count, (available - 10) // pitch))
             if self.count:
-                self.width = max(
-                    self.width, 10 + self.columns * (self.cell + 6)
+                self.width = max(self.width, 10 + self.columns * pitch)
+            if self.single_row and not side:
+                # Two exits can turn in opposite directions in the gap
+                # below the outline. Reserve a lane for each extra turn.
+                self.height = 42 + 56 + 15 + 10 * max(0, self.exits - 2)
+            else:
+                bands = max(1, math.ceil(self.count / self.columns))
+                self.height = 42 + bands * (
+                    58 + 10 * min(self.exits, self.columns)
                 )
-            # Each reference leaves below its cell before turning outward.
-            self.height = 42 + max(1, math.ceil(self.count / self.columns)) * (
-                58 + 10 * min(self.exits, self.columns)
-            )
         elif self.kind == "string":
             self.height = 82
         else:
@@ -221,6 +264,12 @@ class _Plan:
                 for target in refs:
                     owners[target].add(key)
 
+        for key, parents in owners.items():
+            if self.heap[key].kind == "array" and any(
+                self.heap[parent].kind == "outer" for parent in parents
+            ):
+                self.heap[key].packed = True
+
         self.width = max([168, *(f.width for f in self.frames.values())])
         self.left = _MARGIN + self.width + gap
         self.divider = self.left - 22
@@ -269,6 +318,7 @@ class _Plan:
                 children[parent].append(key)
 
         y = top + (self.static.height + 18 if self.static.height else 0)
+        previous_array: _Slot | None = None
         for key in order:
             if key in self.side:
                 continue
@@ -277,6 +327,9 @@ class _Plan:
             if any(c in roots for c in children[key]):
                 y += 10 * len(children[key])
             obj.x, obj.y = self.left, y
+            if previous_array is not None:
+                previous_array.below = key
+            previous_array = obj if obj.single_row else None
             self.right = max(self.right, obj.x + obj.width)
             end = y + obj.height
             siblings = children[key]
@@ -287,13 +340,14 @@ class _Plan:
                     side = self.heap[child]
                     side.cell = cell
                     side.lane = rank
-                    side.fit(available - (x - self.left))
+                    side.fit(available - (x - self.left), side=True)
                     side.x, side.y = x, y
                     self.right = max(self.right, x + side.width)
                     y += side.height + 10
                 end = max(end, y - 10)
-            y = end + 22
-        self.bottom = max(self.bottom, y - 22, top + self.static.height)
+            y = end + (5 if obj.single_row else 22)
+            self.bottom = max(self.bottom, end)
+        self.bottom = max(self.bottom, top + self.static.height)
 
 
 def _paint(c: Canvas, card: _Card, s: _Slot) -> list[tuple[int, int, str]]:
@@ -353,10 +407,17 @@ def _paint(c: Canvas, card: _Card, s: _Slot) -> list[tuple[int, int, str]]:
             c.text(x + 1, y - 7, card.detail, 12, color=c.muted)
         body = 42 * len(card.rows)
         if kind == "outer":
-            body = 36 * len(card.rows)
+            body = 8 + 32 * len(card.rows)
+            w = s.index + s.cell + 11
         if kind == "array":
             bands = math.ceil(len(card.rows) / s.columns)
-            body = bands * 58 + max(0, bands - 1) * 10 * min(s.exits, s.columns)
+            body = bands * s.band_height - 10 * min(s.exits, s.columns)
+            if s.packed:
+                w = (
+                    8 + min(s.columns, len(card.rows)) * (s.cell + 8)
+                    if bands
+                    else 46
+                )
         c.rect(x, y, w, max(18, body), c.paper, c.edge, 4)
     dots = []
     for i, r in enumerate(card.rows):
@@ -365,8 +426,8 @@ def _paint(c: Canvas, card: _Card, s: _Slot) -> list[tuple[int, int, str]]:
         left = x + w - cell - 10
         if kind == "array":
             band, col = divmod(i, s.columns)
-            mid = y + 38 + band * (58 + 10 * min(s.exits, s.columns))
-            left = x + 8 + col * (cell + 6)
+            mid = y + (36 if s.packed else 38) + band * s.band_height
+            left = x + 8 + col * (cell + (8 if s.packed else 6))
             c.text(
                 left + cell // 2,
                 mid - 18,
@@ -382,28 +443,29 @@ def _paint(c: Canvas, card: _Card, s: _Slot) -> list[tuple[int, int, str]]:
             c.text(left - 9, mid + 11, r.name, end=True)
         else:
             if kind == "outer":
-                mid = y + 18 + 36 * i
+                mid = y + 20 + 32 * i
+                left = x + s.index
             c.text(
-                left - 9,
-                mid + 5,
+                left - (10 if kind == "outer" else 9),
+                mid + (4 if kind == "outer" else 5),
                 r.name,
                 12 if kind == "outer" else 14,
                 end=True,
             )
         ref = r.target is not None
-        h = 26 if kind in ("array", "outer", "string") else 32
+        h = 24 if s.packed else 26 if kind in ("array", "string") else 32
         c.rect(
             left, mid - h // 2, cell, h, c.cell, c.blue if ref else c.edge, 3
         )
         c.text(
             left + cell // 2 - (5 if ref else 0),
-            mid + 5,
+            mid + (4 if s.packed and ref else 5),
             "@" + r.value if ref else r.value,
             13 if ref else 14,
             center=True,
         )
         if r.target is not None:
-            dots.append((left + cell - 8, mid, r.target))
+            dots.append((left + cell - (7 if s.packed else 8), mid, r.target))
     return dots
 
 
@@ -529,11 +591,14 @@ def draw(trace: core.Trace, step: int, theme: str, warning: str) -> str:
             elif card.kind == "frame":
                 bends = f"H{lanes[key]} V{end}"
                 crossings.add(end)
+            elif not turns and slot.below == key:
+                bends = f"V{y + 35} H{plan.left - 11} V{end}"
+                turns[y] += 1
             else:
                 lane = outside[key]
                 bends = ""
                 if card.kind == "array":
-                    bends = f"V{y + 23 + 10 * turns[y]} "
+                    bends = f"V{y + 25 + 10 * turns[y]} "
                     turns[y] += 1
                 elif any(
                     parent in plan.heap and plan.heap[parent] is slot
