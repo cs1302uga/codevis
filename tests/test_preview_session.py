@@ -163,11 +163,23 @@ class SessionTest(unittest.TestCase):
         class Global(_Tracer):
             """Can stop all work on the adapter only."""
 
+            def breakpoints(self, job: codevis.Job) -> codevis.BreakpointResult:
+                """Models a compile-only command under the same stop switch.
+
+                Args:
+                    job: Program to inspect.
+
+                Returns:
+                    No executable lines.
+                """
+                return codevis.BreakpointResult()
+
             def cancel_all(self) -> None:
                 """Releases every outstanding call."""
                 self.release.set()
 
-        self.tracer = Global()
+        provider = Global()
+        self.tracer = provider
         first, second = self._session(), self._session()
         other = codevis.Job.from_text("other")
         with concurrent.futures.ThreadPoolExecutor(1) as pool:
@@ -178,6 +190,14 @@ class SessionTest(unittest.TestCase):
                     RuntimeError, "global cancellation"
                 ):
                     second.trace(self.job)
+                with self.assertRaisesRegex(
+                    RuntimeError, "global cancellation"
+                ):
+                    second.breakpoints(self.job)
+                with self.assertRaisesRegex(
+                    RuntimeError, "global cancellation"
+                ):
+                    codevis.breakpoints(self.job, tracer=provider)
                 self.assertEqual(self.tracer.calls, ["other"])
                 self.assertFalse(self.tracer.release.is_set())
             finally:
@@ -347,7 +367,7 @@ class SessionTest(unittest.TestCase):
             mock.patch.object(_preview, "_engine", return_value=engine),
             mock.patch.object(subprocess, "Popen", launch),
             concurrent.futures.ThreadPoolExecutor(1) as pool,
-            codevis.Session() as session,
+            codevis.Session(jvm_limit=2) as session,
         ):
             pending = pool.submit(session.trace, self.job)
             self.assertTrue(started.wait(10))
@@ -355,3 +375,45 @@ class SessionTest(unittest.TestCase):
             self.assertEqual(pending.result(10).failure, "cancelled")
         self.assertEqual(len(children), 1)
         self.assertIsNotNone(children[0].returncode)
+
+        started.clear()
+        queued = threading.Event()
+        with (
+            mock.patch.object(_preview, "_engine", return_value=engine),
+            mock.patch.object(subprocess, "Popen", launch),
+            concurrent.futures.ThreadPoolExecutor(2) as pool,
+            codevis.Session(jvm_limit=3) as session,
+        ):
+            listing = pool.submit(session.breakpoints, self.job)
+            self.assertTrue(started.wait(10))
+            # Observe contention on the actual pair held by discovery.
+            assert session._budget and session._budget._pairs
+            pairs = session._budget._pairs
+            acquire = pairs.acquire
+
+            def wait(timeout: float) -> bool:
+                """Records a blocked attempt before closing the session.
+
+                Args:
+                    timeout: Admission polling interval in seconds.
+
+                Returns:
+                    Whether a pair became available.
+                """
+                obtained = acquire(timeout=timeout)
+                if not obtained:
+                    queued.set()
+                return obtained
+
+            with mock.patch.object(pairs, "acquire", wait):
+                batch = pool.submit(session.trace_all, [self.job] * 2)
+                self.assertTrue(queued.wait(10))
+                session.close()
+                self.assertEqual(listing.result(10).failure, "cancelled")
+                self.assertEqual(
+                    [r.failure for r in batch.result(10)], ["cancelled"] * 2
+                )
+                self.assertTrue(pairs.acquire(timeout=0))
+                pairs.release()
+        self.assertEqual(len(children), 2)
+        self.assertIsNotNone(children[-1].returncode)

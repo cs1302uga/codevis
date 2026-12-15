@@ -12,8 +12,9 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from typing import Any, Literal
 
 import codevis_core as core
@@ -42,6 +43,50 @@ _LITERAL = re.compile(
     r'//[^\n\r]*|/\*.*?\*/|""".*?"""|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
     re.DOTALL,
 )
+
+
+class Budget:
+    """Reserves a launcher and one child together for each preview call."""
+
+    def __init__(self, limit: int | None) -> None:
+        """Sets the capacity shared by compilation and fresh traces.
+
+        Args:
+            limit: Maximum simultaneous JVMs or None for the CPU default.
+
+        Raises:
+            ValueError: The explicit limit is not a positive integer.
+        """
+        if limit is None:
+            limit = min(4, os.process_cpu_count() or 1)
+        if type(limit) is not int or limit < 1:
+            raise ValueError("jvm_limit must be a positive integer")
+        # Taking slots one at a time could leave two launchers each
+        # waiting for the other to release a slot for its child.
+        self._pairs = (
+            threading.BoundedSemaphore(limit // 2) if limit >= 2 else None
+        )
+
+    @contextlib.contextmanager
+    def reserve(self) -> Generator[str | None]:
+        """Waits for a pair until the session closes.
+
+        Yields:
+            None with a reservation, or a reason to skip the launch.
+        """
+        if self._pairs is None:
+            yield "jvm_limit"
+            return
+        while not _jobs.cancellation_requested():
+            if self._pairs.acquire(timeout=0.05):
+                try:
+                    yield (
+                        "cancelled" if _jobs.cancellation_requested() else None
+                    )
+                finally:
+                    self._pairs.release()
+                return
+        yield "cancelled"
 
 
 def neighbor_roots(files: tuple[pathlib.Path, ...]) -> tuple[pathlib.Path, ...]:
@@ -658,16 +703,8 @@ def breakpoints(job: _jobs.Job) -> _jobs.BreakpointResult:
             diagnostics=("Source exceeds the discovery budget",),
             failure="source_limit",
         )
-    # The preview compiler runs inside the launcher. Its version probes
-    # require one additional concurrent JVM before compilation.
-    jvm_limit = min(4, os.process_cpu_count() or 1)
-    if jvm_limit < 2:
-        return _jobs.BreakpointResult(
-            diagnostics=("Preview discovery requires two JVM slots",),
-            failure="jvm_limit",
-        )
     try:
-        proc = subprocess.run(
+        proc = _run(
             [
                 java,
                 "-jar",
@@ -677,10 +714,12 @@ def breakpoints(job: _jobs.Job) -> _jobs.BreakpointResult:
                 *roots,
             ],
             input=source,
-            capture_output=True,
-            check=False,
             env=env,
             timeout=options.timeout_ms / 1000,
+        )
+    except concurrent.futures.CancelledError:
+        return _jobs.BreakpointResult(
+            diagnostics=("Session closed",), failure="cancelled"
         )
     except subprocess.TimeoutExpired:
         return _jobs.BreakpointResult(

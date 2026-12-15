@@ -29,6 +29,9 @@ engine for breakpoint discovery and tracing. Start with the
   [session](docs/preview.md#close-a-session-with-work-in-progress) owns
   cancellation. Preserve completed captures on close and discard pending
   writes on interrupt. Keep caller-owned adapters reusable.
+  Share the [JVM budget](docs/preview.md#share-a-jvm-budget) across
+  discovery and fresh captures in one session. Supplied tracers own
+  their limits. Keep cache hits outside admission.
   The libraries under `packages/` are
   `core`, `renderer-memory-map` and `tracer-java`. Only isolated implementers
   may add tracer implementation. Keep one root `uv.lock`.

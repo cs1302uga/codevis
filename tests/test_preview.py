@@ -39,8 +39,8 @@ class PreviewTest(unittest.TestCase):
             mock.patch.dict(os.environ, CODEVIS_PREVIEW_JAR=str(jar))
         )
         self.enterContext(mock.patch("shutil.which", return_value="java"))
-        self.launch = self.enterContext(mock.patch("subprocess.run"))
-        self.enterContext(mock.patch("codevis._preview._run", self.launch))
+        self.enterContext(mock.patch("os.process_cpu_count", return_value=4))
+        self.launch = self.enterContext(mock.patch("codevis._preview._run"))
         self.launch.side_effect = self._engine
         self.returncode = 0
         self.response: dict[str, Any] = {
@@ -193,6 +193,14 @@ class PreviewTest(unittest.TestCase):
         assert visual.trace_result
         self.assertTrue(visual.trace_result.cached)
         self.assertIsNotNone(visual.image)
+        with codevis.Session(
+            cache="reuse", cache_dir=cache, jvm_limit=1
+        ) as session:
+            job = codevis.Job.from_file("Main.java")
+            hit, miss = session.trace_all([job, codevis.Job.from_text("new")])
+            self.assertTrue(hit.cached)
+            self.assertEqual(miss.failure, "jvm_limit")
+            self.assertEqual(session.breakpoints(job).failure, "jvm_limit")
         self.launch.assert_called_once()
         for path in (
             self.file,

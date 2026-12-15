@@ -10,7 +10,7 @@ from typing import Literal, TypedDict, Unpack
 
 import codevis_renderer_memory_map as maps
 
-from codevis import _cache, _jobs, _visualize
+from codevis import _cache, _jobs, _preview, _visualize
 from codevis._jobs import CacheMode, Job, PathInput, Tracer, TraceResult
 from codevis._visualize import Renderer, VisualizationResult
 
@@ -18,6 +18,20 @@ from codevis._visualize import Renderer, VisualizationResult
 # so caller-owned adapters need neither hashing nor equality semantics.
 _exclusive: set[int] = set()
 _owners = threading.Lock()
+
+
+def _diagnostic(failure: str) -> str:
+    """Explains a refusal before starting the preview.
+
+    Args:
+        failure: Admission failure category.
+
+    Returns:
+        A diagnostic for either discovery or capture.
+    """
+    if failure == "jvm_limit":
+        return "The Java preview requires two JVM slots"
+    return "Session closed"
 
 
 class _Display(TypedDict, total=False):
@@ -42,6 +56,7 @@ class Session(contextlib.AbstractContextManager["Session"]):
         self,
         *,
         tracer: Tracer | None = None,
+        jvm_limit: int | None = None,
         renderer: Renderer = maps,
         cache: CacheMode = "off",
         cache_dir: PathInput | None = None,
@@ -50,16 +65,23 @@ class Session(contextlib.AbstractContextManager["Session"]):
 
         Args:
             tracer: Thread-safe job callable or None for the Java preview.
+            jvm_limit: Preview JVM capacity shared by all calls. A supplied
+                tracer must configure its own limit.
             renderer: Caller-owned drawing adapter for visualization.
             cache: Execute fresh, reuse eligible matches or refresh.
             cache_dir: Private storage location for reuse or refresh.
 
         Raises:
             TypeError: The tracer or its cancel_all hook cannot be called.
+            ValueError: The JVM limit is invalid or a tracer was supplied
+                with an explicit limit.
         """
         if tracer is not None and not callable(tracer):
             raise TypeError("Expected a callable tracer")
         self._tracer = tracer
+        if tracer is not None and jvm_limit is not None:
+            raise ValueError("Configure jvm_limit on the supplied tracer")
+        self._budget = _preview.Budget(jvm_limit) if tracer is None else None
         self._cache = cache
         self._directory = cache_dir
         self._renderer = renderer
@@ -96,6 +118,46 @@ class Session(contextlib.AbstractContextManager["Session"]):
             self._closed.set()
             if self._owns_tracer and self._cancel_all is not None:
                 self._cancel_all()
+
+    def breakpoints(self, job: Job) -> _jobs.BreakpointResult:
+        """Discovers executable lines without running or caching a guest.
+
+        Args:
+            job: One program to compile.
+
+        Returns:
+            Locations or diagnostics from this session's tracer.
+
+        Raises:
+            RuntimeError: Closed session or unsafe concurrent use.
+            TypeError: Invalid job or missing compile-only operation.
+            ValueError: Invalid configuration or source selection.
+            OSError: An input or executable is unavailable.
+            KeyboardInterrupt: Discovery was interrupted.
+        """
+        self._validate((job,))
+        discover = (
+            _preview.breakpoints
+            if self._tracer is None
+            else getattr(self._tracer, "breakpoints", None)
+        )
+        if not callable(discover):
+            raise TypeError("Tracer must implement breakpoints(job)")
+        try:
+            with self._claim(), self._admit() as failure:
+                if failure:
+                    return _jobs.BreakpointResult(
+                        diagnostics=(_diagnostic(failure),), failure=failure
+                    )
+                result = discover(job)
+            if self._closed.is_set():
+                return _jobs.BreakpointResult(
+                    diagnostics=("Session closed",), failure="cancelled"
+                )
+            return result
+        except KeyboardInterrupt:
+            self.close()
+            raise
 
     def trace(self, job: Job) -> TraceResult:
         """Traces one job with this session's settings.
@@ -312,6 +374,22 @@ class Session(contextlib.AbstractContextManager["Session"]):
                 self._owns_tracer = False
                 _exclusive.remove(key)
 
+    @contextlib.contextmanager
+    def _admit(self) -> Generator[str | None]:
+        """Binds the caller's stop signal before waiting for preview slots.
+
+        Yields:
+            A refusal reason or None to proceed with fresh work.
+        """
+        with _jobs._cancellation.set(self._closed):
+            if self._closed.is_set():
+                yield "cancelled"
+            elif self._budget is None:
+                yield None
+            else:
+                with self._budget.reserve() as failure:
+                    yield failure
+
     def _execute(self, request: _cache.Request) -> TraceResult:
         """Checks cancellation on the worker thread before and after capture.
 
@@ -321,9 +399,9 @@ class Session(contextlib.AbstractContextManager["Session"]):
         Returns:
             A completed result or cancellation with any valid observations.
         """
-        if self._closed.is_set():
-            return TraceResult(None, ("Session closed",), "cancelled")
-        with _jobs._cancellation.set(self._closed):
+        with self._admit() as failure:
+            if failure:
+                return TraceResult(None, (_diagnostic(failure),), failure)
             result = request.execute()
         if self._closed.is_set():
             return dataclasses.replace(result, failure="cancelled")
