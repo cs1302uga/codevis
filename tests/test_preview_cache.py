@@ -3,10 +3,13 @@
 import contextlib
 import dataclasses
 import hashlib
+import json
 import os
 import pathlib
+import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 import codevis_core as core
 from codevis_core import native
@@ -253,3 +256,132 @@ class ReuseTest(unittest.TestCase):
             self.assertIn("Cache bypassed", result.diagnostics[-1])
         self.assertEqual(self.tracer.count, 2)
         self.assertFalse(self.cache.exists())
+
+    def test_maintenance(self) -> None:
+        """Removes selected entries while keeping other hits and saved data."""
+        self.assertEqual(codevis.inspect_cache(self.cache), ())
+        first = self._request()
+        assert first.trace
+        (entry,) = codevis.inspect_cache(self.cache)
+        self.assertEqual(entry.status, "valid")
+        self.tracer.build = "new"
+        self._request()
+        root = self.cache / "codevis-v1"
+        saved = root / "saved.json"
+        saved.write_bytes(native.dumps(first.trace))
+        other = root / "unrelated.entry"
+        other.write_bytes(b"other")
+        folder = root / ("a" * 64 + ".entry")
+        folder.mkdir()
+        link = root / ("b" * 64 + ".entry")
+        if os.name != "nt":
+            link.symlink_to(saved.absolute())
+        entries = codevis.inspect_cache(self.cache)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(
+            sum(e.size_bytes for e in entries),
+            sum((root / f"{e.key}.entry").stat().st_size for e in entries),
+        )
+        for bad in ("", "../unrelated", entry.key[:10], entry.key + ".entry"):
+            with self.assertRaises(ValueError):
+                codevis.remove_cache_entry(self.cache, bad)
+        self.assertTrue(codevis.remove_cache_entry(self.cache, entry.key))
+        self.assertFalse(codevis.remove_cache_entry(self.cache, entry.key))
+        self.assertTrue(self._request().cached)
+        self.tracer.build = "engine-1"
+        self.assertFalse(self._request().cached)
+        self.assertEqual(codevis.clear_cache(self.cache), 2)
+        self.assertEqual(codevis.clear_cache(self.cache), 0)
+        self.assertEqual(codevis.inspect_cache(self.cache), ())
+        self.assertEqual(core.load(saved), first.trace)
+        self.assertEqual(other.read_bytes(), b"other")
+        self.assertTrue(folder.is_dir())
+        if os.name != "nt":
+            self.assertTrue(link.is_symlink())
+
+    def test_damaged(self) -> None:
+        """Reports truncated and incompatible entries before fresh execution."""
+        self._request()
+        path = next(self.cache.rglob("*.entry"))
+        for damage in ("truncated", "incompatible"):
+            with self.subTest(damage=damage):
+                raw = path.read_bytes()
+                if damage == "truncated":
+                    path.write_bytes(raw[:20])
+                else:
+                    data = json.loads(raw.split(b"\n", 1)[1])
+                    doc = json.loads(data["trace"])
+                    doc["version"]["major"] = 99
+                    data["trace"] = json.dumps(doc)
+                    payload = json.dumps(data).encode()
+                    digest = hashlib.sha256(path.name.encode() + payload)
+                    path.write_bytes(
+                        digest.hexdigest().encode() + b"\n" + payload
+                    )
+                (entry,) = codevis.inspect_cache(self.cache)
+                self.assertEqual(entry.status, "invalid")
+                result = self._request()
+                self.assertFalse(result.cached)
+                self.assertIn("Cache read failed", result.diagnostics[-1])
+                self.assertTrue(self._request().cached)
+        self.assertEqual(self.tracer.count, 3)
+
+    def test_unreadable(self) -> None:
+        """Includes inaccessible data in usage and reruns on read failure."""
+        self._request()
+        with mock.patch.object(
+            pathlib.Path, "read_bytes", side_effect=PermissionError("denied")
+        ):
+            (entry,) = codevis.inspect_cache(self.cache)
+        self.assertEqual(entry.status, "unreadable")
+        self.assertGreater(entry.size_bytes, 0)
+        with mock.patch("codevis._cache._read", side_effect=OSError("denied")):
+            result = self._request()
+        self.assertFalse(result.cached)
+        self.assertIn("Cache read failed", result.diagnostics[-1])
+        self.assertEqual(self.tracer.count, 2)
+
+    def test_publication_failure(self) -> None:
+        """Keeps the old complete hit if replacing it with a new one fails."""
+        previous = self._request()
+        path = next(self.cache.rglob("*.entry"))
+        before = path.read_bytes()
+        with mock.patch("os.replace", side_effect=OSError("disk full")):
+            fresh = self._request("refresh")
+        self.assertFalse(fresh.cached)
+        self.assertIsNotNone(fresh.trace)
+        self.assertNotEqual(fresh.trace, previous.trace)
+        self.assertIn("Cache write failed", fresh.diagnostics[-1])
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self._request().trace, previous.trace)
+        self.assertEqual(self.tracer.count, 2)
+
+    def test_commands(self) -> None:
+        """Lists, removes and clears entries from separate CLI processes."""
+        self._request()
+        (entry,) = codevis.inspect_cache(self.cache)
+        self.tracer.build = "other"
+        self._request()
+        for args, count in [
+            (["list", "--json"], 2),
+            (["remove", entry.key], 1),
+            (["clear"], 0),
+        ]:
+            result = subprocess.run(
+                ["codevis", "cache", *args, "--cache-dir", str(self.cache)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            entries = codevis.inspect_cache(self.cache)
+            self.assertEqual(len(entries), count)
+            if args[0] == "list":
+                self.assertEqual(
+                    json.loads(result.stdout),
+                    {
+                        "entries": [dataclasses.asdict(e) for e in entries],
+                        "total_bytes": sum(e.size_bytes for e in entries),
+                    },
+                )
+        self.assertEqual(self.tracer.count, 2)

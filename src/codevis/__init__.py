@@ -2,6 +2,12 @@
 
 from codevis_renderer_memory_map import RenderResult
 
+from codevis._cache import (
+    CacheEntry,
+    clear_cache,
+    inspect_cache,
+    remove_cache_entry,
+)
 from codevis._jobs import (
     Breakpoint,
     BreakpointResult,
@@ -26,6 +32,7 @@ from codevis._visualize import (
 __all__ = [
     "Breakpoint",
     "BreakpointResult",
+    "CacheEntry",
     "CacheIdentity",
     "CacheMode",
     "Job",
@@ -36,6 +43,9 @@ __all__ = [
     "VisualizationResult",
     "breakpoints",
     "breakpoints_file",
+    "clear_cache",
+    "inspect_cache",
+    "remove_cache_entry",
     "render",
     "renderers",
     "trace",
