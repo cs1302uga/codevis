@@ -84,14 +84,15 @@ jobs:
       - name: Test the workspace and contributor checks
         run: |
           uv run --locked python -m compileall -q .github/scripts tests src packages
-          uv run --locked python - <<'PY'
+          # With python -, spawned cache writers try to reopen <stdin>.
+          uv run --locked python -c '
           import unittest
 
           suite = unittest.defaultTestLoader.discover("tests")
           result = unittest.TextTestRunner(verbosity=2).run(suite)
           if not result.testsRun or result.skipped or not result.wasSuccessful():
               raise SystemExit("Required checks must run and pass without skips")
-          PY
+          '
       - name: Build and verify isolated wheel installs
         run: uv run --locked python .github/scripts/check_wheels.py
 

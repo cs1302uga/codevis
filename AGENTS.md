@@ -31,6 +31,8 @@ engine for breakpoint discovery and tracing. Start with the
   may add tracer implementation. Keep one root `uv.lock`.
 - `.github/` contains workflows, templates and checks. `tests/` covers
   contributor tools and `tests/integration/` checks installed wheels.
+  Run batch tests with an entry point that supports spawned processes.
+  Use the unittest command below or the PR workflow's `python -c` invocation.
   Keep snapshot tests in `packages/core/tests/`. The isolated core wheel
   runs them without the other packages or Java. Keep the
   [Java result examples](docs/java-results.md) independent of core.
