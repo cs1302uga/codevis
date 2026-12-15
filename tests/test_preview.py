@@ -28,7 +28,8 @@ class PreviewTest(unittest.TestCase):
         """Creates a source, stub engine and one committed observation."""
         folder = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(contextlib.chdir(folder))
-        self.root = pathlib.Path.cwd()
+        # Windows can report an 8.3 alias for the temporary directory.
+        self.root = pathlib.Path(folder).resolve(strict=True)
         self.file = self.root / "Main.java"
         self.file.write_text(_MAIN, encoding="utf-8")
         jar = self.root / "preview.jar"
