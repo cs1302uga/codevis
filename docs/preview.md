@@ -478,8 +478,13 @@ appears there.
 Native Codevis JSON preserves capture status and any extra output after
 the last snapshot. Use `--format modern` for the engine's original modern
 Java document. That document lacks the envelope's outcome and provenance.
-When export would also drop a known safeguard or later output, the CLI
-warns and refuses unless you supply `--allow-lossy`.
+The preview keeps the guest exit code on completion, guest exit or
+uncaught exception when the engine reports it. It ignores termination
+codes from timeouts and capture limits because they can reflect cleanup.
+When modern export would drop an observed exit code (including zero),
+a known safeguard or later output, the CLI warns and refuses unless
+you supply `--allow-lossy`. The CLI status still reports the command's
+result independently of the guest's code.
 
 If a pipe closes or stops accepting bytes, the reader may have only
 part of the trace. When `codevis trace` exits with status 3, check stderr

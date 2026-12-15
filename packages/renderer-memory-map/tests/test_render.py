@@ -691,6 +691,22 @@ class MemoryMapTest(unittest.TestCase):
             if matched:
                 self.assertIn(error, root.findtext("{*}desc") or "")
 
+    def test_exit_warning(self) -> None:
+        """Explains a failed guest exit on retry in either layout."""
+        trace = dataclasses.replace(
+            aliases(),
+            completeness="complete",
+            guest_outcome=core.GuestOutcome(exit_code=7),
+        )
+        saved = core.loads(native.dumps(trace))
+        self.assertEqual(maps.render(saved).status, "skipped")
+        for layout in ("desktop", "compact"):
+            result = maps.render(saved, layout=layout, allow_incomplete=True)
+            assert result.image
+            root = ElementTree.fromstring(result.image.svg)
+            self._warning(root)
+            self.assertIn("nonzero guest exit", root.findtext("{*}title") or "")
+
     def test_compact_warning(self) -> None:
         """Preserves long exception names without scaling down the map."""
         error = "java.lang.ArrayIndexOutOfBoundsException"

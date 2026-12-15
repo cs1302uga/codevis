@@ -1,0 +1,120 @@
+"""Checks independent guest exit evidence across adaptation and native I/O."""
+
+import dataclasses
+import json
+import unittest
+from types import SimpleNamespace
+
+import codevis_core as core
+from codevis_core import java, native
+
+_FEATURE = "guest.exit_code"
+
+
+class ExitCodeTest(unittest.TestCase):
+    """Checks that zero, missing and failed guest exits remain distinct."""
+
+    def test_adapt(self) -> None:
+        """Distinguishes observed exits even when no step was committed."""
+        result = SimpleNamespace(
+            diagnostics=(),
+            label_quality=None,
+            guest_outcome=("unknown", None),
+            capture=SimpleNamespace(
+                steps=(),
+                stdout=((), False),
+                stderr=((), False),
+                final_input=("unknown", None, None),
+                completeness="incomplete",
+                stop_reason=None,
+                provenance={},
+            ),
+        )
+        original = java.adapt(result).trace
+        assert original is not None
+        plain = native.dumps(original)
+        self.assertEqual(
+            json.loads(plain)["guest_outcome"], {"kind": "unknown"}
+        )
+        self.assertEqual(json.loads(plain)["required_features"], [])
+        for code in (0, 1, 7, -1):
+            with self.subTest(code=code):
+                result.guest_exit_code = code
+                adapted = java.adapt(result)
+                assert adapted.trace is not None
+                data = native.dumps(adapted.trace)
+                doc = json.loads(data)
+                self.assertEqual(doc["required_features"], [_FEATURE])
+                self.assertEqual(
+                    doc["guest_outcome"], {"kind": "unknown", "exit_code": code}
+                )
+                loaded = native.loads(data)
+                self.assertEqual(loaded.guest_outcome, adapted.guest_outcome)
+                self.assertEqual(loaded.guest_outcome.exit_code, code)
+                self.assertEqual(
+                    loaded.render_decision(), core.RenderDecision.NO_STEPS
+                )
+                self.assertFalse(loaded.cache_eligible)
+                edited = dataclasses.replace(
+                    loaded, guest_outcome=core.GuestOutcome()
+                )
+                self.assertEqual(native.dumps(edited), plain)
+        result.guest_outcome = ("uncaught_exception", "ExampleError")
+        result.guest_exit_code = 1
+        trace = java.adapt(result).trace
+        assert trace is not None
+        self.assertEqual(
+            native.loads(native.dumps(trace)).guest_outcome,
+            core.GuestOutcome("uncaught_exception", "ExampleError", 1),
+        )
+        result.capture = None
+        result.guest_outcome = None
+        with self.assertRaises(ValueError):
+            java.adapt(result)
+
+    def test_outcomes(self) -> None:
+        """Keeps exception evidence and requires permission for failed exits."""
+        trace = core.loads('{"steps":[{"callStack":[]}]}')
+        for outcome in (
+            core.GuestOutcome(exit_code=7),
+            core.GuestOutcome("uncaught_exception", "ExampleError", 1),
+        ):
+            saved = native.dumps(
+                dataclasses.replace(
+                    trace, completeness="complete", guest_outcome=outcome
+                )
+            )
+            loaded = native.loads(saved)
+            self.assertEqual(loaded.guest_outcome, outcome)
+            self.assertFalse(loaded.cache_eligible)
+            self.assertEqual(
+                loaded.render_decision(), core.RenderDecision.NEEDS_PERMISSION
+            )
+            self.assertEqual(
+                loaded.render_decision(allow_incomplete=True),
+                core.RenderDecision.MARKED,
+            )
+        successful = dataclasses.replace(
+            trace,
+            completeness="complete",
+            guest_outcome=core.GuestOutcome("success", exit_code=0),
+        )
+        self.assertTrue(native.loads(native.dumps(successful)).cache_eligible)
+
+    def test_invalid(self) -> None:
+        """Rejects inconsistent features, false successes and non-integers."""
+        doc = json.loads(native.dumps(core.Trace("java", ())))
+        doc["required_features"] = [_FEATURE]
+        with self.assertRaises(ValueError):
+            native.loads(json.dumps(doc))
+        for value in (None, False, True, 1.0, "7"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                doc["guest_outcome"]["exit_code"] = value
+                native.loads(json.dumps(doc))
+        doc["guest_outcome"]["exit_code"] = 7
+        for flags in ([], [_FEATURE, _FEATURE]):
+            doc["required_features"] = flags
+            with self.assertRaises(ValueError):
+                native.loads(json.dumps(doc))
+        with self.assertRaises(ValueError):
+            core.GuestOutcome("success", exit_code=7)

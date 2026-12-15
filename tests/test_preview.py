@@ -322,6 +322,33 @@ class PreviewTest(unittest.TestCase):
         )
         self.assertEqual(self.launch.call_count, 2)
 
+    def test_exit_codes(self) -> None:
+        """Reports guest exits independently of the preview process status."""
+        self.response["counters"]["guestExitCode"] = 0
+        status, data, _ = self._cli("Main.java", "-o", "-")
+        self.assertEqual(status, 0)
+        self.assertEqual(
+            core.loads(data).guest_outcome,
+            core.GuestOutcome("success", exit_code=0),
+        )
+        args = ["Main.java", "-o", "-", "--format", "modern"]
+        status, data, err = self._cli(*args)
+        self.assertEqual((status, data), (3, b""))
+        self.assertIn("guest exit code", err)
+        self.assertEqual(self._cli(*args, "--allow-lossy")[0], 0)
+        self.response.update(
+            status="failed", complete=False, stopReason="guest_exit"
+        )
+        self.response["counters"]["guestExitCode"] = 7
+        status, data, _ = self._cli("Main.java", "-o", "-")
+        self.assertEqual(status, 1)
+        failed = core.loads(data)
+        self.assertEqual(failed.guest_outcome, core.GuestOutcome(exit_code=7))
+        self.assertIsNone(failed.stop_reason)
+        self.response["counters"].clear()
+        _, data, _ = self._cli("Main.java", "-o", "-")
+        self.assertIsNone(core.loads(data).guest_outcome.exit_code)
+
     def test_stops(self) -> None:
         """Keeps later output separate and never guesses a guest result."""
         for reason, stop in [
@@ -338,11 +365,15 @@ class PreviewTest(unittest.TestCase):
                     stdout="AB",
                     diagnostics=["ExampleError"],
                 )
+                self.response["counters"]["guestExitCode"] = 1
                 status, data, err = self._cli("Main.java", "-o", "-")
                 self.assertEqual(status, 1)
                 self.assertIn(reason, err)
                 trace = core.loads(data)
                 self.assertEqual(trace.stop_reason, stop)
+                self.assertEqual(
+                    trace.guest_outcome.exit_code, 1 if stop is None else None
+                )
                 self.assertEqual(trace.output("stdout", 1), "A")
                 self.assertEqual(trace.output("stdout"), "AB")
                 self.assertEqual(

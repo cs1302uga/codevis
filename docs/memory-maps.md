@@ -206,6 +206,13 @@ from box 12 to box 34. The SVG title includes the warning and its cause.
 | 1 | ![Deadline, b points to 12](images/deadline-1-light.png) | ![Deadline, b points to 12 in dark mode](images/deadline-1-dark.png) |
 | 2 | ![Deadline, b points to 34](images/deadline-2-light.png) | ![Deadline, b points to 34 in dark mode](images/deadline-2-dark.png) |
 
+A nonzero guest exit also requires `allow_incomplete=True`. In this
+example the guest exited with code 7. The warning explains why the
+run stopped. The [native trace](native-traces.md#guest-process-exit-codes)
+retains the exact code.
+
+![Saved step with a nonzero guest exit warning](images/guest-exit-light.png)
+
 ## Results and limits
 
 - `rendered` includes an image. Review `limitations` for unknown capture
