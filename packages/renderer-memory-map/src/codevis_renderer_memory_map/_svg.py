@@ -38,6 +38,7 @@ class Canvas:
         paper: Diagram background.
         ink: Primary text.
         muted: Secondary text.
+        wait_edge: Softer outline of a suspended caller.
         edge: Box outlines and region divider.
         frame: Method background.
         card: Object background.
@@ -70,6 +71,7 @@ class Canvas:
         )
         ET.SubElement(self.root, "title").text = title
         ET.SubElement(self.root, "desc").text = description
+        self.wait_edge = "#768497" if dark else "#8793a4"
         if dark:
             self.paper, self.ink, self.muted = "#131416", "#dfe4eb", "#c9cdd3"
             self.edge, self.frame, self.card = "#94a3b8", "#1c2736", "#252b34"

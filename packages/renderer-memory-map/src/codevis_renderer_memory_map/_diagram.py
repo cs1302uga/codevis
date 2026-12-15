@@ -549,25 +549,21 @@ def _targets(card: _Card) -> list[str]:
 def _place_arrays(
     heap: dict[str, _Card],
     stack: list[_Card],
-    compact: bool,
     font: ImageFont.FreeTypeFont,
     top: int,
     left: int,
-    bottom: int,
-) -> tuple[int, int, dict[str, int], str | None] | None:
+) -> tuple[int, int, dict[str, int]] | None:
     """Packs a forest of arrays with sibling rows before shared records.
 
     Args:
         heap: Visible objects, positioned in place on success.
         stack: Positioned frames and static fields.
-        compact: Use a single column of array groups.
         font: Font used for measurement.
         top: First available heap coordinate.
         left: Horizontal origin of the heap.
-        bottom: Bottom of the last frame.
 
     Returns:
-        Width, bottom, record lanes and optional root under the stack.
+        Width, bottom and record lanes.
         Returns None for graphs requiring general routing.
     """
     refs = [k for c in stack for k in _targets(c)]
@@ -612,12 +608,7 @@ def _place_arrays(
         return None
 
     for card in heap.values():
-        if (
-            compact
-            or (card.kind in ("outer", "array") and rows)
-            or card.kind == "object"
-        ):
-            card.measure(font, True)
+        card.measure(font, True)
         if card.kind == "outer":
             index_width = math.ceil(font.getlength(str(len(card.rows))))
             card.width = max(
@@ -626,32 +617,11 @@ def _place_arrays(
                 card.cell + index_width + 30,
                 math.ceil(font.getlength(card.detail) * 12 / 14) + 20,
             )
-    # Rows below the caller need one outside lane each. A horizontal
-    # exit from any cell except the last would cross its siblings.
-    last = roots[-1]
-    siblings = set(_targets(heap[last]))
-    spare = stack[-1].width - 12 - 10 * len(siblings)
-    fold = (
-        not compact
-        and len(roots) > 1
-        and heap[last].kind == "outer"
-        and refs.count(last) == 1
-        and stack[-1].kind == "frame"
-        and last in _targets(stack[-1])
-        and len(records) == 1
-        and max(heap[k].width for k in siblings | {last}) <= spare
-        and all(not any(r.target for r in heap[k].rows[:-1]) for k in siblings)
-        and all(not _targets(heap[k]) for k in arrays if k not in siblings)
-    )
-    if fold:
-        stack[-1].inset = 20
     y = top
     width = 184
-    folded_end = 0
     for key in roots:
         root = heap[key]
-        folded = fold and key == last
-        root.x, root.y = (_MARGIN, bottom + 48) if folded else (left, y)
+        root.x, root.y = left, y
         right = root.x + root.width
         if root.kind == "array":
             root.width = max(root.width, 234)
@@ -661,24 +631,19 @@ def _place_arrays(
             end += 8 * len(_targets(root))
         if root.kind == "outer":
             children = [heap[k] for k in _targets(root)]
-            minimum = 108 if compact else min(172, spare) if folded else 172
+            minimum = 108
             column = max([minimum, *(c.width for c in children)])
-            row_y = end + 26 if folded else root.y
+            row_y = root.y
             for child in children:
                 child.width = column
-                child.x = root.x if folded else right + 18
+                child.x = right + 18
                 child.y = row_y
                 row_y += child.height + 14 + 8 * len(_targets(child))
             if children:
                 end = max(end, row_y - 14)
                 right = max(right, children[0].x + column)
-        if folded:
-            folded_end = end
-        else:
-            width = max(width, right - left)
-            y = end + 30
-    if fold:
-        y = max(y, max(heap[k].y + heap[k].header for k in siblings))
+        width = max(width, right - left)
+        y = end + 30
     lanes = {}
     for key in records:
         obj = heap[key]
@@ -694,16 +659,14 @@ def _place_arrays(
         width = max(width, obj.width)
         y = end + 30
     for i, key in enumerate(records):
-        lanes[key] = left - 12 if fold else left + width + 8 + 7 * i
-    if not fold:
-        width += 7 * len(lanes) + 1
-    return width, max(folded_end, y - 30), lanes, last if fold else None
+        lanes[key] = left + width + 8 + 7 * i
+    width += 7 * len(lanes) + 1
+    return width, y - 30, lanes
 
 
 def _place_heap(
     heap: dict[str, _Card],
     stack: list[_Card],
-    compact: bool,
     font: ImageFont.FreeTypeFont,
     top: int,
     left: int,
@@ -713,7 +676,6 @@ def _place_heap(
     Args:
         heap: Measured objects in reading order.
         stack: Static and frame cards.
-        compact: Whether to pack the phone view.
         font: Font for measuring the optional narrow rows.
         top: Space above the first object.
         left: Left edge of the primary column.
@@ -738,7 +700,7 @@ def _place_heap(
     }
     roots = [r.target for c in stack for r in c.rows if r.target is not None]
     # A side column must leave the stack's entry routes unobstructed.
-    if compact and (
+    if (
         len(heap) - len(leaves) < 2
         or not roots
         or not stack[-1].inset
@@ -750,16 +712,16 @@ def _place_heap(
         leaves.clear()
     keys = [k for k in heap if k not in leaves]
     primary = [heap[k] for k in keys]
-    if compact and leaves:
+    if leaves:
         for card in heap.values():
             card.measure(font, True)
-    if compact and not leaves:
+    if not leaves:
         for card, following in zip(primary, keys[1:], strict=False):
             if card.kind == "object" and [
                 r.target for r in card.rows if r.target is not None
             ] == [following]:
                 card.inset = 48
-    minimum = (131 if leaves else 262) if compact else 184
+    minimum = 131 if leaves else 262
     span = max([minimum, *(c.width + c.inset for c in primary)])
     side = max((heap[k].width for k in leaves), default=0)
     lanes: dict[str, int] = {}
@@ -790,7 +752,7 @@ def _place_heap(
         y = bottom + 24
         if card.kind == "array":
             y += 10 * sum(r.target is not None for r in card.rows)
-    gap = (17 if compact else 46) + 12 * len(lanes)
+    gap = 17 + 12 * len(lanes)
     for k in leaves:
         heap[k].x, heap[k].width = left + span + gap, side
     width = span + (gap + side if leaves else gap if lanes else 0)
@@ -845,22 +807,20 @@ def _bounds_notice(trace: core.Trace) -> list[str]:
     ]
 
 
-def draw(
+def draw_compact(
     snapshot: core.Snapshot,
     step: int,
     theme: str,
     warning: str,
-    compact: bool,
     trace: core.Trace,
 ) -> str:
-    """Draws a snapshot with the stack beside or above the objects.
+    """Draws a compact snapshot with all objects below the stack.
 
     Args:
         snapshot: Validated Java state.
         step: Displayed step number.
         theme: Validated palette name.
         warning: Optional incomplete-run message.
-        compact: Stack the two regions in a narrow embed.
         trace: Source of adjacent frames, initial state and terminal evidence.
 
     Returns:
@@ -878,7 +838,7 @@ def draw(
     frames = stack[1:] if statics else stack
     if statics and statics.width > 262:
         statics.measure(font, True)
-    if compact and frames and heap:
+    if frames and heap:
         last = frames[-1]
         destinations = [r.target for r in last.rows if r.target is not None]
         if destinations and destinations[0] == next(iter(heap)):
@@ -889,11 +849,7 @@ def draw(
                 for r in root.rows
             )
             last.inset = 20 if linked else 58
-    if not compact and frames and any(c.kind == "outer" for c in heap.values()):
-        frames[-1].width += 20
-    frame_width = max(
-        [262 if compact else 184, *(c.width + c.inset for c in stack)]
-    )
+    frame_width = max([262, *(c.width + c.inset for c in stack)])
     extent = sum(c.height + 14 for c in frames)
     frame_width, reserved = _stack_space(
         trace,
@@ -908,12 +864,11 @@ def draw(
         for row in card.rows:
             if row.target is not None:
                 stack_ids.setdefault(row.target, len(stack_ids))
-    gap = max(48, 24 + 12 * len(stack_ids))
     notice = _text(warning)
     if len(notice) > 4096:
         raise LayoutError("Warning too long to draw")
     lines = [notice] if notice else []
-    if compact and notice:
+    if notice:
         lines = textwrap.wrap(notice, width=30, replace_whitespace=False)
     details = _bounds_notice(trace) if warning else []
     if details:
@@ -927,16 +882,13 @@ def draw(
         card.x, card.y, card.width = _MARGIN, y, frame_width
         y += card.height + 14
     bottom = y - 14 if frames else y + 24
-    heap_x = _MARGIN if compact else _MARGIN + frame_width + gap
-    heap_y = bottom + 46 if compact else top + 32
-    packed = _place_arrays(heap, stack, compact, font, heap_y, heap_x, bottom)
-    folded = None
+    heap_x = _MARGIN
+    heap_y = bottom + 46
+    packed = _place_arrays(heap, stack, font, heap_y, heap_x)
     if packed:
-        heap_w, heap_end, lanes, folded = packed
+        heap_w, heap_end, lanes = packed
     else:
-        heap_w, heap_end, lanes = _place_heap(
-            heap, stack, compact, font, heap_y, heap_x
-        )
+        heap_w, heap_end, lanes = _place_heap(heap, stack, font, heap_y, heap_x)
     heap_edge = heap_x + heap_w
     width = max(_MARGIN + frame_width, heap_edge) + _MARGIN
     outer_edge = max(
@@ -951,16 +903,15 @@ def draw(
         )
     else:
         outer_edge = max(outer_edge, heap_edge)
-    if compact:
-        # Outer lanes run beside the heap until their group begins.
-        outside = len(stack_ids) - int(bool(stack and stack[-1].inset))
-        if outside:
-            width = max(
-                width,
-                _MARGIN + frame_width + 8 * outside + 3,
-                outer_edge + 8 * outside + 3,
-            )
-        width = max(width, 288)
+    # Outer lanes run beside the heap until their group begins.
+    outside = len(stack_ids) - int(bool(stack and stack[-1].inset))
+    if outside:
+        width = max(
+            width,
+            _MARGIN + frame_width + 8 * outside + 3,
+            outer_edge + 8 * outside + 3,
+        )
+    width = max(width, 288)
     for line in lines:
         width = max(width, math.ceil(font.getlength(line)) + 2 * _MARGIN)
     height = max(bottom, heap_end) + _MARGIN
@@ -988,8 +939,6 @@ def draw(
         ("Stack memory", _MARGIN, top, frame_width),
         ("Heap memory", heap_x, heap_y - 32, heap_w),
     ):
-        if not compact:
-            canvas.rect(x, base, span, 23, canvas.band, radius=3)
         canvas.text(
             x + span // 2,
             base + 16,
@@ -1014,17 +963,7 @@ def draw(
         for x, mid, key in card.paint(canvas):
             target = heap[key]
             slot = stack_ids[key]
-            if key == folded:
-                entry = target.x + 48
-                arrow = Arrow(
-                    x,
-                    mid,
-                    f"H{card.x + card.width - 10} V{bottom + 10} H{entry}",
-                    entry,
-                    target.y,
-                    "top",
-                )
-            elif compact and target is first and stack[-1].inset:
+            if target is first and stack[-1].inset:
                 right = card.x + card.width
                 if (
                     heap_w > target.width
@@ -1043,7 +982,7 @@ def draw(
                     )
                 arrow = Arrow(x, mid, bends, entry, target.y, "top")
                 crossing.add(entry)
-            elif compact and (packed or target.width < heap_w and not lanes):
+            elif packed or target.width < heap_w and not lanes:
                 lane = outer_edge + 8 * (slot + 1 - int(bool(stack[-1].inset)))
                 entry = target.x + 55
                 arrow = Arrow(
@@ -1054,7 +993,7 @@ def draw(
                     target.y,
                     "top",
                 )
-            elif compact:
+            else:
                 lane = outer_edge + 8 * (slot + 1 - int(bool(stack[-1].inset)))
                 end = target.y + 16
                 arrow = Arrow(
@@ -1065,50 +1004,11 @@ def draw(
                     end,
                     "right",
                 )
-            else:
-                lane = card.x + card.width + 12 + slot * 12
-                end = (
-                    paths[key][0].end_y
-                    if key in paths
-                    else mid
-                    if target.y + 10 <= mid <= target.y + target.height - 10
-                    else target.y + 16
-                )
-                arrow = Arrow(x, mid, f"H{lane} V{end}", target.x, end, "left")
-                crossing.add(end)
-                if target is first and target.height >= 94:
-                    crossing.update((target.y + 50, target.y + 84))
             paths.setdefault(key, []).append(arrow)
-    if compact:
-        center = heap_x + heap_w // 2
-        for start, end in ((_MARGIN, center - 56), (center + 56, heap_edge)):
-            canvas.divider(heap_y - 21, start, end, crossing, vertical=False)
-    else:
-        canvas.divider(
-            heap_x - 17,
-            top,
-            bottom if folded else max(bottom, heap_end),
-            crossing,
-            vertical=True,
-        )
-    if folded:
-        mid_x = _MARGIN + frame_width // 2
-        for start, end in (
-            (_MARGIN, mid_x - 55),
-            (mid_x + 55, _MARGIN + frame_width),
-        ):
-            canvas.divider(
-                bottom + 29, start, end, {_MARGIN + 48}, vertical=False
-            )
-        canvas.text(
-            _MARGIN + frame_width // 2,
-            bottom + 34,
-            "Heap memory",
-            bold=True,
-            center=True,
-            color=canvas.heading,
-        )
-    _connect_heap(canvas, heap, lanes, paths, bool(packed), folded, first)
+    center = heap_x + heap_w // 2
+    for start, end in ((_MARGIN, center - 56), (center + 56, heap_edge)):
+        canvas.divider(heap_y - 21, start, end, crossing, vertical=False)
+    _connect_heap(canvas, heap, lanes, paths, bool(packed), first)
     canvas.arrows(paths)
     return ElementTree.tostring(canvas.root, encoding="unicode")
 
@@ -1119,7 +1019,6 @@ def _connect_heap(
     lanes: dict[str, int],
     paths: dict[str, list[Arrow]],
     packed: bool,
-    folded: str | None,
     first: _Card | None,
 ) -> None:
     """Draws objects and appends their outgoing routes to the stack paths.
@@ -1130,7 +1029,6 @@ def _connect_heap(
         lanes: Outside track coordinates by destination.
         paths: Routes grouped by target for a shared arrowhead.
         packed: Whether array rows sit together beside their parent.
-        folded: Root below the caller if space permits.
         first: First visible object in the heap.
     """
     for card in heap.values():
@@ -1140,12 +1038,7 @@ def _connect_heap(
             target = heap[key]
             if packed and card.kind == "array":
                 lane = lanes[key]
-                if folded:
-                    end = target.y + target.height // 2
-                    arrow = Arrow(
-                        x, mid, f"H{lane} V{end}", target.x, end, "left"
-                    )
-                elif (
+                if (
                     card.y + card.height
                     < target.y
                     <= card.y + card.height + 30 + 8 * len(origins)
