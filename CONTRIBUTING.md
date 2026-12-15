@@ -15,6 +15,10 @@ For [execution reuse](docs/preview.md#reuse-a-previous-execution),
 use a private cache and count guest side effects in separate processes.
 Test a changed and restored dependency, and verify that a hit preserves
 provenance and eligible label notices.
+For [batch tracing](docs/preview.md#trace-independent-programs), tie each
+observation to its input independently of the returned tuple. Force two
+equal requests to finish in reverse order with synchronization, then
+check the next hit from a new session. Repeat with a failed second job.
 Never commit the JAR, private inputs, cache entries or captured data.
 
 ## Local setup

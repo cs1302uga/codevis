@@ -23,7 +23,9 @@ engine for breakpoint discovery and tracing. Start with the
   output outside the tracer handoff. The root package owns the
   [execution cache](docs/preview.md#reuse-a-previous-execution).
   Match verified inputs and builds, keep the cache off by default and
-  run guests outside the storage lock.
+  run guests outside the storage lock. For [batch tracing](docs/preview.md#trace-independent-programs),
+  select hits before dispatch, run every miss independently and publish
+  the last eligible result per key in input order.
   The libraries under `packages/` are
   `core`, `renderer-memory-map` and `tracer-java`. Only isolated implementers
   may add tracer implementation. Keep one root `uv.lock`.

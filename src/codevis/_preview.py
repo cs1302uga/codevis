@@ -295,24 +295,6 @@ def _engine(
     return java, jar, roots, env, notice
 
 
-def run(job: _jobs.Job) -> _jobs.TraceResult:
-    """Starts one external engine for one trusted program.
-
-    Args:
-        job: Explicit execution settings and inputs.
-
-    Returns:
-        Engine diagnostics and any usable trace, without retrying the guest.
-
-    Raises:
-        OSError: A file or JDK executable cannot be accessed.
-        ValueError: The engine or the source request is misconfigured.
-        KeyboardInterrupt: The caller interrupted execution.
-    """
-    _, execute = prepare(job, identify=False)
-    return execute()
-
-
 def _fingerprint(paths: list[pathlib.Path]) -> str:
     """Identifies installed build files by content, including their order.
 
@@ -349,6 +331,10 @@ def prepare(
         ValueError: The engine or source configuration is invalid.
     """
     source, _ = _source(job)
+    # Reject invalid text before an earlier batch position can run.
+    job.stdin.encode()
+    for argument in job.args:
+        argument.encode()
     engine = _engine(job.options)
     java, jar, roots, env, _ = engine
     # Discovered sources can be absent from the engine's source inventory.
