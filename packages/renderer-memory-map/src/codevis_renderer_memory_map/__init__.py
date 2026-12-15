@@ -98,6 +98,54 @@ class RenderResult:
     limitations: tuple[str, ...] = ()
 
 
+def supports(language: str) -> bool:
+    """Checks language support without loading a trace.
+
+    Args:
+        language: Trace language identifier.
+
+    Returns:
+        Whether this renderer can draw the language.
+    """
+    return language == "java"
+
+
+def validate_options(
+    step: int,
+    theme: str,
+    layout: str,
+    width: int | None,
+    allow_incomplete: bool,
+) -> None:
+    """Checks display settings that are known before a trace exists.
+
+    Args:
+        step: One-based snapshot number.
+        theme: Light or dark palette.
+        layout: Desktop or compact arrangement.
+        width: Available CSS pixels, if specified.
+        allow_incomplete: Permission to mark incomplete images.
+
+    Raises:
+        ValueError: Unsupported palette, layout or nonpositive width.
+        IndexError: The requested step is not a positive integer.
+        TypeError: The width or permission has the wrong type.
+    """
+    if type(step) is not int or step < 1:
+        raise IndexError("Step must be a positive integer")
+    if type(allow_incomplete) is not bool:
+        raise TypeError("Expected a boolean allow_incomplete")
+    if theme not in ("light", "dark"):
+        raise ValueError("Expected a light or dark theme")
+    if layout not in ("desktop", "compact"):
+        raise ValueError("Expected a desktop or compact layout")
+    if width is not None:
+        if isinstance(width, bool) or not isinstance(width, int):
+            raise TypeError("Expected a whole number of CSS pixels")
+        if width <= 0:
+            raise ValueError("Expected a positive width")
+
+
 def render(
     trace: core.Trace | str | pathlib.Path,
     *,
@@ -130,20 +178,12 @@ def render(
         TypeError: Invalid permission flag or noninteger width.
         IndexError: The step is outside a nonempty trace.
     """
-    if theme not in ("light", "dark"):
-        raise ValueError("Expected a light or dark theme")
-    if layout not in ("desktop", "compact"):
-        raise ValueError("Expected a desktop or compact layout")
-    if width is not None:
-        if isinstance(width, bool) or not isinstance(width, int):
-            raise TypeError("Expected a whole number of CSS pixels")
-        if width <= 0:
-            raise ValueError("Expected a positive width")
+    validate_options(step, theme, layout, width, allow_incomplete)
     if not isinstance(trace, core.Trace):
         trace = core.load(trace)
     snapshot = trace.snapshot(step) if trace.steps else None
     decision = trace.render_decision(
-        supported=trace.language == "java", allow_incomplete=allow_incomplete
+        supported=supports(trace.language), allow_incomplete=allow_incomplete
     )
     skips = {
         core.RenderDecision.NO_STEPS: "No recorded steps",

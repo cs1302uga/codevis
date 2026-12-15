@@ -5,10 +5,12 @@ The core preview can inspect snapshots, exchange native trace files and
 [adapt in-memory Java results](docs/java-results.md). It can also
 [read modern Java JSON](docs/modern-java.md) without a JDK.
 Use `codevis list` to see the bundled tracers and renderers without a JDK.
-The [internal Java preview](docs/preview.md) can find executable lines with
-`codevis breakpoints` or run a trusted program with `codevis trace`.
-Both operations are available from Python and require a separately
-supplied engine and a JDK.
+Use `codevis render trace.json -o map.svg` to draw a saved step without
+running the program. The [internal Java preview](docs/preview.md) can
+find executable lines with `codevis breakpoints`, record a trusted program
+with `codevis trace` or draw it in one run with `codevis visualize`.
+These three commands require a separately supplied engine and a JDK.
+All five operations are available from Python.
 
 With uv 0.13.15 and standard CPython 3.14, run these commands from the
 repository root.

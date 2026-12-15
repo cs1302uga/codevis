@@ -5,6 +5,7 @@ import io
 import json
 import os
 import pathlib
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -92,13 +93,14 @@ class PreviewTest(unittest.TestCase):
         )
 
     def _cli(
-        self, *args: str, command: str = "trace"
+        self, *args: str, command: str = "trace", input_bytes: bytes = b"42\n"
     ) -> tuple[int, bytes, str]:
         """Runs the console entry point with isolated streams.
 
         Args:
             *args: Arguments following the command.
             command: Root CLI operation.
+            input_bytes: Standard input for a guest or a piped trace.
 
         Returns:
             Status, exact stdout bytes and diagnostics.
@@ -109,7 +111,7 @@ class PreviewTest(unittest.TestCase):
         with (
             mock.patch.object(sys, "argv", ["codevis", command, *args]),
             mock.patch.object(
-                sys, "stdin", io.TextIOWrapper(io.BytesIO(b"42\n"))
+                sys, "stdin", io.TextIOWrapper(io.BytesIO(input_bytes))
             ),
             contextlib.redirect_stdout(output),
             contextlib.redirect_stderr(error),
@@ -529,3 +531,219 @@ class PreviewTest(unittest.TestCase):
             self.launch.call_args.kwargs["env"]["JAVA_TOOL_OPTIONS"], "-Xmx256m"
         )
         self.launch.assert_called_once()
+
+    def test_visualize_once(self) -> None:
+        """Keeps both original results and redraws without a JDK or tracer."""
+        result = codevis.visualize_file(self.file, args=["hello"], stdin="42")
+        self.assertEqual(self.guest_input, b"42")
+        assert result.trace_result and result.trace
+        assert result.render_result and result.image
+        self.assertFalse(result.trace_result.cached)
+        self.assertEqual(result.render_result.status, "rendered")
+        self.assertIs(result.trace_result.trace, result.trace)
+        self.assertIs(result.render_result.image, result.image)
+        self.assertIsNone(result.reason)
+        self.assertIn("<svg", result.image.svg)
+        saved = self.root / "a saved trace.json"
+        data = native.dumps(result.trace)
+        saved.write_bytes(data)
+        with (
+            mock.patch.dict(os.environ, CODEVIS_PREVIEW_JAR=""),
+            mock.patch("shutil.which", side_effect=AssertionError),
+        ):
+            self.assertEqual(codevis.render(saved).image, result.image)
+            dark = codevis.render(result.trace, theme="dark", width=640)
+            assert dark.image
+            self.assertNotEqual(dark.image.svg, result.image.svg)
+            status, svg, _ = self._cli("-", command="render", input_bytes=data)
+            self.assertEqual((status, svg), (0, result.image.svg.encode()))
+            status, png, _ = self._cli(
+                str(saved),
+                "--theme",
+                "dark",
+                "--width",
+                "640",
+                "--format",
+                "png",
+                command="render",
+            )
+            self.assertEqual((status, png), (0, dark.image.to_png()))
+            self.assertEqual(
+                self._cli(
+                    str(saved), "-o", str(saved), "--force", command="render"
+                )[0],
+                3,
+            )
+            self.assertEqual(self._cli("-", command="render")[0], 2)
+        self.assertEqual(saved.read_bytes(), data)
+        self.launch.assert_called_once()
+
+    def test_supplied_renderer(self) -> None:
+        """Preflights Java support and keeps captures on a failed attempt."""
+        tracer = mock.Mock(side_effect=codevis.trace)
+        renderer = mock.Mock()
+        renderer.supports.return_value = False
+        job = codevis.Job.from_text("Main.java")
+        refused = codevis.visualize(job, tracer=tracer, renderer=renderer)
+        self.assertIsNone(refused.trace_result)
+        assert refused.render_result and refused.reason
+        self.assertEqual(refused.render_result.status, "skipped")
+        self.assertIn("java", refused.reason)
+        tracer.assert_not_called()
+        renderer.render.assert_not_called()
+        self.launch.assert_not_called()
+        renderer.supports.return_value = True
+        renderer.render.side_effect = OSError("font unavailable")
+        result = codevis.visualize(job, tracer=tracer, renderer=renderer)
+        tracer.assert_called_once_with(job)
+        self.assertEqual(self.launch.call_args.kwargs["input"], b"Main.java")
+        renderer.render.assert_called_once()
+        assert result.trace and result.render_result
+        self.assertIs(renderer.render.call_args.args[0], result.trace)
+        self.assertEqual(result.render_result.status, "failed")
+        self.assertEqual(result.reason, "font unavailable")
+        self.assertIsNone(result.image)
+        self.assertIsNotNone(codevis.render(result.trace).image)
+        renderer.render.side_effect = RuntimeError("unexpected defect")
+        with self.assertRaisesRegex(RuntimeError, "unexpected defect"):
+            codevis.render(result.trace, renderer=renderer)
+        renderer.close.assert_not_called()
+        self.launch.assert_called_once()
+
+    def test_visualization_preflight(self) -> None:
+        """Refuses invalid settings, conflicting formats and unsafe paths."""
+        target = self.root / "existing.svg"
+        target.write_bytes(b"prior")
+        for args, status in [
+            (["--step", "0"], 2),
+            (["--width", "-1"], 2),
+            (["--format", "svg", "-o", "figure.png"], 2),
+            (["-o", str(target)], 3),
+            (["-o", "Main.java", "--force"], 3),
+        ]:
+            with self.subTest(args=args):
+                self.assertEqual(
+                    self._cli("Main.java", *args, command="visualize")[0],
+                    status,
+                )
+        with self.assertRaises(ValueError):
+            codevis.visualize(_MAIN, width=0)
+        with self.assertRaises(TypeError):
+            codevis.visualize(codevis.Job.from_file(self.file), args=["a"])
+        self.assertEqual(target.read_bytes(), b"prior")
+        self.launch.assert_not_called()
+
+    def test_visualization_cli(self) -> None:
+        """Uses standard execution settings and delivers only the image."""
+        target = self.root / "one.PNG"
+        status, data, err = self._cli(
+            "Main.java",
+            "-o",
+            str(target),
+            "--stdin",
+            "-",
+            "--",
+            "hello",
+            command="visualize",
+        )
+        self.assertEqual((status, data), (0, b""))
+        self.assertIn("compiler note", err)
+        self.assertTrue(target.read_bytes().startswith(b"\x89PNG"))
+        self.assertEqual(self.guest_input, b"42\n")
+        self.assertIn("hello", self.launch.call_args.args[0])
+        self.assertFalse(list(self.root.glob("*.trace.json")))
+        self.launch.assert_called_once()
+
+    def test_visualization_failure(self) -> None:
+        """Distinguishes an absent capture from a missed step after tracing."""
+        out = codevis.visualize(_MAIN, step=2)
+        assert out.render_result and out.trace
+        self.assertEqual(out.render_result.status, "skipped")
+        self.assertIn("Step", out.reason or "")
+        self.response.update(
+            status="failed",
+            complete=False,
+            trace=None,
+            stopReason="compile_error",
+        )
+        failed = codevis.visualize_file("Main.java")
+        assert failed.trace_result
+        self.assertEqual(failed.trace_result.failure, "compile_error")
+        self.assertIsNone(failed.render_result)
+        status, data, _ = self._cli("Main.java", command="visualize")
+        self.assertEqual((status, data), (1, b""))
+        self.assertFalse(list(self.root.glob("*.trace.json")))
+
+    def test_visualization_retry(self) -> None:
+        """Recovers one skipped capture and redraws it without another run."""
+        self.response.update(
+            status="failed",
+            complete=False,
+            stopReason="guest_exception",
+            diagnostics=["ArrayIndexOutOfBoundsException"],
+        )
+        folder = self.root / "student examples"
+        folder.mkdir()
+        target = folder / "result.svg"
+        target.write_bytes(b"prior")
+        status, data, err = self._cli(
+            "Main.java", "--force", "-o", str(target), command="visualize"
+        )
+        self.assertEqual((status, data), (3, b""))
+        self.assertEqual(target.read_bytes(), b"prior")
+        (saved,) = folder.glob("*.trace.json")
+        self.assertIn("--allow-incomplete", err)
+        self.assertIn(str(saved), err)
+        if os.name != "nt":
+            self.assertEqual(
+                shlex.split(err.split("Retry: ")[1]),
+                ["codevis", "render", str(saved), "--allow-incomplete"],
+            )
+            self.assertEqual(saved.stat().st_mode & 0o077, 0)
+        status, data, _ = self._cli(
+            str(saved), "--allow-incomplete", command="render"
+        )
+        self.assertEqual(status, 0)
+        self.assertIn(b"Incomplete run", data)
+        self.launch.assert_called_once()
+        status, data, _ = self._cli(
+            "Main.java", "--allow-incomplete", command="visualize"
+        )
+        self.assertEqual(status, 1)
+        self.assertIn(b"Incomplete run", data)
+
+    def test_missing_step(self) -> None:
+        """Keeps a short capture and never retries an invalid step number."""
+        status, data, err = self._cli(
+            "Main.java", "--step", "12", "-o", "frame.svg", command="visualize"
+        )
+        self.assertEqual((status, data), (3, b""))
+        self.assertIn("Retry: codevis render", err)
+        self.assertNotIn("--step 12", err)
+        (saved,) = self.root.glob("*.trace.json")
+        status, data, _ = self._cli(
+            str(saved), "--step", "12", command="render"
+        )
+        self.assertEqual((status, data), (2, b""))
+        self.assertEqual(list(self.root.glob("*.trace.json")), [saved])
+        self.launch.assert_called_once()
+
+    def test_drawing_error(self) -> None:
+        """Recovers one fresh trace on an interrupted or failed drawing."""
+        for error, expected in [(KeyboardInterrupt(), 130), (OSError(), 3)]:
+            with self.subTest(error=error):
+                folder = self.root / str(expected)
+                folder.mkdir()
+                target = folder / "frame.svg"
+                with mock.patch(
+                    "codevis_renderer_memory_map.render", side_effect=error
+                ):
+                    status, data, err = self._cli(
+                        "Main.java", "-o", str(target), command="visualize"
+                    )
+                self.assertEqual((status, data), (expected, b""))
+                self.assertFalse(target.exists())
+                self.assertIn("Retry: codevis render", err)
+                (saved,) = folder.glob("*.trace.json")
+                self.assertEqual(core.load(saved).output("stdout"), "A")
+        self.assertEqual(self.launch.call_count, 2)

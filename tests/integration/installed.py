@@ -98,14 +98,22 @@ class InstalledWheel(unittest.TestCase):
         for command in ("render", "visualize"):
             with self.subTest(command=command):
                 result = subprocess.run(
-                    ["codevis", command],
+                    ["codevis", command, "--help"],
                     check=False,
                     capture_output=True,
                     text=True,
                 )
-                self.assertEqual(result.returncode, 2)
-                self.assertFalse(result.stdout)
-                self.assertIn("not yet supported", result.stderr)
+                self.assertEqual(result.returncode, 0)
+                self.assertIn("--allow-incomplete", result.stdout)
+                self.assertFalse(result.stderr)
+        result = subprocess.run(
+            ["codevis", "render", "-", "--format", "png"],
+            check=False,
+            input=b'{"format":"modern","steps":[{"callStack":[]}]}',
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.startswith(b"\x89PNG"))
 
 
 if __name__ == "__main__":

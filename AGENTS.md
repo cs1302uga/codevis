@@ -17,9 +17,10 @@ engine for breakpoint discovery and tracing. Start with the
 - `.agents/` holds shared rules, skills, review guidance and license records.
   Keep local notes in ignored `.agents/memory/`. Never store secrets there.
 - `src/codevis/` owns the CLI, integrated jobs and migration adapter.
-  Listing must work without Java. Breakpoint discovery must never run a
-  guest. Keep preview code, the external JAR and its output outside the
-  tracer handoff.
+  Listing and saved-trace rendering must work without Java. Breakpoint
+  discovery must never run a guest. Keep a visualization's trace available
+  after a drawing failure. Keep preview code, the external JAR and its
+  output outside the tracer handoff.
   The libraries under `packages/` are
   `core`, `renderer-memory-map` and `tracer-java`. Only isolated implementers
   may add tracer implementation. Keep one root `uv.lock`.
