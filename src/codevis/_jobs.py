@@ -4,6 +4,7 @@ import dataclasses
 import os
 import pathlib
 from collections.abc import Callable, Sequence
+from typing import Protocol
 
 import codevis_core as core
 
@@ -211,6 +212,40 @@ class TraceResult:
 type Tracer = Callable[[Job], TraceResult]
 
 
+def _as_job(
+    source: str | Job,
+    stdin: str | None,
+    args: Sequence[str] | None,
+    options: TraceOptions | None,
+) -> Job:
+    """Prepares a single job without treating a string as a filename.
+
+    Args:
+        source: Java text or an existing request.
+        stdin: Guest input for text only.
+        args: Guest arguments for text only.
+        options: Execution settings for text only.
+
+    Returns:
+        A job ready for compilation or tracing.
+
+    Raises:
+        TypeError: A job was combined with separate inputs.
+    """
+    if isinstance(source, Job):
+        if stdin is not None or args is not None or options is not None:
+            raise TypeError("Supply execution inputs on the job only")
+        job = source
+    else:
+        job = Job.from_text(
+            source,
+            stdin="" if stdin is None else stdin,
+            args=() if args is None else args,
+            options=TraceOptions() if options is None else options,
+        )
+    return job
+
+
 def trace(
     source: str | Job,
     *,
@@ -238,17 +273,7 @@ def trace(
         ValueError: Invalid configuration or unsupported source selection.
         KeyboardInterrupt: Interrupted while tracing, after cleanup.
     """
-    if isinstance(source, Job):
-        if stdin is not None or args is not None or options is not None:
-            raise TypeError("Supply execution inputs on the job only")
-        job = source
-    else:
-        job = Job.from_text(
-            source,
-            stdin="" if stdin is None else stdin,
-            args=() if args is None else args,
-            options=TraceOptions() if options is None else options,
-        )
+    job = _as_job(source, stdin, args, options)
     if tracer is None:
         from codevis import _preview
 
@@ -283,6 +308,114 @@ def trace_file(
         KeyboardInterrupt: Interrupted while tracing, after cleanup.
     """
     return trace(
+        Job.from_file(path, stdin=stdin, args=args, options=options),
+        tracer=tracer,
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class Breakpoint:
+    """One executable line reported by the Java compiler.
+
+    Attributes:
+        file: Logical source path, or None for unnamed source text.
+        line: One-based line number in that source.
+    """
+
+    file: str | None
+    line: int
+
+
+@dataclasses.dataclass(frozen=True)
+class BreakpointResult:
+    """A compile-only outcome with no guest or capture.
+
+    Attributes:
+        locations: Executable lines in engine order, empty on failure.
+        diagnostics: Compiler or discovery messages in reporting order.
+        failure: Failure category, or None on success.
+    """
+
+    locations: tuple[Breakpoint, ...] = ()
+    diagnostics: tuple[str, ...] = ()
+    failure: str | None = None
+
+
+class BreakpointProvider(Protocol):
+    """Provides a dedicated compilation operation independent of tracing."""
+
+    def breakpoints(self, job: Job) -> BreakpointResult:
+        """Compiles a program without launching a guest.
+
+        Args:
+            job: One Java program with its settings.
+
+        Returns:
+            Breakpoint locations or diagnostics.
+        """
+        ...
+
+
+def breakpoints(
+    source: str | Job,
+    *,
+    stdin: str | None = None,
+    args: Sequence[str] | None = None,
+    options: TraceOptions | None = None,
+    tracer: BreakpointProvider | None = None,
+) -> BreakpointResult:
+    """Compiles Java source or a job to locate lines without running it.
+
+    Args:
+        source: Literal Java text or a prepared job.
+        stdin: Job input for text only. Discovery never feeds a guest.
+        args: Job arguments for text only. Discovery never forwards them.
+        options: Search roots and limits for text only.
+        tracer: Caller-owned provider. The default preview closes its
+            compiler process before returning.
+
+    Returns:
+        Typed executable locations or a failure with diagnostics.
+
+    Raises:
+        TypeError: The source or separate job inputs are invalid.
+        ValueError: The preview configuration or source selection is invalid.
+        OSError: A required file or executable is unavailable.
+    """
+    job = _as_job(source, stdin, args, options)
+    if tracer is None:
+        from codevis import _preview
+
+        return _preview.breakpoints(job)
+    return tracer.breakpoints(job)
+
+
+def breakpoints_file(
+    path: PathInput,
+    *,
+    stdin: str = "",
+    args: Sequence[str] = (),
+    options: TraceOptions = TraceOptions(),
+    tracer: BreakpointProvider | None = None,
+) -> BreakpointResult:
+    """Compiles a named file without implicit roots or guest execution.
+
+    Args:
+        path: Java source path.
+        stdin: Job input, unused during compilation.
+        args: Job arguments, unused during compilation.
+        options: Explicit source roots and compiler limits.
+        tracer: Caller-owned provider or the one-call preview.
+
+    Returns:
+        Typed executable locations or a failure with diagnostics.
+
+    Raises:
+        TypeError: An input type is invalid.
+        ValueError: The preview configuration or source selection is invalid.
+        OSError: A required file or executable is unavailable.
+    """
+    return breakpoints(
         Job.from_file(path, stdin=stdin, args=args, options=options),
         tracer=tracer,
     )

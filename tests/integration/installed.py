@@ -3,6 +3,7 @@
 import importlib
 import importlib.metadata
 import importlib.util
+import json
 import pathlib
 import shutil
 import subprocess
@@ -78,7 +79,23 @@ class InstalledWheel(unittest.TestCase):
             text=True,
         )
         self.assertIn("--source-root", result.stdout)
-        for command in ("render", "visualize", "breakpoints", "list"):
+        result = subprocess.run(
+            ["codevis", "list", "--json"],
+            check=True,
+            capture_output=True,
+        )
+        self.assertEqual(
+            json.loads(result.stdout),
+            {"tracers": ["java"], "renderers": ["memory-map"]},
+        )
+        self.assertFalse(result.stderr)
+        result = subprocess.run(
+            ["codevis", "breakpoints", "--help"],
+            check=True,
+            capture_output=True,
+        )
+        self.assertIn(b"--source-root", result.stdout)
+        for command in ("render", "visualize"):
             with self.subTest(command=command):
                 result = subprocess.run(
                     ["codevis", command],

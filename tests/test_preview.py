@@ -91,11 +91,14 @@ class PreviewTest(unittest.TestCase):
             command, self.returncode, json.dumps(self.response).encode(), b""
         )
 
-    def _cli(self, *args: str) -> tuple[int, bytes, str]:
+    def _cli(
+        self, *args: str, command: str = "trace"
+    ) -> tuple[int, bytes, str]:
         """Runs the console entry point with isolated streams.
 
         Args:
-            *args: Command arguments following trace.
+            *args: Arguments following the command.
+            command: Root CLI operation.
 
         Returns:
             Status, exact stdout bytes and diagnostics.
@@ -104,7 +107,7 @@ class PreviewTest(unittest.TestCase):
         output = io.TextIOWrapper(buf)
         error = io.StringIO()
         with (
-            mock.patch.object(sys, "argv", ["codevis", "trace", *args]),
+            mock.patch.object(sys, "argv", ["codevis", command, *args]),
             mock.patch.object(
                 sys, "stdin", io.TextIOWrapper(io.BytesIO(b"42\n"))
             ),
@@ -324,3 +327,205 @@ class PreviewTest(unittest.TestCase):
         self.assertEqual(result.trace.output("stderr"), "")
         self.assertEqual(result.trace.output("stdout", 1), "A")
         self.assertEqual(result.trace.output("stdout"), "AB")
+
+    def test_inventory(self) -> None:
+        """Lists bundled names without checking for a JDK or starting Java."""
+        with (
+            mock.patch("shutil.which", side_effect=AssertionError),
+            mock.patch.dict(os.environ, CODEVIS_PREVIEW_JAR=""),
+        ):
+            self.assertEqual(codevis.tracers(), ("java",))
+            self.assertEqual(codevis.renderers(), ("memory-map",))
+            self.assertEqual(
+                self._cli(command="list"),
+                (0, b"Tracers: java\nRenderers: memory-map\n", ""),
+            )
+            status, data, err = self._cli(
+                "--json", "-o", "choices.json", command="list"
+            )
+            self.assertEqual((status, data, err), (0, b"", ""))
+            self.assertEqual(
+                json.loads(pathlib.Path("choices.json").read_bytes()),
+                {"tracers": ["java"], "renderers": ["memory-map"]},
+            )
+        self.launch.assert_not_called()
+
+    def _listing(
+        self, rows: object, *, status: int = 0, message: bytes = b""
+    ) -> None:
+        """Provides a synthetic response from the compile-only command.
+
+        Args:
+            rows: JSON-compatible response data.
+            status: Exit status of the compiler command.
+            message: Diagnostic bytes from the engine.
+        """
+        self.enterContext(mock.patch("os.process_cpu_count", return_value=2))
+        self.launch.side_effect = None
+        self.launch.return_value = subprocess.CompletedProcess(
+            [], status, json.dumps(rows).encode(), message
+        )
+
+    def test_discovery(self) -> None:
+        """Checks root parity and prevents a trace launch or guest arguments."""
+        helper = self.root / "Helper.java"
+        helper.write_bytes(b"class Helper {}")
+        self._listing(
+            [
+                {
+                    "file": "Main.java",
+                    "lineNumber": 1,
+                    "validBreakpoint": False,
+                },
+                {"file": "Main.java", "lineNumber": 3, "validBreakpoint": True},
+                {
+                    "file": "Helper.java",
+                    "lineNumber": 2,
+                    "validBreakpoint": True,
+                },
+            ],
+            message=b"compiler note\n",
+        )
+        files = [self.file, helper]
+        job = codevis.Job.from_files(
+            files,
+            stdin="secret",
+            args=["--secret"],
+            options=codevis.TraceOptions(source_roots=[self.root]),
+        )
+        result = codevis.breakpoints(job)
+        self.assertEqual(
+            result.locations,
+            (
+                codevis.Breakpoint("Main.java", 3),
+                codevis.Breakpoint("Helper.java", 2),
+            ),
+        )
+        self.assertIsNone(result.failure)
+        self.assertEqual(result.diagnostics, ("compiler note",))
+        first = self.launch.call_args
+        self.assertEqual(
+            first.args[0][3:],
+            ["list-breakpoints", "--json", f"--source-path={self.root}"],
+        )
+        self.assertNotIn(b"secret", first.kwargs["input"])
+        self.assertIn(b"// --- Helper.java ---", first.kwargs["input"])
+        status, data, err = self._cli(
+            "Main.java", "Helper.java", "--json", command="breakpoints"
+        )
+        self.assertEqual((status, err), (0, "compiler note\n"))
+        self.assertEqual(
+            json.loads(data),
+            [
+                {"file": "Main.java", "line": 3},
+                {"file": "Helper.java", "line": 2},
+            ],
+        )
+        self.assertEqual(self.launch.call_args, first)
+        status, data, _ = self._cli(
+            "Main.java", "Helper.java", command="breakpoints"
+        )
+        self.assertEqual((status, data), (0, b"Main.java:3\nHelper.java:2\n"))
+        self.assertEqual(self.launch.call_count, 3)
+
+    def test_discovery_source(self) -> None:
+        """Keeps text literal and avoids inserting a phantom listing line."""
+        self._listing(
+            [{"lineNumber": 1, "validBreakpoint": True, "file": None}]
+        )
+        self.assertEqual(
+            codevis.breakpoints("Main.java").locations,
+            (codevis.Breakpoint(None, 1),),
+        )
+        self.assertEqual(self.launch.call_args.kwargs["input"], b"Main.java")
+        result = codevis.breakpoints_file("Main.java")
+        self.assertEqual(
+            result.locations, (codevis.Breakpoint("Main.java", 1),)
+        )
+        self.assertEqual(self.launch.call_args.kwargs["input"], _MAIN.encode())
+        self.assertEqual(self.launch.call_args.args[0][-1], "--json")
+        self.assertEqual(
+            self._cli("Main.java", "--source-root", ".", command="breakpoints")[
+                0
+            ],
+            0,
+        )
+        self.assertIn(
+            f"--source-path={self.root}", self.launch.call_args.args[0]
+        )
+        job = codevis.Job.from_file(self.file)
+        with self.assertRaises(TypeError):
+            codevis.breakpoints(job, args=[])
+        provider = mock.Mock()
+        provider.breakpoints.return_value = result
+        self.assertIs(codevis.breakpoints(job, tracer=provider), result)
+        provider.breakpoints.assert_called_once_with(job)
+        provider.assert_not_called()
+
+    def test_discovery_failures(self) -> None:
+        """Keeps bad output, missing sources and compiler errors off stdout."""
+        self._listing([], status=1, message=b"invalid source")
+        target = self.root / "locations.json"
+        target.write_bytes(b"prior")
+        status, data, err = self._cli(
+            "Main.java",
+            "--json",
+            "-o",
+            str(target),
+            "--force",
+            command="breakpoints",
+        )
+        self.assertEqual((status, data), (1, b""))
+        self.assertIn("invalid source", err)
+        self.assertEqual(target.read_bytes(), b"prior")
+        self.assertFalse(list(self.root.glob("*.trace.json")))
+        self.assertEqual(
+            self._cli("Main.java", "--", "arg", command="breakpoints")[0], 2
+        )
+        self.assertEqual(self._cli("Missing.java", command="breakpoints")[0], 2)
+        self.assertEqual(
+            self._cli(
+                "Main.java", "-o", "Main.java", "--force", command="breakpoints"
+            )[0],
+            3,
+        )
+        self.launch.assert_called_once()
+        for rows in (
+            {},
+            [{"validBreakpoint": 1}],
+            [{"validBreakpoint": True, "lineNumber": False}],
+        ):
+            self._listing(rows)
+            result = codevis.breakpoints("source")
+            self.assertEqual(
+                (result.failure, result.locations), ("discovery_error", ())
+            )
+
+    def test_discovery_budgets(self) -> None:
+        """Declines insufficient budgets and reports a timed-out compilation."""
+        self._listing([])
+        with mock.patch("os.process_cpu_count", return_value=1):
+            self.assertEqual(codevis.breakpoints(_MAIN).failure, "jvm_limit")
+        options = codevis.TraceOptions(max_source_bytes=1)
+        self.assertEqual(
+            codevis.breakpoints("π", options=options).failure, "source_limit"
+        )
+        options = codevis.TraceOptions(max_source_files=1)
+        bundle = "// --- A.java ---\nclass A {}\n// --- B.java ---\nclass B {}"
+        self.assertEqual(
+            codevis.breakpoints(bundle, options=options).failure, "source_limit"
+        )
+        helper = self.root / "Helper.java"
+        helper.write_text("class Helper {}", encoding="utf-8")
+        job = codevis.Job.from_files([self.file, helper], options=options)
+        self.assertEqual(codevis.breakpoints(job).failure, "source_limit")
+        self.launch.assert_not_called()
+        self.launch.side_effect = subprocess.TimeoutExpired("java", 2)
+        options = codevis.TraceOptions(timeout_ms=2000, heap_mib=256)
+        result = codevis.breakpoints(_MAIN, options=options)
+        self.assertEqual(result.failure, "timeout")
+        self.assertEqual(self.launch.call_args.kwargs["timeout"], 2)
+        self.assertEqual(
+            self.launch.call_args.kwargs["env"]["JAVA_TOOL_OPTIONS"], "-Xmx256m"
+        )
+        self.launch.assert_called_once()

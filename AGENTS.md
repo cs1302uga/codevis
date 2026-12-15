@@ -6,8 +6,8 @@ Use the same review and verification standards for every contribution.
 ## Project and directory map
 
 Codevis reads saved Java traces and draws [memory maps](docs/memory-maps.md)
-in Python. The [internal tracing preview](docs/preview.md) runs trusted Java
-through an external engine. Start with the
+in Python. The [internal Java preview](docs/preview.md) uses an external
+engine for breakpoint discovery and tracing. Start with the
 [glossary](docs/GLOSSARY.md) and
 [decisions](docs/adr/). The working plan in `docs/plan.md` may be local.
 
@@ -16,8 +16,10 @@ through an external engine. Start with the
   snapshot. Keep new development outside that directory.
 - `.agents/` holds shared rules, skills, review guidance and license records.
   Keep local notes in ignored `.agents/memory/`. Never store secrets there.
-- `src/codevis/` owns the CLI, integrated jobs and migration adapter. Keep
-  preview code, the external JAR and its output outside the tracer handoff.
+- `src/codevis/` owns the CLI, integrated jobs and migration adapter.
+  Listing must work without Java. Breakpoint discovery must never run a
+  guest. Keep preview code, the external JAR and its output outside the
+  tracer handoff.
   The libraries under `packages/` are
   `core`, `renderer-memory-map` and `tracer-java`. Only isolated implementers
   may add tracer implementation. Keep one root `uv.lock`.

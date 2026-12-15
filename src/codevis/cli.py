@@ -1,7 +1,9 @@
-"""Run the internal trace preview and keep diagnostics off stdout."""
+"""List components, discover breakpoints and trace trusted Java programs."""
 
 import argparse
+import dataclasses
 import importlib.metadata
+import json
 import os
 import pathlib
 import sys
@@ -34,12 +36,30 @@ def _parser() -> argparse.ArgumentParser:
         description="Trace trusted Java sources with CODEVIS_PREVIEW_JAR. "
         "Pass guest arguments after --. This command runs unsandboxed code.",
     )
-    trace.add_argument("files", nargs="+", type=pathlib.Path)
-    trace.add_argument("--main-class")
-    trace.add_argument("--source-root", type=pathlib.Path, action="append")
+    locations = commands.add_parser(
+        "breakpoints",
+        allow_abbrev=False,
+        help="List executable Java lines without running the program.",
+    )
+    inventory = commands.add_parser(
+        "list", allow_abbrev=False, help="List bundled choices without Java."
+    )
+    inventory.set_defaults(files=(), stdin=None)
+    locations.set_defaults(stdin=None)
+    for command in (trace, locations, inventory):
+        command.add_argument(
+            "-o", "--output", default="-", help="Default: stdout."
+        )
+        command.add_argument("--force", action="store_true")
+    for command in (locations, inventory):
+        command.add_argument("--json", action="store_true")
+    for command in (trace, locations):
+        command.add_argument("files", nargs="+", type=pathlib.Path)
+        command.add_argument("--main-class")
+        command.add_argument(
+            "--source-root", type=pathlib.Path, action="append"
+        )
     trace.add_argument("--stdin", metavar="FILE", help="Use - to read stdin.")
-    trace.add_argument("-o", "--output", default="-", help="Default: stdout.")
-    trace.add_argument("--force", action="store_true")
     trace.add_argument(
         "--format", choices=("codevis", "modern"), default="codevis"
     )
@@ -47,13 +67,22 @@ def _parser() -> argparse.ArgumentParser:
     trace.add_argument("--cache", choices=("off",), default="off")
     defaults = codevis.TraceOptions()
     for key in (*_preview.LIMITS, "heap_mib"):
-        trace.add_argument(
-            "--" + key.replace("_", "-"),
-            type=int,
-            default=getattr(defaults, key),
-            help="Default: %(default)s.",
-        )
-    for name in ("render", "visualize", "breakpoints", "list"):
+        targets = [trace]
+        if key in (
+            "timeout_ms",
+            "max_source_files",
+            "max_source_bytes",
+            "heap_mib",
+        ):
+            targets.append(locations)
+        for command in targets:
+            command.add_argument(
+                "--" + key.replace("_", "-"),
+                type=int,
+                default=getattr(defaults, key),
+                help="Default: %(default)s.",
+            )
+    for name in ("render", "visualize"):
         future = commands.add_parser(name, help="Not yet supported.")
         future.add_argument("inputs", nargs=argparse.REMAINDER)
     return parser
@@ -63,7 +92,7 @@ def _destination(args: argparse.Namespace) -> pathlib.Path | None:
     """Rejects known conflicts before launching the guest.
 
     Args:
-        args: Parsed trace command.
+        args: Parsed command.
 
     Returns:
         The intended output path, or None for stdout.
@@ -102,11 +131,18 @@ def _write(data: bytes, target: pathlib.Path | None, force: bool) -> None:
         force: Allow replacing an existing destination.
 
     Raises:
+        BrokenPipeError: The stdout consumer closed the pipe.
         OSError: Delivery failed.
     """
     if target is None:
-        sys.stdout.buffer.write(data)
-        sys.stdout.buffer.flush()
+        try:
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+        except BrokenPipeError:
+            # Keep interpreter shutdown from flushing the broken pipe again.
+            with open(os.devnull, "wb") as sink:
+                os.dup2(sink.fileno(), sys.stdout.fileno())
+            raise
         return
     with tempfile.NamedTemporaryFile(
         dir=target.parent, delete_on_close=False
@@ -178,11 +214,61 @@ def _losses(trace: core.Trace) -> list[str]:
     return losses
 
 
-def _execute(args: argparse.Namespace, guest: list[str]) -> int:
-    """Runs once and delivers a trace if the engine supplied one.
+def _report(
+    args: argparse.Namespace,
+    target: pathlib.Path | None,
+    result: codevis.BreakpointResult | None = None,
+) -> int:
+    """Delivers a component list or successful compilation as text or JSON.
 
     Args:
-        args: Parsed trace options.
+        args: Parsed output and format options.
+        target: Destination or None for stdout.
+        result: Discovery outcome, omitted for the component list.
+
+    Returns:
+        Zero for delivery, one for discovery failure or three for output errors.
+    """
+    if result is None:
+        choices = {
+            "tracers": codevis.tracers(),
+            "renderers": codevis.renderers(),
+        }
+        text = (
+            json.dumps(choices)
+            if args.json
+            else "\n".join(
+                f"{kind.title()}: {', '.join(names)}"
+                for kind, names in choices.items()
+            )
+        )
+    else:
+        for message in result.diagnostics:
+            print(message, file=sys.stderr)
+        if result.failure:
+            print(f"codevis: {result.failure}", file=sys.stderr)
+            return 1
+        text = (
+            json.dumps([dataclasses.asdict(loc) for loc in result.locations])
+            if args.json
+            else "\n".join(
+                f"{loc.file or '<source>'}:{loc.line}"
+                for loc in result.locations
+            )
+        )
+    try:
+        _write((text + "\n" if text else "").encode(), target, args.force)
+    except OSError as exc:
+        print(f"Output failed: {exc}", file=sys.stderr)
+        return 3
+    return 0
+
+
+def _execute(args: argparse.Namespace, guest: list[str]) -> int:
+    """Dispatches a validated request and delivers its primary output.
+
+    Args:
+        args: Parsed command options.
         guest: Arguments following the separator, unchanged.
 
     Returns:
@@ -198,6 +284,8 @@ def _execute(args: argparse.Namespace, guest: list[str]) -> int:
     except OSError as exc:
         print(exc, file=sys.stderr)
         return 3
+    if args.command == "list":
+        return _report(args, target)
     stdin = ""
     if args.stdin is not None:
         stdin = (
@@ -208,7 +296,11 @@ def _execute(args: argparse.Namespace, guest: list[str]) -> int:
     roots = args.source_root or _preview.neighbor_roots(tuple(args.files))
     options = codevis.TraceOptions(
         source_roots=roots,
-        **{key: getattr(args, key) for key in (*_preview.LIMITS, "heap_mib")},
+        **{
+            key: getattr(args, key)
+            for key in (*_preview.LIMITS, "heap_mib")
+            if hasattr(args, key)
+        },
     )
     job = codevis.Job.from_files(
         args.files,
@@ -217,6 +309,8 @@ def _execute(args: argparse.Namespace, guest: list[str]) -> int:
         args=guest,
         options=options,
     )
+    if args.command == "breakpoints":
+        return _report(args, target, codevis.breakpoints(job))
     result = codevis.trace(job)
     print("codevis: fresh request (cache off)", file=sys.stderr)
     for message in result.diagnostics:
@@ -239,10 +333,6 @@ def _execute(args: argparse.Namespace, guest: list[str]) -> int:
             payload = result._modern
         _write(payload, target, args.force)
     except (OSError, KeyboardInterrupt) as exc:
-        if isinstance(exc, BrokenPipeError):
-            # Prevent interpreter shutdown from flushing the broken pipe again.
-            with open(os.devnull, "wb") as sink:
-                os.dup2(sink.fileno(), sys.stdout.fileno())
         print(f"Trace delivery failed: {exc}", file=sys.stderr)
         _recover(data, target)
         if isinstance(exc, KeyboardInterrupt):
@@ -268,7 +358,9 @@ def main() -> int:
     if not args.command:
         parser.print_help()
         return 0
-    if args.command != "trace":
+    if args.command != "trace" and split < len(argv):
+        parser.error("Only trace accepts guest arguments")
+    if args.command not in ("trace", "breakpoints", "list"):
         parser.error(f"{args.command} is not yet supported")
     try:
         return _execute(args, argv[split + 1 :])
