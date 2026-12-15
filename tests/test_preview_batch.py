@@ -1,25 +1,35 @@
 """Verify ordered batch results and reuse with synthetic jobs."""
 
 import concurrent.futures
+import contextlib
 import dataclasses
+import errno
+import multiprocessing
 import os
 import pathlib
 import tempfile
 import threading
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from multiprocessing.connection import Connection
 from unittest import mock
 
 import codevis_core as core
 
 import codevis
+from codevis import _cache
 
 
 class _Recorder:
     """Records the exact job dispatched and gives each execution a token."""
 
-    def __init__(self) -> None:
-        """Starts with no executions and one stable input fingerprint."""
+    def __init__(self, prefix: str = "") -> None:
+        """Starts with no executions and one stable input fingerprint.
+
+        Args:
+            prefix: Distinguishes observations made by different processes.
+        """
+        self._prefix = prefix
         self.calls: list[codevis.Job] = []
         self._lock = threading.Lock()
 
@@ -45,7 +55,7 @@ class _Recorder:
         """
         with self._lock:
             self.calls.append(job)
-            token = str(len(self.calls))
+            token = f"{self._prefix}{len(self.calls)}"
         trace = core.Trace(
             "java",
             (core.Snapshot((), {}),),
@@ -56,6 +66,75 @@ class _Recorder:
         return codevis.TraceResult(
             trace, cache_identity=self.cache_identity(job)
         )
+
+
+@contextlib.contextmanager
+def _nonblocking() -> Generator[None]:
+    """Makes the real storage lock report contention immediately.
+
+    Yields:
+        Control with only the operating system's lock wait mode changed.
+    """
+    if os.name == "nt":
+        import msvcrt
+
+        mode = mock.patch.object(msvcrt, "LK_LOCK", msvcrt.LK_NBLCK)
+    else:
+        import fcntl
+
+        mode = mock.patch.object(
+            fcntl, "LOCK_EX", fcntl.LOCK_EX | fcntl.LOCK_NB
+        )
+    with mode:
+        yield
+
+
+def _change_cache(
+    cache: pathlib.Path, key: str | None, events: Connection
+) -> None:
+    """Reports a blocked write, then waits normally for selection to finish.
+
+    Args:
+        cache: Directory shared with the selecting process.
+        key: Entry to remove, or None to refresh A and then B.
+        events: Pipe for contention and completed changes in order.
+    """
+    lock = _cache._locked
+
+    @contextlib.contextmanager
+    def observe(directory: pathlib.Path) -> Generator[None]:
+        """Tries the writer's actual lock before falling back to waiting.
+
+        Args:
+            directory: Versioned cache directory.
+
+        Yields:
+            Control with the writer holding the lock.
+
+        Raises:
+            OSError: Locking failed for a reason other than contention.
+        """
+        with contextlib.ExitStack() as stack:
+            try:
+                with _nonblocking():
+                    stack.enter_context(lock(directory))
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                events.send("blocked")
+                stack.enter_context(lock(directory))
+            yield
+
+    with events, mock.patch.object(_cache, "_locked", observe):
+        if key is not None:
+            events.send(codevis.remove_cache_entry(cache, key))
+            return
+        with codevis.Session(
+            tracer=_Recorder("new-"), cache="refresh", cache_dir=cache
+        ) as session:
+            for name in ("A", "B"):
+                result = session.trace(codevis.Job.from_text(name))
+                events.send((name, result.diagnostics))
 
 
 class BatchTest(unittest.TestCase):
@@ -101,17 +180,140 @@ class BatchTest(unittest.TestCase):
 
     def test_mixed(self) -> None:
         """Keeps input order and selects hits before starting misses."""
-        other = codevis.Job.from_text("other")
+        first, last = (codevis.Job.from_text(name) for name in ("A", "B"))
+        executor = concurrent.futures.ThreadPoolExecutor
+        submit = executor.submit
+
+        def dispatch(
+            pool: concurrent.futures.ThreadPoolExecutor,
+            execute: Callable[[], codevis.TraceResult],
+        ) -> concurrent.futures.Future[codevis.TraceResult]:
+            """Deletes both hits before the first miss can start.
+
+            Args:
+                pool: Session worker pool.
+                execute: Prepared execution.
+
+            Returns:
+                The real worker future.
+            """
+            if not removed:
+                with _nonblocking():
+                    removed.append(codevis.clear_cache(self.cache))
+            return submit(pool, execute)
+
+        removed = []
         with codevis.Session(
             tracer=self.tracer, cache="reuse", cache_dir=self.cache
         ) as session:
-            previous = session.trace(other)
-            results = session.trace_all([self.job, other, self.job, other])
-        self.assertEqual(len(self.tracer.calls), 3)
+            a, b = session.trace(first), session.trace(last)
+            with mock.patch.object(executor, "submit", dispatch):
+                results = session.trace_all([self.job, first, self.job, last])
+        self.assertEqual(removed, [2])
+        self.assertEqual(self.tracer.calls, [first, last, self.job, self.job])
         self.assertEqual([r.cached for r in results], [False, True] * 2)
-        self.assertEqual(results[1].trace, previous.trace)
-        self.assertEqual(results[3].trace, previous.trace)
+        self.assertEqual(results[1].trace, a.trace)
+        self.assertEqual(results[3].trace, b.trace)
         self.assertNotEqual(results[0].trace, results[2].trace)
+
+    def test_overlapping_refresh(self) -> None:
+        """Retains both original hits while a writer refreshes both keys."""
+        self._race_selection(remove=False)
+
+    def test_overlapping_removal(self) -> None:
+        """Retains the selected entry even when the next batch must miss."""
+        self._race_selection(remove=True)
+
+    def _race_selection(self, *, remove: bool) -> None:
+        """Requires real lock contention between the two successful reads.
+
+        Args:
+            remove: Delete A instead of publishing replacements for A and B.
+        """
+        jobs = [codevis.Job.from_text(name) for name in ("A", "B")]
+        with codevis.Session(
+            tracer=self.tracer, cache="reuse", cache_dir=self.cache
+        ) as session:
+            first = session.trace(jobs[0])
+            key = codevis.inspect_cache(self.cache)[0].key if remove else None
+            second = session.trace(jobs[1])
+        self.tracer.calls.clear()
+        context = multiprocessing.get_context("spawn")
+        events, sender = context.Pipe(duplex=False)
+        writer = context.Process(
+            target=_change_cache, args=(self.cache, key, sender)
+        )
+        read = _cache._read
+        original = [first.trace, second.trace]
+        selected = []
+
+        def select(
+            path: pathlib.Path, identity: codevis.CacheIdentity
+        ) -> codevis.TraceResult | None:
+            """Pauses after selecting A until a writer tries the same lock.
+
+            Args:
+                path: Selected entry.
+                identity: Expected build and inputs.
+
+            Returns:
+                The unmodified lookup result.
+            """
+            result = read(path, identity)
+            selected.append(result.trace if result else None)
+            if len(selected) == 1:
+                self.assertEqual(selected, [first.trace])
+                writer.start()
+                sender.close()
+                self.assertTrue(events.poll(15), "No writer attempt")
+                self.assertEqual(events.recv(), "blocked")
+            return result
+
+        with events, sender:
+            try:
+                with (
+                    mock.patch.object(_cache, "_read", select),
+                    mock.patch.object(
+                        _cache, "_locked", wraps=_cache._locked
+                    ) as lock,
+                    codevis.Session(
+                        tracer=self.tracer, cache="reuse", cache_dir=self.cache
+                    ) as session,
+                ):
+                    hits = session.trace_all(jobs)
+                lock.assert_called_once()
+                self.assertEqual(selected, original)
+                writer.join(15)
+                self.assertEqual(writer.exitcode, 0)
+                if remove:
+                    self.assertIs(events.recv(), True)
+                else:
+                    self.assertEqual(events.recv(), ("A", ()))
+                    self.assertEqual(events.recv(), ("B", ()))
+            finally:
+                if writer.is_alive():
+                    writer.terminate()
+                    writer.join()
+                writer.close()
+        self.assertFalse(self.tracer.calls)
+        self.assertTrue(all(hit.cached for hit in hits))
+        self.assertEqual([hit.trace for hit in hits], original)
+        with codevis.Session(
+            tracer=self.tracer, cache="reuse", cache_dir=self.cache
+        ) as session:
+            a, b = session.trace_all(jobs)
+        self.assertTrue(b.cached)
+        if remove:
+            self.assertFalse(a.cached)
+            self.assertEqual(self.tracer.calls, jobs[:1])
+            self.assertEqual(b.trace, second.trace)
+        else:
+            self.assertTrue(a.cached)
+            self.assertFalse(self.tracer.calls)
+            self.assertEqual(
+                [r.trace.provenance["token"] for r in (a, b) if r.trace],
+                ["new-1", "new-2"],
+            )
 
     def test_modes(self) -> None:
         """Executes repeated instances independently in off and refresh."""

@@ -32,7 +32,7 @@
           - "tests/test_release.py"
           - "tests/test_workspace.py"
           - "tests/integration/installed.py"
-          - "tests/test_preview*.py"  # Root wheel checks include reuse and batch order.
+          - "tests/test_preview*.py"  # Workspace and root wheel tests spawn cache writers.
           - "tests/test_workflow.py"
           - "tests/test_policy.py"
           - "tests/test_docstrings.py"

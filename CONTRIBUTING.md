@@ -19,6 +19,10 @@ For [batch tracing](docs/preview.md#trace-independent-programs), tie each
 observation to its input independently of the returned tuple. Force two
 equal requests to finish in reverse order with synchronization, then
 check the next hit from a new session. Repeat with a failed second job.
+For concurrent cache changes, verify that a separate writer attempts
+the lock between reads. Run the suite with `python -m unittest` or
+`python -c`. With `python -`, spawned writers try to reopen `<stdin>`
+as a file and exit before they reach the lock.
 Never commit the JAR, private inputs, cache entries or captured data.
 
 ## Local setup
