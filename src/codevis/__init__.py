@@ -1,4 +1,6 @@
-"""List bundled choices, discover breakpoints or trace trusted Java programs."""
+"""Trace and visualize trusted Java or redraw a saved trace without Java."""
+
+from codevis_renderer_memory_map import RenderResult
 
 from codevis._jobs import (
     Breakpoint,
@@ -11,19 +13,32 @@ from codevis._jobs import (
     trace,
     trace_file,
 )
+from codevis._visualize import (
+    Renderer,
+    VisualizationResult,
+    render,
+    visualize,
+    visualize_file,
+)
 
 __all__ = [
     "Breakpoint",
     "BreakpointResult",
     "Job",
+    "RenderResult",
+    "Renderer",
     "TraceOptions",
     "TraceResult",
+    "VisualizationResult",
     "breakpoints",
     "breakpoints_file",
+    "render",
     "renderers",
     "trace",
     "trace_file",
     "tracers",
+    "visualize",
+    "visualize_file",
 ]
 
 

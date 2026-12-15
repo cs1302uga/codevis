@@ -1,4 +1,4 @@
-"""List components, discover breakpoints and trace trusted Java programs."""
+"""Run trusted Java programs or draw recorded steps without a JDK."""
 
 import argparse
 import dataclasses
@@ -6,10 +6,12 @@ import importlib.metadata
 import json
 import os
 import pathlib
+import shlex
 import sys
 import tempfile
 
 import codevis_core as core
+import codevis_renderer_memory_map as maps
 from codevis_core import native
 
 import codevis
@@ -36,6 +38,44 @@ def _parser() -> argparse.ArgumentParser:
         description="Trace trusted Java sources with CODEVIS_PREVIEW_JAR. "
         "Pass guest arguments after --. This command runs unsandboxed code.",
     )
+    visual = commands.add_parser(
+        "visualize",
+        allow_abbrev=False,
+        help="Run a trusted Java program once and draw a step.",
+        description="Run trusted Java with CODEVIS_PREVIEW_JAR. "
+        "Pass guest arguments after --. This command runs unsandboxed code.",
+    )
+    redraw = commands.add_parser(
+        "render",
+        allow_abbrev=False,
+        help="Draw a saved trace without running a guest.",
+    )
+    redraw.add_argument(
+        "files",
+        nargs=1,
+        type=pathlib.Path,
+        metavar="TRACE",
+        help="Native or modern trace, or - for stdin.",
+    )
+    redraw.set_defaults(stdin=None)
+    for command in (redraw, visual):
+        command.add_argument(
+            "--step",
+            type=int,
+            default=1,
+            help="One-based step number (default: 1).",
+        )
+        command.add_argument(
+            "--theme", choices=("light", "dark"), default="light"
+        )
+        command.add_argument(
+            "--layout", choices=("desktop", "compact"), default="desktop"
+        )
+        command.add_argument(
+            "--width", type=int, help="Desktop width in CSS pixels."
+        )
+        command.add_argument("--format", choices=("svg", "png"))
+        command.add_argument("--allow-incomplete", action="store_true")
     locations = commands.add_parser(
         "breakpoints",
         allow_abbrev=False,
@@ -46,28 +86,31 @@ def _parser() -> argparse.ArgumentParser:
     )
     inventory.set_defaults(files=(), stdin=None)
     locations.set_defaults(stdin=None)
-    for command in (trace, locations, inventory):
+    for command in (trace, visual, redraw, locations, inventory):
         command.add_argument(
             "-o", "--output", default="-", help="Default: stdout."
         )
         command.add_argument("--force", action="store_true")
     for command in (locations, inventory):
         command.add_argument("--json", action="store_true")
-    for command in (trace, locations):
+    for command in (trace, visual, locations):
         command.add_argument("files", nargs="+", type=pathlib.Path)
         command.add_argument("--main-class")
         command.add_argument(
             "--source-root", type=pathlib.Path, action="append"
         )
-    trace.add_argument("--stdin", metavar="FILE", help="Use - to read stdin.")
+    for command in (trace, visual):
+        command.add_argument(
+            "--stdin", metavar="FILE", help="Use - to read stdin."
+        )
+        command.add_argument("--cache", choices=("off",), default="off")
     trace.add_argument(
         "--format", choices=("codevis", "modern"), default="codevis"
     )
     trace.add_argument("--allow-lossy", action="store_true")
-    trace.add_argument("--cache", choices=("off",), default="off")
     defaults = codevis.TraceOptions()
     for key in (*_preview.LIMITS, "heap_mib"):
-        targets = [trace]
+        targets = [trace, visual]
         if key in (
             "timeout_ms",
             "max_source_files",
@@ -82,9 +125,6 @@ def _parser() -> argparse.ArgumentParser:
                 default=getattr(defaults, key),
                 help="Default: %(default)s.",
             )
-    for name in ("render", "visualize"):
-        future = commands.add_parser(name, help="Not yet supported.")
-        future.add_argument("inputs", nargs=argparse.REMAINDER)
     return parser
 
 
@@ -126,7 +166,7 @@ def _write(data: bytes, target: pathlib.Path | None, force: bool) -> None:
     """Flushes stdout or publishes a staged file without partial replacement.
 
     Args:
-        data: Complete JSON payload.
+        data: Complete document or image bytes.
         target: File path or None for stdout.
         force: Allow replacing an existing destination.
 
@@ -155,13 +195,23 @@ def _write(data: bytes, target: pathlib.Path | None, force: bool) -> None:
             os.link(stage.name, target)
 
 
-def _recover(data: bytes, target: pathlib.Path | None) -> None:
+def _recover(
+    trace: core.Trace,
+    target: pathlib.Path | None,
+    *,
+    step: int = 1,
+    data: bytes | None = None,
+) -> None:
     """Attempts one private native save without rerunning a guest.
 
     Args:
-        data: Validated native bytes.
+        trace: Validated observations from the original execution.
         target: Requested file or None when writing to stdout.
+        step: Preferred snapshot for the suggested retry.
+        data: Original native bytes when already prepared for delivery.
     """
+    if data is None:
+        data = native.dumps(trace)
     folders = [None] if target is None else [target.parent, None]
     for folder in folders:
         try:
@@ -185,6 +235,26 @@ def _recover(data: bytes, target: pathlib.Path | None) -> None:
             "It may contain source and input.",
             file=sys.stderr,
         )
+        decision = trace.render_decision(
+            supported=maps.supports(trace.language)
+        )
+        if decision in (
+            core.RenderDecision.RENDER,
+            core.RenderDecision.NEEDS_PERMISSION,
+        ):
+            path = str(pathlib.Path(recovery.name).absolute())
+            # PowerShell escapes an embedded apostrophe by doubling it.
+            quoted = (
+                "'" + path.replace("'", "''") + "'"
+                if os.name == "nt"
+                else shlex.quote(path)
+            )
+            command = f"codevis render {quoted}"
+            if 1 < step <= len(trace.steps):
+                command += f" --step {step}"
+            if decision == core.RenderDecision.NEEDS_PERMISSION:
+                command += " --allow-incomplete"
+            print(f"Retry: {command}", file=sys.stderr)
         return
 
 
@@ -264,6 +334,83 @@ def _report(
     return 0
 
 
+def _image_format(args: argparse.Namespace, target: pathlib.Path | None) -> str:
+    """Validates drawing options and resolves the format before execution.
+
+    Args:
+        args: Parsed image command.
+        target: File path or None for stdout.
+
+    Returns:
+        The explicit or inferred format, defaulting to SVG.
+
+    Raises:
+        ValueError: The format conflicts with the file or settings are invalid.
+        IndexError: The requested step is not positive.
+    """
+    maps.validate_options(
+        args.step, args.theme, args.layout, args.width, args.allow_incomplete
+    )
+    suffix = target.suffix.lower().lstrip(".") if target else ""
+    if suffix in ("svg", "png"):
+        if args.format and args.format != suffix:
+            raise ValueError("Image format conflicts with output extension")
+        return suffix
+    return args.format or "svg"
+
+
+def _draw(
+    args: argparse.Namespace, trace: core.Trace, target: pathlib.Path | None
+) -> int:
+    """Draws and delivers one image, recovering a fresh capture on failure.
+
+    Args:
+        args: Validated display settings and image format.
+        trace: A saved or newly captured trace.
+        target: File path or None for stdout.
+
+    Returns:
+        Zero on delivery or three on a skip or failure.
+
+    Raises:
+        KeyboardInterrupt: Interrupted while drawing or delivering the image.
+        IndexError: The step is outside a saved trace.
+    """
+    try:
+        result = codevis.render(
+            trace,
+            step=args.step,
+            theme=args.theme,
+            layout=args.layout,
+            width=args.width,
+            allow_incomplete=args.allow_incomplete,
+        )
+        for limitation in result.limitations:
+            print(limitation, file=sys.stderr)
+        if result.image is None:
+            print(f"Drawing {result.status}: {result.reason}", file=sys.stderr)
+        else:
+            image = result.image
+            payload = (
+                image.to_png() if args.format == "png" else image.svg.encode()
+            )
+            _write(payload, target, args.force)
+            return 0
+    except KeyboardInterrupt:
+        if args.command == "visualize":
+            _recover(trace, target, step=args.step)
+        raise
+    except IndexError as exc:
+        if args.command == "render":
+            raise
+        print(f"Drawing skipped: {exc}", file=sys.stderr)
+    except (OSError, ValueError) as exc:
+        print(f"Image output failed: {exc}", file=sys.stderr)
+    if args.command == "visualize":
+        _recover(trace, target, step=args.step)
+    return 3
+
+
 def _execute(args: argparse.Namespace, guest: list[str]) -> int:
     """Dispatches a validated request and delivers its primary output.
 
@@ -286,6 +433,19 @@ def _execute(args: argparse.Namespace, guest: list[str]) -> int:
         return 3
     if args.command == "list":
         return _report(args, target)
+    if args.command in ("render", "visualize"):
+        args.format = _image_format(args, target)
+    if args.command == "visualize" and not maps.supports("java"):
+        print("Renderer does not support java snapshots", file=sys.stderr)
+        return 3
+    if args.command == "render":
+        path = args.files[0]
+        saved = (
+            core.loads(sys.stdin.buffer.read())
+            if str(path) == "-"
+            else core.load(path)
+        )
+        return _draw(args, saved, target)
     stdin = ""
     if args.stdin is not None:
         stdin = (
@@ -319,6 +479,9 @@ def _execute(args: argparse.Namespace, guest: list[str]) -> int:
         print(f"codevis: {result.failure}", file=sys.stderr)
     if result.trace is None:
         return 1
+    if args.command == "visualize":
+        status = _draw(args, result.trace, target)
+        return status or (1 if result.failure else 0)
     data = native.dumps(result.trace)
     try:
         payload = data
@@ -334,7 +497,7 @@ def _execute(args: argparse.Namespace, guest: list[str]) -> int:
         _write(payload, target, args.force)
     except (OSError, KeyboardInterrupt) as exc:
         print(f"Trace delivery failed: {exc}", file=sys.stderr)
-        _recover(data, target)
+        _recover(result.trace, target, data=data)
         if isinstance(exc, KeyboardInterrupt):
             raise
         return 3
@@ -358,13 +521,11 @@ def main() -> int:
     if not args.command:
         parser.print_help()
         return 0
-    if args.command != "trace" and split < len(argv):
-        parser.error("Only trace accepts guest arguments")
-    if args.command not in ("trace", "breakpoints", "list"):
-        parser.error(f"{args.command} is not yet supported")
+    if args.command not in ("trace", "visualize") and split < len(argv):
+        parser.error("Only trace and visualize accept guest arguments")
     try:
         return _execute(args, argv[split + 1 :])
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, IndexError) as exc:
         parser.error(str(exc))
     except KeyboardInterrupt:
         return 130

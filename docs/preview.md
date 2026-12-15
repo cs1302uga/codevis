@@ -1,4 +1,4 @@
-# Discover breakpoints and trace trusted Java programs
+# Trace, visualize and redraw Java programs
 
 Run `codevis list` to see the bundled choices without starting Java.
 `codevis list --json` returns
@@ -118,9 +118,90 @@ Each request runs fresh with caching off. A caller-supplied
 `tracer=callable` takes one job and returns a `TraceResult`. The caller
 owns that callable and its resources.
 
+## Draw a step and keep the trace
+
+Use `codevis visualize Main.java -o main.svg -- hello` for a single
+image. Each invocation runs the program. To draw several views of one
+run, save the trace first and pass that file to `render` each time.
+
+```sh
+codevis trace Main.java -o run.json -- hello
+codevis render run.json -o light.svg
+codevis render run.json --theme dark --layout compact -o dark.png
+```
+
+The two `render` commands work without Java. To send a trace directly
+through a pipe, use `codevis trace Main.java -- hello | codevis render -`.
+Only the first command runs the guest.
+
+The default image is an SVG of step 1 in the light desktop layout.
+Select a recorded step with `--step N` and set the available desktop
+width in CSS pixels with `--width N`. The output extension selects SVG
+or PNG. Use `--format png` for PNG on stdout. A conflicting `--format`
+and extension stops the request before launch.
+
+In Python, `visualize_file` keeps the trace and image in memory.
+`visualize` accepts literal Java text or a `Job`. To save a capture even
+when drawing fails, check each stage separately.
+
+```python
+from pathlib import Path
+
+import codevis
+from codevis_core import native
+
+result = codevis.visualize_file("Main.java", args=["hello"])
+if result.trace is not None:
+    with Path("saved.json").open("xb") as stream:
+        stream.write(native.dumps(result.trace))
+if result.image is not None:
+    result.image.save("main.png")
+else:
+    print(result.reason)
+if result.trace_result is not None:
+    for message in result.trace_result.diagnostics:
+        print(message)
+```
+
+Pass the captured trace or a saved path to `codevis.render`. For example,
+`codevis.render("saved.json", theme="dark")` returns a new drawing
+without executing the guest. See the [memory map guide](memory-maps.md)
+for display and export options.
+
+These views show step 6 of the same synthetic recording. The method
+`update` changed element 1 through `values`. Follow both arrows to see
+why `scores[1]` in the caller now reads 8.
+
+![Desktop view of two calls sharing an array](images/visualize-scores.png)
+
+![Compact dark view of the same recorded step](images/redraw-scores.png)
+
+### When a drawing is missing
+
+The caller owns any supplied `tracer` and `renderer`. A renderer implements
+`supports(language)` and `render(trace, *, step, theme, layout, width,
+allow_incomplete)`. The latter returns a `codevis.RenderResult` and must
+mark each incomplete image. Codevis checks support before tracing and
+checks the actual recording before drawing.
+
+- An unsupported Java request has no `trace_result`. The render status
+  is `skipped`, with a reason. No guest ran.
+- A compilation failure can leave no trace. Inspect `trace_result.failure`
+  and `trace_result.diagnostics`. In this case `render_result` is absent.
+- A drawing attempt that fails has status `failed`. The original
+  `trace_result` remains available. Use `codevis.render(result.trace)`
+  to retry with the bundled renderer.
+
+An uncaught exception or interrupted capture normally skips drawing.
+For valid steps, `allow_incomplete=True` or `--allow-incomplete` permits a
+marked image. If `visualize` cannot deliver an image after capture, it
+tries to save one private native trace and reports the path on stderr.
+When possible, it prints a `codevis render` command for a retry. A retry
+reads only the saved trace. See the [recovery rules](adr/0002-rendering-eligibility-and-recovery.md#recovery).
+
 ## Results and delivery
 
-All three commands write to stdout by default. Use `-o -` for explicit
+All five commands write to stdout by default. Use `-o -` for explicit
 stdout or `-o PATH` for a file. Replacing a regular file requires
 `--force`. Inputs stay protected. A failed compile produces no file.
 
