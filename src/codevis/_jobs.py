@@ -6,7 +6,7 @@ import os
 import pathlib
 import threading
 from collections.abc import Callable, Sequence
-from typing import Literal, Protocol
+from typing import Literal, Protocol, cast
 
 import codevis_core as core
 
@@ -441,13 +441,18 @@ def breakpoints(
         TypeError: The source or separate job inputs are invalid.
         ValueError: The preview configuration or source selection is invalid.
         OSError: A required file or executable is unavailable.
+        RuntimeError: A tracer with global cancellation is already busy.
+        KeyboardInterrupt: The caller interrupted discovery.
     """
-    job = _as_job(source, stdin, args, options)
-    if tracer is None:
-        from codevis import _preview
+    from codevis._session import Session
 
-        return _preview.breakpoints(job)
-    return tracer.breakpoints(job)
+    job = _as_job(source, stdin, args, options)
+    if tracer is not None and not callable(tracer):
+        return tracer.breakpoints(job)
+    # Keep cancellation ownership on the original callable. Discovery
+    # uses only its breakpoints method, never its tracing signature.
+    with Session(tracer=cast(Tracer | None, tracer)) as session:
+        return session.breakpoints(job)
 
 
 def breakpoints_file(
@@ -474,6 +479,8 @@ def breakpoints_file(
         TypeError: An input type is invalid.
         ValueError: The preview configuration or source selection is invalid.
         OSError: A required file or executable is unavailable.
+        RuntimeError: A tracer with global cancellation is already busy.
+        KeyboardInterrupt: The caller interrupted discovery.
     """
     return breakpoints(
         Job.from_file(path, stdin=stdin, args=args, options=options),

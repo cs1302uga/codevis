@@ -28,6 +28,11 @@ hold two calls on the same tracer and close one. Check that its queued
 jobs never launch and the other call finishes. Interrupt drawing with
 a pending write and verify the next lookup misses. Repeat with ordinary
 close and require a hit.
+For [JVM limits](docs/preview.md#share-a-jvm-budget), overlap discovery
+with a single call and a mixed batch. Check one-slot progress with the
+independent test adapter. Verify the preview refuses fresh work at one
+slot and serves hits. Repeat the contention test with the returned tracer
+before accepting its process limits.
 Never commit the JAR, private inputs, cache entries or captured data.
 
 ## Local setup

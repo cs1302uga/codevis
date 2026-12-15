@@ -60,9 +60,8 @@ implement `breakpoints(job)`.
 Discovery shares the tracing rules for source roots. The preview limits
 submitted files and UTF-8 bytes, applies the per-JVM heap limit and
 times out the compiler request. The engine compiles in its own JVM and
-starts a second JVM for version checks. The default budget allows up to
-four JVMs, capped by the CPU count available to Python. With fewer than
-two slots, discovery returns `jvm_limit` before launch.
+starts a second JVM for version checks. Discovery and tracing share
+[one JVM budget per session](#share-a-jvm-budget).
 
 ## Trace a program
 
@@ -280,6 +279,34 @@ its execution limits in `job.options`. It enforces its own resource limits
 and can report effective inputs and builds through `cache_identity(job)`.
 Use result diagnostics for adjustments and unsupported settings.
 
+## Share a JVM budget
+
+Call `session.breakpoints(job)` to compile a program without running it.
+Discovery, `trace`, `trace_all` and the capture stage of visualization
+share the same tracer even when different threads submit the calls.
+
+```python
+with codevis.Session(jvm_limit=2) as session:
+    listing = session.breakpoints(job)
+    if listing.failure is None:
+        result = session.trace(job)
+```
+
+The preview defaults to the smaller of four and the CPU count available
+to Python. Set `jvm_limit` to a positive integer to override it. Each
+invocation reserves two slots together, one for the launcher and one
+for a version check or guest. With two or three slots, one invocation
+can run at a time. With four, two calls can run concurrently. At one
+slot, discovery and fresh tracing return `jvm_limit` without starting
+Java. Cache hits use no slots. Waiting for capacity holds no storage
+lock and precedes the launch timeout. Closing the session cancels
+queued requests and stops active launchers.
+
+For a supplied tracer, configure capacity on the tracer itself. Passing
+both `tracer` and `jvm_limit` raises `ValueError`. The tracer must provide
+`breakpoints(job)` for discovery. Without it, discovery raises `TypeError`
+and never falls back to running the program.
+
 ## Close a session with work in progress
 
 Use `session.visualize(job)` for one program or
@@ -304,6 +331,7 @@ one outcome per input, in order.
 
 | Stage at close | What the caller receives |
 | --- | --- |
+| Queued or running discovery | A `cancelled` failure without locations |
 | Queued capture | A `cancelled` failure without a guest launch |
 | Running capture | A `cancelled` failure with any observations returned |
 | Capture complete, drawing pending | The trace and a skipped drawing |
@@ -320,9 +348,9 @@ that ignores cancellation must return before the operation can finish.
 
 If a tracer can only stop all its jobs together, implement `cancel_all()`
 as a prompt stop signal. Share the same callable instance between sessions.
-Codevis reserves that instance while capturing. An overlapping batch with
-fresh work raises `RuntimeError` before dispatch. A later call can reuse
-the tracer after cleanup. Cache hits need no reservation.
+Codevis reserves that instance during discovery and capture. An overlapping
+discovery or fresh trace raises `RuntimeError` before dispatch. A later
+call can reuse the tracer after cleanup. Cache hits need no reservation.
 
 Ordinary close preserves eligible captures for reuse, even when drawing
 stops. A main-thread `KeyboardInterrupt` closes the session, discards
@@ -475,6 +503,14 @@ no capture leaves nothing to recover.
 
 ## Cases to repeat with the replacement tracer
 
+- The external launcher cannot run at one slot. The independent test
+  adapter models slot contention. Repeat it with real JVMs under one
+  shared limit of one. Overlap discovery, a single trace and a batch
+  with a hit and two identical misses. Count compiler processes,
+  suspended guests and analysis workers. Require a fresh guest per miss,
+  bounded progress when analysis needs a paused guest's slot, and
+  cleanup after cancellation of active and queued work. Check idle
+  worker retirement and host death separately on each supported system.
 - This adapter streams UTF-8 sources to the single-run command. Named
   files use conventional Java names and must contain no bundle delimiters.
   Explicit `--main-class` selection requires a matching file with one
