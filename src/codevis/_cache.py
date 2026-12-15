@@ -10,7 +10,7 @@ import pathlib
 import re
 import stat
 import tempfile
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from typing import Literal
 
 from codevis_core import native
@@ -120,7 +120,7 @@ def _locked(directory: pathlib.Path) -> Generator[None]:
 def _read(
     path: pathlib.Path, identity: _jobs.CacheIdentity
 ) -> _jobs.TraceResult | None:
-    """Retains a validated entry independently of later file changes.
+    """Reads a complete entry while the caller holds the selection lock.
 
     Args:
         path: Entry named by the execution key.
@@ -133,13 +133,12 @@ def _read(
         OSError: Storage cannot be read.
         ValueError: An entry is damaged, misplaced or ineligible.
     """
-    with _locked(path.parent):
-        try:
-            if not stat.S_ISREG(path.lstat().st_mode):
-                raise OSError("Expected a regular cache entry")
-            data = path.read_bytes()
-        except FileNotFoundError:
-            return None
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise OSError("Expected a regular cache entry")
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return None
     return _decode(path, data, identity)
 
 
@@ -231,35 +230,49 @@ def _write(path: pathlib.Path, result: _jobs.TraceResult) -> None:
         os.replace(stage.name, path)
 
 
-def run(
-    job: _jobs.Job,
-    tracer: _jobs.Tracer | None,
-    mode: _jobs.CacheMode,
-    directory: _jobs.PathInput | None,
-) -> _jobs.TraceResult:
-    """Selects an eligible hit or runs one job and verifies publication.
+@dataclasses.dataclass
+class Request:
+    """One prepared execution, kept separate even for identical requests.
+
+    Attributes:
+        execute: Run the adapter on its prepared inputs.
+        identity: Evidence required to accept a fresh result.
+        path: Cache destination when inputs can be verified.
+        notices: Storage diagnostics specific to this position.
+        result: Retained hit or completed execution, absent until available.
+    """
+
+    execute: Callable[[], _jobs.TraceResult]
+    identity: _jobs.CacheIdentity | None = None
+    path: pathlib.Path | None = None
+    notices: list[str] = dataclasses.field(default_factory=list)
+    result: _jobs.TraceResult | None = None
+
+
+def _prepare(
+    job: _jobs.Job, tracer: _jobs.Tracer | None, root: pathlib.Path | None
+) -> Request:
+    """Binds one execution and its optional identity without cache access.
 
     Args:
-        job: Prepared request with effective settings.
-        tracer: Supplied adapter or None for the preview.
-        mode: Explicit reuse or refresh.
-        directory: Caller-selected parent directory.
+        job: One validated program.
+        tracer: Supplied adapter or None for the Java preview.
+        root: Reserved storage directory, absent when caching is off.
 
     Returns:
-        A retained hit or fresh result including any storage notices.
+        A separate execution for this input position.
 
     Raises:
-        ValueError: A mode, directory or request is invalid.
-        OSError: An execution input is unavailable.
-        KeyboardInterrupt: Interrupted during the request.
+        OSError: A source or installed artifact is unavailable.
+        ValueError: The preview configuration or program is invalid.
     """
-    if mode not in ("reuse", "refresh") or not directory:
-        raise ValueError("Use reuse or refresh with cache_dir (--cache-dir)")
-    root = _root(directory)
     notices = []
     if tracer is None:
-        identity, execute = _preview.prepare(job)
+        identity, execute = _preview.prepare(job, identify=root is not None)
     else:
+        execute = functools.partial(tracer, job)
+        if root is None:
+            return Request(execute)
         identify = getattr(tracer, "cache_identity", None)
         try:
             identity = identify(job) if callable(identify) else None
@@ -267,8 +280,8 @@ def run(
             notices.append(f"Cache identity unavailable: {exc}")
             identity = None
 
-        execute = functools.partial(tracer, job)
-
+    if root is None:
+        return Request(execute)
     if not isinstance(identity, _jobs.CacheIdentity) or not all(
         isinstance(value, str) and value.strip()
         for value in vars(identity).values()
@@ -279,38 +292,96 @@ def run(
             else "unknown build or unverified inputs"
         )
         notices.append(f"Cache bypassed: {reason}")
-        path = None
-    else:
-        path = root / (_key(job, identity) + ".entry")
-        if mode == "reuse":
-            try:
-                hit = _read(path, identity)
-            except (OSError, *_INVALID) as exc:
-                notices.append(f"Cache read failed: {exc}")
-            else:
-                if hit is not None:
-                    return hit
+        return Request(execute, notices=notices)
+    return Request(execute, identity, root / (_key(job, identity) + ".entry"))
 
-    result = execute()
-    if (
-        path is not None
-        and result.trace is not None
-        and result.trace.cache_eligible
-        and not result.cached
-        and result.failure is None
-    ):
-        if result.cache_identity != identity:
-            notices.append(
-                "Cache write skipped: unverified inputs or label quality"
-            )
-        else:
+
+def prepare(
+    jobs: tuple[_jobs.Job, ...],
+    tracer: _jobs.Tracer | None,
+    mode: _jobs.CacheMode,
+    directory: _jobs.PathInput | None,
+) -> list[Request]:
+    """Prepares every position before retaining any hits under one lock.
+
+    Args:
+        jobs: Validated independent programs in input order.
+        tracer: Caller-owned adapter or None for the preview.
+        mode: Execution and publication policy.
+        directory: Caller-selected private directory for active modes.
+
+    Returns:
+        Ordered requests independent of subsequent cache changes.
+
+    Raises:
+        ValueError: Invalid settings or unsupported source selection.
+        OSError: An input or installed executable is unavailable.
+    """
+    if mode != "off" and (mode not in ("reuse", "refresh") or not directory):
+        raise ValueError("Use reuse or refresh with cache_dir (--cache-dir)")
+    root = _root(directory) if mode != "off" and directory else None
+    requests = [_prepare(job, tracer, root) for job in jobs]
+    if mode != "reuse" or root is None or not any(r.path for r in requests):
+        return requests
+    try:
+        with _locked(root):
+            for request in requests:
+                if request.path is None:
+                    continue
+                assert request.identity is not None
+                try:
+                    request.result = _read(request.path, request.identity)
+                except (OSError, *_INVALID) as exc:
+                    request.notices.append(f"Cache read failed: {exc}")
+    except OSError as exc:
+        for request in requests:
+            if request.path is not None:
+                request.notices.append(f"Cache read failed: {exc}")
+    return requests
+
+
+def finalize(requests: list[Request]) -> tuple[_jobs.TraceResult, ...]:
+    """Publishes only the last eligible fresh execution for each key.
+
+    Args:
+        requests: Completed requests in input order.
+
+    Returns:
+        All outcomes in that order, with notices on the affected positions.
+    """
+    winners = {}
+    for index, request in enumerate(requests):
+        result = request.result
+        assert result is not None
+        if (
+            request.path is not None
+            and result.trace is not None
+            and result.trace.cache_eligible
+            and not result.cached
+            and result.failure is None
+        ):
+            if result.cache_identity == request.identity:
+                winners[request.path] = index
+            else:
+                request.notices.append(
+                    "Cache write skipped: unverified inputs or label quality"
+                )
+
+    results = []
+    for index, request in enumerate(requests):
+        result = request.result
+        assert result is not None
+        if request.path is not None and winners.get(request.path) == index:
             try:
-                _write(path, result)
+                _write(request.path, result)
             except (OSError, ValueError, TypeError, RecursionError) as exc:
-                notices.append(f"Cache write failed: {exc}")
-    return dataclasses.replace(
-        result, diagnostics=(*result.diagnostics, *notices)
-    )
+                request.notices.append(f"Cache write failed: {exc}")
+        if request.notices:
+            result = dataclasses.replace(
+                result, diagnostics=(*result.diagnostics, *request.notices)
+            )
+        results.append(result)
+    return tuple(results)
 
 
 def _entries(root: pathlib.Path) -> Generator[tuple[pathlib.Path, int]]:

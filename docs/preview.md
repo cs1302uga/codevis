@@ -240,6 +240,46 @@ hit. The preview conservatively skips publication on engine diagnostics.
 Only a successful complete capture with matching evidence can be stored.
 See [the reuse decision](adr/0003-execution-and-trace-reuse.md).
 
+## Trace independent programs
+
+Use one `Job.from_files` for the files of a single program. Pass separate
+jobs to `Session.trace_all` for independent executions. Each position in
+the returned tuple corresponds to the same position in the input.
+
+```python
+from pathlib import Path
+
+import codevis
+
+cache = Path.home() / ".cache" / "codevis"
+job = codevis.Job.from_file("Main.java", args=["hello"])
+with codevis.Session(cache="reuse", cache_dir=cache) as session:
+    first, second = session.trace_all([job, job])
+    again = session.trace(job)
+    print(first.cached, second.cached, again.cached)
+```
+
+With an empty cache and two eligible captures, this prints
+`False False True`. Both misses run, even when they refer to the same job.
+If the second finishes first, the returned order stays the same and
+`again` reuses the second capture. If only the first capture qualifies,
+`again` reuses the first. Check each result's `failure`, `diagnostics`
+and `trace` independently.
+
+Codevis validates the batch and prepares the preview sources before
+lookup. It retains all hits under one lock and releases the lock before
+running any guest. A missing preview file rejects the batch. A compilation
+or guest failure is an outcome for that job. With caching off or
+`cache="refresh"`, every position executes.
+
+The external Java preview runs one request at a time within a batch.
+A supplied tracer must support concurrent calls for a batch of misses.
+It should report expected failures as trace results. Unexpected exceptions
+propagate after worker cleanup. Each call waits for its workers. Close the
+session after the call returns to prevent further submissions. The caller
+retains ownership of a supplied tracer. Closing a session during a running
+batch does not yet cancel that batch.
+
 ## Draw a step and keep the trace
 
 Use `codevis visualize Main.java -o main.svg -- hello` for a single

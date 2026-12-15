@@ -133,6 +133,34 @@ class PreviewTest(unittest.TestCase):
         self.assertTrue(error)
         self.launch.assert_not_called()
 
+    def test_invalid_batch_text(self) -> None:
+        """Rejects unencodable input in later jobs before starting Java."""
+        first = codevis.Job.from_text(_MAIN)
+        for bad in (
+            codevis.Job.from_text(_MAIN, stdin="\ud800"),
+            codevis.Job.from_text(_MAIN, args=["\ud800"]),
+        ):
+            with codevis.Session() as session:
+                with self.assertRaises(UnicodeEncodeError):
+                    session.trace_all([first, bad])
+                self.launch.assert_not_called()
+
+    def test_batch_preflight(self) -> None:
+        """Rejects a missing final source before cache access or any JVM."""
+        jobs = [codevis.Job.from_file(p) for p in (self.file, "Missing.java")]
+        cache = self.root / "batch"
+        for mode in ("off", "reuse", "refresh"):
+            with (
+                self.subTest(mode=mode),
+                codevis.Session(cache=mode, cache_dir=cache) as session,
+                mock.patch("codevis._cache._read") as lookup,
+            ):
+                with self.assertRaises(FileNotFoundError):
+                    session.trace_all(jobs)
+                lookup.assert_not_called()
+                self.launch.assert_not_called()
+                self.assertFalse(cache.exists())
+
     def test_preview_reuse(self) -> None:
         """Reuses the submitted bundle across CLI formats and Python calls."""
         home = self.root / "jdk"
