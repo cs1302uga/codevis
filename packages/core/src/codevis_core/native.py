@@ -19,6 +19,7 @@ from codevis_core import _json, capture, java, python, snapshots
 _FORMAT = "codevis.trace"
 _LAMBDA = "java.lambda"
 _EXIT_CODE = "guest.exit_code"
+_NONZERO_EXIT = "guest.nonzero_exit"
 type _Record = dict[str, Any]
 
 
@@ -210,11 +211,12 @@ def _step(step: snapshots.Snapshot, language: str) -> _Record:
     }
 
 
-def _features(trace: snapshots.Trace) -> list[str]:
+def _features(trace: snapshots.Trace, guest: _Record) -> list[str]:
     """Finds features required by the current observations.
 
     Args:
         trace: Recording to read or write, including any edits.
+        guest: Encoded outcome before any legacy kind normalization.
 
     Returns:
         The feature names a reader must understand.
@@ -226,8 +228,10 @@ def _features(trace: snapshots.Trace) -> list[str]:
         for state in step.objects.values()
     ):
         required.append(_LAMBDA)
-    if trace.guest_outcome.exit_code is not None:
+    if "exit_code" in guest:
         required.append(_EXIT_CODE)
+    if guest["kind"] == "nonzero_exit":
+        required.append(_NONZERO_EXIT)
     return required
 
 
@@ -259,7 +263,7 @@ def _encode(trace: snapshots.Trace) -> bytes:
     document = {
         "format": _FORMAT,
         "version": {"major": 1, "minor": 0},
-        "required_features": _features(trace),
+        "required_features": _features(trace, guest),
         "language": trace.language,
         "provenance": dict(trace.provenance),
         "streams": {
@@ -642,7 +646,7 @@ class _Reader:
         features = _json.array(doc.get("required_features"))
         if any(not isinstance(f, str) or not f for f in features):
             raise ValueError("Invalid required feature")
-        if any(f not in (_LAMBDA, _EXIT_CODE) for f in features):
+        if any(f not in (_LAMBDA, _EXIT_CODE, _NONZERO_EXIT) for f in features):
             raise UnsupportedTraceError(
                 f"Unsupported required features {features}"
             )
@@ -671,7 +675,7 @@ class _Reader:
             ),
             provenance=provenance,
         )
-        if sorted(features) != sorted(_features(trace)):
+        if sorted(features) != sorted(_features(trace, outcome)):
             raise ValueError("Required features disagree with trace contents")
         if self._extensions or version["minor"] > 0:
             digest = hashlib.sha256(_encode(trace)).digest()

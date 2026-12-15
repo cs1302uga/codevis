@@ -9,7 +9,8 @@ type Cursor = (
     | tuple[Literal["unknown"], None, None]
 )
 type Outcome = tuple[
-    Literal["unknown", "success", "uncaught_exception"], str | None
+    Literal["unknown", "success", "nonzero_exit", "uncaught_exception"],
+    str | None,
 ]
 
 
@@ -66,12 +67,14 @@ class TupleResult(NamedTuple):
         diagnostics: Per-request messages.
         label_quality: Quality of observed labels.
         guest_outcome: Termination evidence when a guest ran.
+        guest_exit_code: Observed process status when available.
     """
 
     capture: Recording | None
     diagnostics: tuple[str, ...]
     label_quality: str | None
     guest_outcome: Outcome | None
+    guest_exit_code: int | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -84,6 +87,7 @@ class RecordResult:
         label_quality: Quality of observed labels.
         guest_outcome: Termination evidence when a guest ran.
         worker: Private implementation detail outside the consumer contract.
+        guest_exit_code: Observed process status when available.
     """
 
     capture: Recording | None
@@ -91,6 +95,7 @@ class RecordResult:
     label_quality: str | None
     guest_outcome: Outcome | None
     worker: int = 17
+    guest_exit_code: int | None = None
 
 
 PRODUCERS = (TupleResult, RecordResult)

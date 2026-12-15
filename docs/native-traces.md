@@ -110,11 +110,25 @@ An uncaught exception and its exit code describe the same run.
 {"kind":"uncaught_exception","type":"java.lang.IllegalStateException","exit_code":1}
 ```
 
-A code alone cannot identify an exception or prove a successful capture.
-For example, `{"kind":"unknown","exit_code":7}` records a failed exit
-without guessing its cause. A successful outcome permits only zero or
-an absent code. A nonzero code requires permission to render committed
-steps and prevents cache reuse.
+When the process exits with a nonzero code and no uncaught exception
+was observed, use `nonzero_exit`. This kind requires a nonzero integer.
+It leaves the cause open. For example, a code of 7 alone cannot tell
+you whether the program called `System.exit(7)`.
+
+```json
+{"kind":"nonzero_exit","exit_code":7}
+```
+
+Include `guest.nonzero_exit` alongside `guest.exit_code` only for this
+kind. Readers that recognize exit codes but lack the new kind can then
+refuse the file explicitly. The reader also accepts earlier files with
+`{"kind":"unknown","exit_code":7}` and only `guest.exit_code`. It reports
+`nonzero_exit` in memory. Ordinary resaves use the new encoding. The
+rules below preserve the original bytes for compatible extensions.
+
+A successful outcome permits only zero or an absent code. Zero alone
+does not imply success. A nonzero code requires permission to render
+committed steps and prevents cache reuse.
 
 ## Compatible files and edits
 

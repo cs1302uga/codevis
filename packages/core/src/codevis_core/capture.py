@@ -70,12 +70,16 @@ class GuestOutcome:
     """How the guest ended, independent of the capture's stop reason.
 
     Attributes:
-        kind: Observed success, uncaught exception or unknown outcome.
+        kind: Success, nonzero exit, uncaught exception or unknown outcome.
+            A nonzero code resolves an otherwise unknown outcome. An observed
+            exception keeps its kind regardless of the process exit code.
         exception_type: Guest exception type, when observed.
         exit_code: Observed guest process status, including zero if known.
     """
 
-    kind: Literal["unknown", "success", "uncaught_exception"] = "unknown"
+    kind: Literal[
+        "unknown", "success", "nonzero_exit", "uncaught_exception"
+    ] = "unknown"
     exception_type: str | None = None
     exit_code: int | None = None
 
@@ -85,7 +89,12 @@ class GuestOutcome:
         Raises:
             ValueError: The outcome, exception or exit code is inconsistent.
         """
-        if self.kind not in ("unknown", "success", "uncaught_exception"):
+        if self.kind not in (
+            "unknown",
+            "success",
+            "nonzero_exit",
+            "uncaught_exception",
+        ):
             raise ValueError("Unknown outcome kind")
         if self.exit_code is not None:
             if type(self.exit_code) is not int:
@@ -94,6 +103,12 @@ class GuestOutcome:
                 raise ValueError(
                     "Successful guest cannot have a nonzero exit code"
                 )
+            if self.kind == "unknown" and self.exit_code != 0:
+                object.__setattr__(self, "kind", "nonzero_exit")
+        if self.kind == "nonzero_exit" and self.exit_code in (None, 0):
+            raise ValueError(
+                "A nonzero exit requires a nonzero guest exit code"
+            )
         if self.exception_type is not None and (
             self.kind != "uncaught_exception"
             or not isinstance(self.exception_type, str)
