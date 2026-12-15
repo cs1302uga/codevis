@@ -158,6 +158,8 @@ type Fields = Mapping[str, Binding]
 type State = (
     tuple[Literal["fields"], str, Fields]
     | tuple[Literal["array"], str, tuple[Slot, ...]]
+    | tuple[Literal["string"], str, str]
+    | tuple[Literal["box"], str, int | bool | str]
     | tuple[Literal["omitted"], str, str | None]
     | tuple[Literal["unavailable"], str]
 )
@@ -349,6 +351,7 @@ def _state(state: State) -> core.ObjectState:
         Immutable contents independent of the producer's table.
 
     Raises:
+        TypeError: A String payload is not text.
         ValueError: The record has an invalid tag, shape or value.
     """
     match state:
@@ -357,6 +360,10 @@ def _state(state: State) -> core.ObjectState:
             return core.ObjectState(name, values, declarations=declarations)
         case ("array", name, elements):
             return core.ObjectState(name, tuple(map(_value, elements)))
+        case ("string", name, text):
+            return core.ObjectState(name, String(text))
+        case ("box", str() as name, value):
+            return core.ObjectState(name, Primitive(box_type(name), value))
         case ("omitted", name, reason):
             return core.ObjectState(name, core.Omitted(reason))
         case ("unavailable", name):

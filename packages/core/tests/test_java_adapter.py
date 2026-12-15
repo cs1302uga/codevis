@@ -264,6 +264,88 @@ class JavaAdapterTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Reused invocation ID"):
                 java.adapt(producer(broken, (), None, ("success", None)))
 
+    def test_string_identity(self) -> None:
+        """Preserves String identities and unpaired UTF-16 units."""
+        text = "A\0\U0001f680\ud800"
+        record = ("string", "java.lang.String", text)
+        heap = examples.Heap(a=record, b=record)
+        fields = {
+            "C.first": ("ref", "a"),
+            "C.alias": ("ref", "a"),
+            "C.other": ("ref", "b"),
+        }
+        source = examples.Recording((examples.Step(heap, fields),))
+        for producer in examples.PRODUCERS:
+            trace = java.adapt(
+                producer(source, (), None, ("success", None))
+            ).trace
+            assert trace is not None
+            for saved in (trace, native.loads(native.dumps(trace))):
+                step = saved.snapshot(1)
+                first, alias, other = step.statics.values()
+                self.assertTrue(step.aliases(first, alias))
+                self.assertFalse(step.aliases(first, other))
+                for ref in (first, other):
+                    obj = step.resolve(ref)
+                    self.assertEqual(obj.type_name, "java.lang.String")
+                    self.assertEqual(obj.contents, java.String(text))
+
+    def test_boxed_primitives(self) -> None:
+        """Preserves wrapper identities and exact payloads through reload."""
+        cases = (
+            ("Boolean", "boolean", False),
+            ("Byte", "byte", -128),
+            ("Short", "short", 32767),
+            ("java.lang.Integer", "int", 42),
+            ("Long", "long", 2**63 - 1),
+            ("Character", "char", "\udfff"),
+            ("Float", "float", "80000000"),
+            ("Double", "double", "7ff8000000000042"),
+        )
+        heap = examples.Heap(
+            {key: ("box", wrapper, value) for wrapper, key, value in cases}
+        )
+        fields: dict[str, java.Slot] = {
+            f"C.{key}Value": ("ref", key) for key in heap
+        }
+        fields["C.amount"] = ("primitive", "int", 42)
+        source = examples.Recording((examples.Step(heap, fields),))
+        for producer in examples.PRODUCERS:
+            trace = java.adapt(
+                producer(source, (), None, ("success", None))
+            ).trace
+            assert trace is not None
+            for saved in (trace, native.loads(native.dumps(trace))):
+                step = saved.snapshot(1)
+                self.assertEqual(
+                    step.statics["C.amount"], java.Primitive("int", 42)
+                )
+                for wrapper, key, value in cases:
+                    ref = step.statics[f"C.{key}Value"]
+                    self.assertEqual(ref, core.Reference(key))
+                    obj = step.resolve(ref)
+                    self.assertEqual(obj.type_name, wrapper)
+                    self.assertEqual(obj.contents, java.Primitive(key, value))
+
+    def test_invalid_scalar_objects(self) -> None:
+        """Rejects incompatible types and lossy scalar payloads."""
+        for record, error in (
+            (("string", "String", 1), TypeError),
+            (("string", "Other", "x"), ValueError),
+            (("box", "Number", 1), ValueError),
+            (("box", None, 1), ValueError),
+            (("box", "Integer", True), ValueError),
+            (("box", "Boolean", 1), ValueError),
+            (("box", "Byte", 128), ValueError),
+            (("box", "Float", "1.0"), ValueError),
+        ):
+            step = examples.Step(examples.Heap(a=record), {})
+            source = examples.Recording((step,))
+            with self.subTest(record=record), self.assertRaises(error):
+                java.adapt(
+                    examples.RecordResult(source, (), None, ("success", None))
+                )
+
     def test_shared_state_then_mutation(self) -> None:
         """Keeps old snapshots stable even if producer storage changes."""
         fields = {"x": ("primitive", "int", 1)}
