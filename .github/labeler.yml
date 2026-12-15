@@ -16,6 +16,7 @@
   - changed-files:
       - any-glob-to-any-file:
           - ".github/**"
+          - "CONTRIBUTING.md"  # Release controls and runner instructions.
           - "prek.toml"
           - ".python-version"
           - "ruff.toml"
@@ -27,6 +28,7 @@
           - "uv.lock"
           - "pyproject.toml"
           - "packages/*/pyproject.toml"
+          - "packages/core/tests/benchmark_java.py"
           - "tests/test_release.py"
           - "tests/test_workspace.py"
           - "tests/integration/installed.py"

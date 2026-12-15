@@ -193,6 +193,14 @@ in the same local transaction. Compare the full inventories again to catch
 new refs. On interruption verify the mappings and any completed update
 before resuming. Preserve intervening work and reconcile discrepancies.
 
+## Performance checks
+
+Keep timing separate from pull request checks. On the quiet reference
+Mac, use `.github/scripts/benchmark.sh` to run the pinned Linux ARM64
+job with act. See the [reference setup](docs/java-results.md#benchmark-reference)
+for limits, retained evidence and the portable rehearsal command.
+A new runner image or host starts a new baseline.
+
 ## Release process
 
 Keep the repository variable `CODEVIS_RELEASES_ENABLED` unset until the
@@ -226,9 +234,24 @@ release. For example, 0.1.2 requires `>=0.1.2,<0.2.0`. The renderer
 constrains core even when installed alone. Check ranges separately from
 `uv lock --check` because workspace resolution can hide stale bounds.
 
-Before enabling releases, configure required reviewers on the
-`codevis-release-review` environment and prevent self-review. Keep it
-free of secrets. The workflow alone cannot configure those protections.
+### Rehearse maintainer approval
+
+While Michael E. Cotterell is the sole maintainer, he can prepare, verify
+and accept the candidate. Only he can authorize publication. Keep
+`codevis-release-review` free of secrets. Require only `mepcotterell`,
+allow self-review and disable administrator bypass. GitHub enforces these
+settings outside the workflow.
+
+From `main`, the maintainer dispatches **Rehearse maintainer approval**.
+Confirm that the job waits for review. The maintainer approves his own
+run in GitHub. Record the revision, actor, waiting state, approver and
+result. This job has no write access and publishes nothing. A skipped
+job cannot prove enforcement. Keep automation disabled if the rehearsal
+fails or the settings change until the gate passes again.
+
+### Prepare the release PR
+
+Recheck protection and the rehearsal record before enabling automation.
 After M7, allow GitHub Actions to create pull requests in repository
 settings and set the variable to `true` when authorized. Run Coordinated
 release on main or push a reviewed merge. Release Please maintains a
@@ -238,10 +261,29 @@ Only a PR from `github-actions[bot]` on this repository's
 `release-please--branches--main` branch into `main` can skip branch and
 issue-link checks. Verify the generated body and commit messages too.
 
-The release PR needs the four coordinated project versions and a current
-lockfile. For the exact head revision, verify the M8 matrix, archive
-contents, artifact digests and publication authorization before approving
-the environment job. A changed candidate needs new evidence and approval.
-The job records the revision and skips ordinary PRs. Merge triggers the GitHub
-Release and tag. The workflow does not upload Python packages. Clear the
-variable to pause release automation.
+### Accept a candidate
+
+For the exact release PR head, verify the migration record, supported
+installs, version fields and ranges, lock, changelog, archive contents,
+notices and SHA-256 digests. Require an isolated advisory AI audit by
+a different provider from the one used in preparation. Give the auditor
+the candidate, test evidence, release notes and known risks. Record the
+provider, findings and the maintainer's disposition of every material
+finding. Only the maintainer can accept the candidate.
+
+Keep the manifest, checks, audit, dated decision and rationale privately
+under `~/Backups/codevis/candidate-reviews/<head-sha>/`. Retain earlier
+records. A new head or changed bytes require fresh verification, audit
+and acceptance. Rerun affected installation and consumer checks. Verify
+digests again if files move. M8 ends with the PR open and the protected
+`release-review` job waiting.
+
+### Authorize publication
+
+After separate authorization for a GitHub Release, the maintainer checks
+the PR head, artifact digests and decision again and approves the waiting
+job. The job records the revision and skips ordinary PRs. Merging the
+release PR triggers the tag and GitHub Release. Ordinary squash-merge
+permission excludes release PRs. Uploads to PyPI require their own
+authorization and digest check. Clear `CODEVIS_RELEASES_ENABLED` to pause
+automation.

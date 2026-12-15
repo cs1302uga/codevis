@@ -149,6 +149,33 @@ class ContributorChecks(unittest.TestCase):
             self.assertEqual(len(pins), 1, tool)
             self.assertEqual(re.findall(pattern, guide), pins, tool)
 
+    def test_maintainer_rehearsal(self) -> None:
+        """Keeps the manual rehearsal isolated from release automation."""
+        workflows = ROOT / ".github/workflows"
+        rehearsal = (workflows / "rehearse-review.yml").read_text()
+        self.assertIn("on: workflow_dispatch", rehearsal)
+        self.assertIn("github.ref == 'refs/heads/main'", rehearsal)
+        self.assertIn("github.actor == 'mepcotterell'", rehearsal)
+        self.assertIn("permissions: {}", rehearsal)
+        self.assertEqual(rehearsal.count("permissions:"), 1)
+        for forbidden in ("uses:", "secrets.", "git push", "release-please"):
+            self.assertNotIn(forbidden, rehearsal)
+        for job in (rehearsal, (workflows / "pr-lint.yml").read_text()):
+            self.assertIn("environment: codevis-release-review", job)
+
+    def test_local_benchmark(self) -> None:
+        """Keeps the reference run local and pinned outside pull request CI."""
+        workflow = (ROOT / ".github/workflows/benchmark.yml").read_text()
+        launcher = (SCRIPTS / "benchmark.sh").read_text()
+        self.assertIn("on: workflow_dispatch", workflow)
+        self.assertIn("github.event.local_benchmark == true", workflow)
+        self.assertIn("permissions: {}", workflow)
+        self.assertNotIn("pull_request", workflow)
+        self.assertRegex(launcher, r"ubuntu@sha256:[0-9a-f]{64}'")
+        self.assertIn("--container-architecture linux/arm64", launcher)
+        self.assertIn("--cpus=4 --memory=6g --memory-swap=6g", launcher)
+        self.assertIn("--container-daemon-socket -", launcher)
+
     def test_import_and_release_baseline(self) -> None:
         """Checks the shared instruction pointer and release version files."""
         self.assertEqual((ROOT / "CLAUDE.md").read_text().strip(), "@AGENTS.md")
