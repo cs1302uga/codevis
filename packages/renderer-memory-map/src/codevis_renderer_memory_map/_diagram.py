@@ -54,6 +54,18 @@ def _text(value: str) -> str:
     return json.dumps(value, ensure_ascii=True)[1:-1]
 
 
+def _type_label(name: str) -> str:
+    """Keeps the supported lambda glyph distinct from literal escapes.
+
+    Args:
+        name: Java type name as recorded.
+
+    Returns:
+        The escaped label with any lambda markers intact.
+    """
+    return "λ".join(map(_text, name.split("λ")))
+
+
 def _row(
     name: str,
     value: core.Value | java.String,
@@ -75,7 +87,7 @@ def _row(
     declared = ""
     if declaration:
         prefix = "final " if declaration.final else ""
-        declared = _text(prefix + declaration.type_name)
+        declared = _type_label(prefix + declaration.type_name)
     name = _text(name)
     if isinstance(value, core.Reference):
         return _Row(name, _text(value.object_id), value.object_id, declared)
@@ -128,7 +140,9 @@ class _Card:
         title: Method, static scope or type with object identity.
         detail: Active call status or recorded length.
         rows: Bindings in display order.
-        kind: Frame, static, object, string or horizontal array.
+        kind: Presentation for a frame, statics or a heap object.
+        code: Reconstructed method lines, separate from recorded bindings.
+        code_height: Space for the method including padding.
         x: Left edge.
         y: Top edge.
         width: Full card width.
@@ -151,6 +165,26 @@ class _Card:
     cell: int = 48
     split: bool = False
     inset: int = 0
+    code: tuple[str, ...] = ()
+
+    @property
+    def code_height(self) -> int:
+        """Space occupied by reconstructed code below any captured fields."""
+        return 18 * len(self.code) + 14 if self.code else 0
+
+    def paint_code(self, c: Canvas, x: int, y: int, width: int) -> None:
+        """Draws the method without introducing value boxes or references.
+
+        Args:
+            c: Drawing surface.
+            x: Left edge of the object.
+            y: Top of the code block.
+            width: Width of the object.
+        """
+        if self.rows:
+            c.path(f"M{x + 1} {y}h{width - 2}", c.edge, 0.6)
+        for i, line in enumerate(self.code):
+            c.text(x + 10, y + 20 + 18 * i, line)
 
     @property
     def pitch(self) -> int:
@@ -167,7 +201,7 @@ class _Card:
         count = len(self.rows)
         if self.kind == "frame" and self.inset >= 58:
             count = max(count, 2)
-        return self.header + self.pitch * count + 6
+        return self.header + self.pitch * count + 6 + self.code_height
 
     def measure(self, font: ImageFont.FreeTypeFont, narrow: bool) -> None:
         """Fits names and values using the actual bundled font.
@@ -246,6 +280,8 @@ class _Card:
                     self.width, label + self.cell + (22 if self.split else 30)
                 )
             self.width = max(self.width, 131 if narrow else 184)
+        for line in self.code:
+            self.width = max(self.width, width(line) + 20)
 
     def describe(self) -> str:
         """Summarizes each binding, distinguishing references from values.
@@ -262,6 +298,8 @@ class _Card:
                 entries.append(
                     f"{name} stores {row.value}" if name else row.value
                 )
+        if self.code:
+            entries.append("Reconstructed method " + "\n".join(self.code))
         return ". ".join(entries) + "."
 
     def paint(self, c: Canvas) -> list[tuple[int, int, str]]:
@@ -281,8 +319,12 @@ class _Card:
             )
         else:
             c.rect(x, y, w, self.height, c.card, c.edge, 4)
-            if self.rows:
+            if self.rows or self.code:
                 c.path(f"M{x + 1} {y + self.header}h{w - 2}", c.edge, 0.6)
+        if self.code:
+            self.paint_code(
+                c, x, y + self.header + self.pitch * len(self.rows), w
+            )
         c.text(x + 10, y + 20, self.title, bold=True)
         if self.detail:
             if self.header > 30:
@@ -486,10 +528,22 @@ def _cards(
     heap = {}
     for key, obj in snapshot.objects.items():
         contents = obj.contents
-        title = _text(obj.type_name) + "@" + _text(key)
+        title = _type_label(obj.type_name) + "@" + _text(key)
         kind = "object"
         detail = ""
-        if isinstance(contents, Mapping):
+        code = ()
+        if obj.lambda_method is not None:
+            kind = "lambda"
+            rows = (
+                _fields(contents, obj.declarations)
+                if isinstance(contents, Mapping)
+                else []
+            )
+            code = tuple(
+                "".join(ch if " " <= ch <= "~" else _text(ch) for ch in line)
+                for line in obj.lambda_method.sam.expandtabs(4).splitlines()
+            )
+        elif isinstance(contents, Mapping):
             rows = _fields(contents, obj.declarations)
         elif isinstance(contents, tuple):
             rows = [_row(str(i), v) for i, v in enumerate(contents)]
@@ -508,7 +562,7 @@ def _cards(
             rows = [_row("state", contents)]
         else:
             raise LayoutError("Unsupported Java object")
-        heap[key] = _Card(title, detail, rows, kind)
+        heap[key] = _Card(title, detail, rows, kind, code=code)
     ordered: dict[str, _Card] = {}
     # Keep the caller’s roots first when a new frame borrows a reference.
     pending = [r.target for card in stack for r in reversed(card.rows)]
