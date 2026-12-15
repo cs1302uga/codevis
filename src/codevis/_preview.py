@@ -351,12 +351,17 @@ def prepare(
     source, _ = _source(job)
     engine = _engine(job.options)
     java, jar, roots, env, _ = engine
+    # Discovered sources can be absent from the engine's source inventory.
+    initial = jar.stat() if identify and not roots else None
     with jar.open("rb") as file:
-        initial = os.fstat(file.fileno())
+        # Check identity by handle, but compare timestamps only path to path.
+        if initial is not None and not os.path.samestat(
+            initial, os.fstat(file.fileno())
+        ):
+            initial = None
         digest = hashlib.file_digest(file, "sha256").hexdigest()
     identity = None
-    # Discovered sources can be absent from the engine's source inventory.
-    if identify and not roots:
+    if initial is not None:
         try:
             launcher = pathlib.Path(java).resolve(strict=True)
             home = launcher.parent.parent

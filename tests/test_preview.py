@@ -161,11 +161,14 @@ class PreviewTest(unittest.TestCase):
             self.root / "preview.jar",
         ):
             path.write_bytes(path.read_bytes() + b" ")
-            self.assertFalse(
-                codevis.trace_file(
-                    "Main.java", cache="reuse", cache_dir=cache
-                ).cached
-            )
+            with self.subTest(changed=path):
+                for expected in (False, True):
+                    result = codevis.trace_file(
+                        "Main.java", cache="reuse", cache_dir=cache
+                    )
+                    self.assertEqual(
+                        result.cached, expected, result.diagnostics
+                    )
         for _ in range(2):
             status, _, err = self._cli(*args)
             self.assertEqual(status, 0)
