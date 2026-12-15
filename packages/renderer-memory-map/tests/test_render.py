@@ -287,11 +287,11 @@ class MemoryMapTest(unittest.TestCase):
         self.assertEqual(labels.count("21"), 2)
         self.assertIn("unavailable" if missing else "null", labels)
         self.assertNotIn("null" if missing else "unavailable", labels)
-        self.assertEqual(labels.count("12"), 2 if shared else 1)
-        self.assertEqual(labels.count("34"), 1 if shared else 2)
+        self.assertEqual(labels.count("@12"), 2 if shared else 1)
+        self.assertEqual(labels.count("@34"), 1 if shared else 2)
         arrows = root.findall(".//{*}path[@stroke-width='1.8']")
         self.assertEqual(len(arrows), 3)
-        # Resolve each tip against the visible card enclosing its label.
+        # Resolve each tip against the visible card below its caption.
         targets = {}
         for node in root.iterfind(".//{*}text"):
             if node.text in ("Box@12", "Box@34"):
@@ -300,7 +300,8 @@ class MemoryMapTest(unittest.TestCase):
                     left, top = int(rect.attrib["x"]), int(rect.attrib["y"])
                     if (
                         left < x < left + int(rect.attrib["width"])
-                        and top < y < top + int(rect.attrib["height"])
+                        and top == y + 7
+                        and rect.get("rx") == "4"
                         and left > 0
                     ):
                         targets[node.text] = (
@@ -419,10 +420,10 @@ class MemoryMapTest(unittest.TestCase):
         self.assertNotIn("String[]@0", desc)
         self.assertIn("0", step.objects)
         self.assertLess(
-            desc.index("visit:8 active"), desc.index("main:4 waiting")
+            desc.index("visit:8 executing"), desc.index("main:4 waiting")
         )
         coords = {n.text: int(n.attrib["y"]) for n in root.findall("{*}text")}
-        self.assertLess(coords["Static fields"], coords["Stack memory"])
+        self.assertGreater(coords["Static fields"], coords["Heap memory"])
         indexes = [
             int(n.attrib["y"])
             for n in root.findall("{*}text")
@@ -532,7 +533,9 @@ class MemoryMapTest(unittest.TestCase):
             if layout == "desktop":
                 self.assertLess(labels["groups"], labels["Widget[][]@20"])
                 xs = {n.text: n.get("x") for n in root.findall("{*}text")}
-                self.assertEqual(xs["Widget[][]@20"], xs["main:8"])
+                self.assertGreater(
+                    int(xs["Widget[][]@20"] or 0), int(xs["main:8"] or 0)
+                )
             for index in root.findall("{*}text[@text-anchor='middle']"):
                 if index.text not in ("0", "1"):
                     continue

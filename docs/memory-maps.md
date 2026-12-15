@@ -34,12 +34,25 @@ and `image.to_png()` for PNG bytes. Saving requires a new file.
 
 ## Choose a layout
 
-The default `layout="desktop"` puts the stack on the left and starts the heap
-on the right. An array group can also fit below the caller under a second
-heap heading. Use `layout="compact"` to put the heap below the stack in
-a narrow column. A dashed divider separates the regions in both layouts.
-Static fields belong to heap memory. Their box sits above the stack heading
-so you can follow their references without counting them as method calls.
+In the default `layout="desktop"`, every method call stays to the left
+of the dashed divider. All objects stay to the right. Static fields have
+their own box at the top of the heap. Only reference arrows cross the
+divider.
+
+The renderer measures the whole trace before drawing the selected step.
+All calls use the same width, starting at 168 px. A long method name,
+variable or value can widen every frame. Each heading gives the method
+and line on the first line and the call's status on the second. Look for
+the bold `executing` label and heavier left edge. A `waiting` caller keeps
+its variables and arrows visible at full contrast.
+
+In this synthetic example, `increment` is executing while `count` and
+`main` wait. Follow each of the three references to the same counter.
+
+![Three calls share one counter](images/calls-desktop-light.png)
+
+Use `layout="compact"` for a narrow column. In this view the static fields
+box sits above the calls and the heap objects appear below them.
 
 ```python
 result = render(trace, step=7, layout="compact", theme="dark")
@@ -80,13 +93,20 @@ could not be observed. An omission shows its reason when recorded.
 Uncertain handles have no arrows. The newest frame in each thread is
 on top. A label such as `main:7` gives the method and recorded source line.
 The step number counts observations and can differ from the line number.
-The renderer reserves space above the oldest call when neighboring steps
-share a caller and heap IDs. Blank space can remain after a method returns.
-New objects, larger labels or a different set of references can change
-the layout. Follow object IDs across steps to check identity.
+On desktop, calls grow upward above the oldest caller. The divider stays
+fixed as you step through a trace. The renderer reserves space for calls
+and objects, so you may see empty space before a list insertion or after
+a return. Only the selected step supplies the values and arrows.
+
+Follow the ID to check identity across steps. If a person's name changes
+from `String@1` to `String@3`, the field now points to a different string.
+A gap in the recording alone tells you nothing about garbage collection.
 
 String lengths count Java UTF-16 code units. Array lengths count elements.
 Read a two-dimensional array down the outer column and across each row.
+On desktop a long row can wrap within one outline. Follow the indices
+across the line break. Allow horizontal scrolling when a label, value or
+collection of arrows needs more than the book's 640 px column.
 A missing row (`null`) differs from a row of length zero. SVG descriptions
 list the displayed calls, bindings and objects in reading order.
 
@@ -123,8 +143,9 @@ a missing step or an unsupported language.
 For an uncaught array bounds exception, the renderer checks the recorded
 Java diagnostic against the final frame. When the method, file and line
 agree, the warning can give the failing index and valid range. Otherwise
-it keeps the recorded exception name. The warning describes how the run
-ended, even when viewing an earlier step. Console output stays separate.
+it keeps the recorded exception name. Earlier desktop steps identify
+the uncaught exception without revealing the final line or index. Compact
+images retain the full warning throughout. Console output stays separate.
 
 Here the deadline expired after step 2. The warning applies to both
 images, including the earlier step. Between steps, `b` changes its target

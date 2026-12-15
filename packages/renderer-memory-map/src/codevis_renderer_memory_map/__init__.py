@@ -9,7 +9,7 @@ from xml.sax.saxutils import escape
 import codevis_core as core
 import resvg_py
 
-from codevis_renderer_memory_map import _diagram
+from codevis_renderer_memory_map import _desktop, _diagram
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -156,13 +156,16 @@ def render(
         if reasons:
             warning += " / " + ", ".join(reasons)
     try:
-        drawing = _diagram.draw(
-            snapshot,
-            step,
-            theme,
-            warning,
-            layout == "compact",
-            trace,
+        drawing = (
+            _desktop.draw(trace, step, theme, warning)
+            if layout == "desktop"
+            else _diagram.draw_compact(
+                snapshot,
+                step,
+                theme,
+                warning,
+                trace,
+            )
         )
     except (OSError, _diagram.LayoutError) as error:
         return RenderResult("failed", decision, reason=str(error))
