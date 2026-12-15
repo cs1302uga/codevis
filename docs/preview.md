@@ -214,8 +214,19 @@ Native Codevis JSON preserves capture status and any extra output after
 the last snapshot. Use `--format modern` for the engine's original modern
 Java document. That document lacks the envelope's outcome and provenance.
 When export would also drop a known safeguard or later output, the CLI
-warns and refuses unless you supply `--allow-lossy`. A delivery failure
-triggers a private native recovery attempt. Check stderr for the path.
+warns and refuses unless you supply `--allow-lossy`.
+
+If a pipe closes or stops accepting bytes, the reader may have only
+part of the trace. When `codevis trace` exits with status 3, check stderr
+for a recovery path. Codevis tries to save the full native trace beside
+the destination, using temporary storage for stdout or if the adjacent
+save fails. It reports recovery errors separately. Treat the saved file
+as private because it may contain source and input.
+
+Use the suggested `codevis render` command to draw the recovered trace.
+Running `codevis trace` again would repeat the program's side effects.
+Successful delivery leaves no recovery copy. A failed compilation with
+no capture leaves nothing to recover.
 
 | Status | Meaning |
 | ---: | --- |

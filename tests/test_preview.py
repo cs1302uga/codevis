@@ -289,10 +289,13 @@ class PreviewTest(unittest.TestCase):
             stopReason="compile_error",
             diagnostics=["bad source"],
         )
-        status, data, err = self._cli("Main.java", "-o", "result.json")
+        with mock.patch.object(tempfile, "tempdir", str(self.root)):
+            status, data, err = self._cli("Main.java", "-o", "result.json")
         self.assertEqual((status, data), (1, b""))
         self.assertIn("bad source", err)
         self.assertFalse(pathlib.Path("result.json").exists())
+        self.assertFalse(list(self.root.glob("*.trace.json")))
+        self.assertNotIn("Recovered", err)
         self.response["limits"]["timeoutMillis"] = 0
         self.assertEqual(codevis.trace("Main.java").failure, "tracer_failure")
         with mock.patch.dict(os.environ, CODEVIS_PREVIEW_JAR=""):
@@ -747,3 +750,137 @@ class PreviewTest(unittest.TestCase):
                 (saved,) = folder.glob("*.trace.json")
                 self.assertEqual(core.load(saved).output("stdout"), "A")
         self.assertEqual(self.launch.call_count, 2)
+
+    def _trace_stdout(self, stream: io.TextIOBase) -> tuple[int, str]:
+        """Traces into a controlled stdout with private recovery storage.
+
+        Args:
+            stream: Text stream whose binary buffer receives the trace.
+
+        Returns:
+            Exit status and diagnostic text.
+        """
+        error = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", ["codevis", "trace", "Main.java"]),
+            mock.patch.object(tempfile, "tempdir", str(self.root)),
+            contextlib.redirect_stdout(stream),
+            contextlib.redirect_stderr(error),
+        ):
+            status = cli.main()
+        return status, error.getvalue()
+
+    def test_closed_pipe(self) -> None:
+        """Recovers one complete native trace after the real reader closes."""
+        previous = self.root / "codevis-existing.trace.json"
+        previous.write_bytes(b"prior")
+        token = self.root.name
+        self.response["stdout"] = token
+        self.response["trace"]["steps"][0]["stdout"] = token
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "w", encoding="utf-8") as pipe:
+            status, error = self._trace_stdout(pipe)
+            pipe.flush()  # Interpreter shutdown must not retry a failed flush.
+        self.assertEqual(status, 3)
+        self.assertIn("Trace delivery failed:", error)
+        self.assertIn("source and input", error)
+        self.assertEqual(previous.read_bytes(), b"prior")
+        (saved,) = set(self.root.glob("*.trace.json")) - {previous}
+        self.assertIn(str(saved), error)
+        if os.name != "nt":
+            self.assertEqual(saved.stat().st_mode & 0o077, 0)
+        trace = native.load(saved)
+        self.assertEqual(trace.output("stdout"), token)
+        self.assertEqual(trace.completeness, "complete")
+        self.assertEqual(trace.guest_outcome.kind, "success")
+        self.assertIsNone(trace.stop_reason)
+        self.launch.assert_called_once()
+
+    def test_short_writes(self) -> None:
+        """Finishes delivery when a stream accepts only a prefix per write."""
+        sink = io.BytesIO()
+        write = sink.write
+
+        def short_write(data: bytes) -> int:
+            """Accepts at most 31 bytes per call.
+
+            Args:
+                data: Remaining trace bytes.
+
+            Returns:
+                Number of bytes accepted.
+            """
+            return write(data[:31])
+
+        with (
+            io.TextIOWrapper(sink) as stream,
+            mock.patch.object(sink, "write", side_effect=short_write),
+        ):
+            status, error = self._trace_stdout(stream)
+            trace = native.loads(sink.getvalue())
+        self.assertEqual(status, 0)
+        self.assertEqual(trace.output("stdout"), "A")
+        self.assertNotIn("Recovered", error)
+        self.assertFalse(list(self.root.glob("*.trace.json")))
+        self.launch.assert_called_once()
+
+    def test_failed_flush(self) -> None:
+        """Prevents a second flush from delivering bytes after a failure."""
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb") as received:
+            with os.fdopen(writer, "w", buffering=65536) as pipe:
+                with mock.patch.object(
+                    pipe.buffer, "flush", side_effect=BlockingIOError("full")
+                ):
+                    status, error = self._trace_stdout(pipe)
+                pipe.flush()
+            self.assertEqual(received.read(), b"")
+        self.assertEqual(status, 3)
+        self.assertIn("Trace delivery failed: full", error)
+        (saved,) = self.root.glob("*.trace.json")
+        self.assertEqual(native.load(saved).output("stdout"), "A")
+        self.launch.assert_called_once()
+
+    def test_stalled_stdout(self) -> None:
+        """Treats zero progress after a short write as a delivery failure."""
+        for stalled in (None, 0):
+            with (
+                self.subTest(stalled=stalled),
+                io.TextIOWrapper(io.BytesIO()) as stream,
+                mock.patch.object(
+                    stream.buffer, "write", side_effect=[7, stalled]
+                ),
+            ):
+                status, error = self._trace_stdout(stream)
+                self.assertEqual(status, 3)
+                self.assertIn("Trace delivery failed:", error)
+                (saved,) = self.root.glob("*.trace.json")
+                self.assertEqual(native.load(saved).output("stdout"), "A")
+                saved.unlink()
+        self.assertEqual(self.launch.call_count, 2)
+
+    def test_recovery_failure(self) -> None:
+        """Distinguishes a delivery error from exhausted recovery options."""
+        target = self.root / "prior.json"
+        target.write_bytes(b"keep")
+        with mock.patch(
+            "tempfile.NamedTemporaryFile",
+            side_effect=[
+                OSError("cannot stage"),
+                OSError("no adjacent space"),
+                OSError("no temporary space"),
+            ],
+        ):
+            status, data, error = self._cli(
+                "Main.java", "-o", str(target), "--force"
+            )
+        self.assertEqual((status, data), (3, b""))
+        self.assertIn("Trace delivery failed: cannot stage", error)
+        self.assertIn("Recovery failed: no adjacent space", error)
+        self.assertIn("Recovery failed: no temporary space", error)
+        self.assertNotIn("Recovered native trace", error)
+        self.assertNotIn("Retry:", error)
+        self.assertEqual(target.read_bytes(), b"keep")
+        self.assertFalse(list(self.root.glob("*.trace.json")))
+        self.launch.assert_called_once()

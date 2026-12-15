@@ -1,6 +1,7 @@
 """Run trusted Java programs or draw recorded steps without a JDK."""
 
 import argparse
+import contextlib
 import dataclasses
 import importlib.metadata
 import json
@@ -172,15 +173,22 @@ def _write(data: bytes, target: pathlib.Path | None, force: bool) -> None:
 
     Raises:
         BrokenPipeError: The stdout consumer closed the pipe.
+        BlockingIOError: Standard output stopped accepting bytes.
         OSError: Delivery failed.
     """
     if target is None:
         try:
-            sys.stdout.buffer.write(data)
+            remaining = memoryview(data)
+            while remaining:
+                written = sys.stdout.buffer.write(remaining)
+                if not written:
+                    raise BlockingIOError("Standard output made no progress")
+                remaining = remaining[written:]
             sys.stdout.buffer.flush()
-        except BrokenPipeError:
-            # Keep interpreter shutdown from flushing the broken pipe again.
-            with open(os.devnull, "wb") as sink:
+        except OSError:
+            # A second failed flush at shutdown would replace exit status 3
+            # with 120. Preserve the first error even on descriptorless streams.
+            with contextlib.suppress(OSError), open(os.devnull, "wb") as sink:
                 os.dup2(sink.fileno(), sys.stdout.fileno())
             raise
         return
