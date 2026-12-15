@@ -207,35 +207,23 @@ def visualize(
         ValueError: Invalid configuration, source selection or display setting.
         OSError: A source or executable is unavailable.
         IndexError: Step is not a positive integer.
+        RuntimeError: A tracer with global cancellation is already busy.
         KeyboardInterrupt: Interrupted during tracing or drawing.
     """
+    from codevis._session import Session
+
     job = _jobs._as_job(source, stdin, args, options)
-    maps.validate_options(step, theme, layout, width, allow_incomplete)
-    if not renderer.supports("java"):
-        return VisualizationResult(None, _unsupported("java"))
-    result = _jobs.trace(job, tracer=tracer, cache=cache, cache_dir=cache_dir)
-    if result.trace is None:
-        return VisualizationResult(result, None)
-    if result.trace.steps and step > len(result.trace.steps):
-        drawing = maps.RenderResult(
-            "skipped",
-            result.trace.render_decision(
-                supported=renderer.supports(result.trace.language),
-                allow_incomplete=allow_incomplete,
-            ),
-            reason="Step outside the trace",
-        )
-    else:
-        drawing = render(
-            result.trace,
-            renderer=renderer,
+    with Session(
+        tracer=tracer, cache=cache, cache_dir=cache_dir, renderer=renderer
+    ) as session:
+        return session.visualize(
+            job,
             step=step,
             theme=theme,
             layout=layout,
             width=width,
             allow_incomplete=allow_incomplete,
         )
-    return VisualizationResult(result, drawing)
 
 
 def visualize_file(
@@ -279,6 +267,7 @@ def visualize_file(
         ValueError: A source, display or execution setting is invalid.
         OSError: An input or executable is unavailable.
         IndexError: Step is not a positive integer.
+        RuntimeError: A tracer with global cancellation is already busy.
         KeyboardInterrupt: Interrupted during tracing or drawing.
     """
     return visualize(

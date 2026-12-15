@@ -186,13 +186,15 @@ class BatchTest(unittest.TestCase):
 
         def dispatch(
             pool: concurrent.futures.ThreadPoolExecutor,
-            execute: Callable[[], codevis.TraceResult],
+            execute: Callable[..., codevis.TraceResult],
+            *args: object,
         ) -> concurrent.futures.Future[codevis.TraceResult]:
             """Deletes both hits before the first miss can start.
 
             Args:
                 pool: Session worker pool.
                 execute: Prepared execution.
+                *args: Arguments submitted to the worker.
 
             Returns:
                 The real worker future.
@@ -200,7 +202,7 @@ class BatchTest(unittest.TestCase):
             if not removed:
                 with _nonblocking():
                     removed.append(codevis.clear_cache(self.cache))
-            return submit(pool, execute)
+            return submit(pool, execute, *args)
 
         removed = []
         with codevis.Session(
@@ -382,18 +384,20 @@ class BatchTest(unittest.TestCase):
 
         def observe(
             pool: concurrent.futures.ThreadPoolExecutor,
-            execute: Callable[[], codevis.TraceResult],
+            execute: Callable[..., codevis.TraceResult],
+            *args: object,
         ) -> concurrent.futures.Future[codevis.TraceResult]:
             """Observes real finished futures before releasing position one.
 
             Args:
                 pool: Session worker pool.
                 execute: Prepared execution.
+                *args: Arguments submitted to the worker.
 
             Returns:
                 The original future.
             """
-            future = submit(pool, execute)
+            future = submit(pool, execute, *args)
             future.add_done_callback(record)
             return future
 

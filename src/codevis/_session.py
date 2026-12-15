@@ -1,0 +1,371 @@
+"""Coordinate ordered captures, drawing and session-owned cancellation."""
+
+import concurrent.futures
+import contextlib
+import dataclasses
+import inspect
+import threading
+from collections.abc import Generator, Sequence
+from typing import Literal, TypedDict, Unpack
+
+import codevis_renderer_memory_map as maps
+
+from codevis import _cache, _jobs, _visualize
+from codevis._jobs import CacheMode, Job, PathInput, Tracer, TraceResult
+from codevis._visualize import Renderer, VisualizationResult
+
+# Only tracers with a global stop switch need exclusive access. Use identity
+# so caller-owned adapters need neither hashing nor equality semantics.
+_exclusive: set[int] = set()
+_owners = threading.Lock()
+
+
+class _Display(TypedDict, total=False):
+    """Drawing options shared with the one-call visualization functions."""
+
+    step: int
+    theme: Literal["light", "dark"]
+    layout: Literal["desktop", "compact"]
+    width: int | None
+    allow_incomplete: bool
+
+
+class Session(contextlib.AbstractContextManager["Session"]):
+    """Traces and draws independent jobs under a shared reuse policy.
+
+    Use a context manager or close after the last call. The caller owns
+    supplied adapters. Tracers must allow concurrent calls within a batch.
+    Each batch owns and joins its workers before returning.
+    """
+
+    def __init__(
+        self,
+        *,
+        tracer: Tracer | None = None,
+        renderer: Renderer = maps,
+        cache: CacheMode = "off",
+        cache_dir: PathInput | None = None,
+    ) -> None:
+        """Configures tracing without launching Java or touching storage.
+
+        Args:
+            tracer: Thread-safe job callable or None for the Java preview.
+            renderer: Caller-owned drawing adapter for visualization.
+            cache: Execute fresh, reuse eligible matches or refresh.
+            cache_dir: Private storage location for reuse or refresh.
+
+        Raises:
+            TypeError: The tracer or its cancel_all hook cannot be called.
+        """
+        if tracer is not None and not callable(tracer):
+            raise TypeError("Expected a callable tracer")
+        self._tracer = tracer
+        self._cache = cache
+        self._directory = cache_dir
+        self._renderer = renderer
+        self._closed = threading.Event()
+        self._guard = threading.RLock()
+        self._owns_tracer = False
+        # Avoid manufacturing a cancellation hook via a dynamic __getattr__.
+        self._cancel_all = (
+            getattr(tracer, "cancel_all", None)
+            if inspect.getattr_static(tracer, "cancel_all", None) is not None
+            else None
+        )
+        if self._cancel_all is not None and not callable(self._cancel_all):
+            raise TypeError("Expected a callable cancel_all hook")
+
+    def __exit__(self, *exc: object) -> None:
+        """Closes the session and propagates any exception.
+
+        Args:
+            *exc: Exception information from the context manager.
+        """
+        self.close()
+
+    def close(self) -> None:
+        """Signals unfinished work and rejects future submissions.
+
+        The submitting call joins its workers and returns completed stages.
+        A supplied global cancel_all hook must signal promptly without
+        waiting for this call to return. Caller-owned adapters stay open.
+        """
+        with self._guard:
+            if self._closed.is_set():
+                return
+            self._closed.set()
+            if self._owns_tracer and self._cancel_all is not None:
+                self._cancel_all()
+
+    def trace(self, job: Job) -> TraceResult:
+        """Traces one job with this session's settings.
+
+        Args:
+            job: A single program.
+
+        Returns:
+            A retained hit or a fresh outcome with any diagnostics.
+
+        Raises:
+            RuntimeError: The session closed or global cancellation would
+                affect another call.
+            TypeError: The request is not a job.
+            ValueError: Configuration or source selection is invalid.
+            OSError: An input or executable is unavailable.
+            KeyboardInterrupt: Tracing was interrupted.
+        """
+        return self.trace_all((job,))[0]
+
+    def trace_all(self, jobs: Sequence[Job]) -> tuple[TraceResult, ...]:
+        """Selects all hits before executing every miss independently.
+
+        The preview runs serially. Supplied tracers can run concurrently.
+        Only the last eligible fresh result per key in input order is
+        published. Expected guest and capture failures stay in their slots.
+
+        Args:
+            jobs: Independent requests. Repeated jobs are permitted.
+
+        Returns:
+            One result per input position, in the original order.
+
+        Raises:
+            RuntimeError: The session closed or global cancellation would
+                affect another call.
+            TypeError: An input is not a job.
+            ValueError: Configuration or source selection is invalid.
+            OSError: An input or executable is unavailable.
+            KeyboardInterrupt: The session closed after interruption.
+        """
+        try:
+            return _cache.finalize(self._capture(self._validate(jobs)))
+        except KeyboardInterrupt:
+            self.close()
+            raise
+
+    def visualize(
+        self, job: Job, **options: Unpack[_Display]
+    ) -> VisualizationResult:
+        """Captures and draws one job under this session's reuse policy.
+
+        Args:
+            job: One trusted program.
+            **options: Step, theme, layout, width and incomplete-run permission
+                as accepted by visualize_all.
+
+        Returns:
+            Both stage outcomes, retaining any completed trace.
+
+        Raises:
+            RuntimeError: Closed session or unsafe concurrent use.
+            TypeError: Invalid job or option type.
+            ValueError: Invalid settings or source selection.
+            IndexError: Invalid step number.
+            OSError: An input or executable is unavailable.
+            KeyboardInterrupt: The session closed after interruption.
+        """
+        return self.visualize_all((job,), **options)[0]
+
+    def visualize_all(
+        self,
+        jobs: Sequence[Job],
+        *,
+        step: int = 1,
+        theme: Literal["light", "dark"] = "light",
+        layout: Literal["desktop", "compact"] = "desktop",
+        width: int | None = None,
+        allow_incomplete: bool = False,
+    ) -> tuple[VisualizationResult, ...]:
+        """Captures independent jobs and draws their traces in input order.
+
+        Args:
+            jobs: Independent requests, including any repeated positions.
+            step: One-based snapshot number.
+            theme: Light or dark palette.
+            layout: Desktop or compact display.
+            width: Available desktop width in CSS pixels.
+            allow_incomplete: Permit marked images of incomplete runs.
+
+        Returns:
+            One outcome per position. Close preserves completed stages and
+            publishes eligible captures even if drawing was cancelled.
+
+        Raises:
+            RuntimeError: Closed session or unsafe concurrent use.
+            TypeError: Invalid jobs or option types.
+            ValueError: Invalid settings or source selection.
+            IndexError: Invalid step number.
+            OSError: An input or executable is unavailable.
+            KeyboardInterrupt: Pending writes discarded and session closed.
+        """
+        try:
+            batch = self._validate(jobs)
+            maps.validate_options(step, theme, layout, width, allow_incomplete)
+            options = _Display(
+                step=step,
+                theme=theme,
+                layout=layout,
+                width=width,
+                allow_incomplete=allow_incomplete,
+            )
+            if not self._renderer.supports("java"):
+                refusal = VisualizationResult(
+                    None, _visualize._unsupported("java")
+                )
+                return (refusal,) * len(batch)
+            requests = self._capture(batch)
+            drawings = []
+            with _jobs._cancellation.set(self._closed):
+                for request in requests:
+                    assert request.result is not None
+                    drawings.append(self._draw(request.result, options))
+            results = _cache.finalize(requests)
+            return tuple(
+                VisualizationResult(result, drawing)
+                for result, drawing in zip(results, drawings, strict=True)
+            )
+        except KeyboardInterrupt:
+            self.close()
+            raise
+
+    def _draw(
+        self, result: TraceResult, options: _Display
+    ) -> maps.RenderResult | None:
+        """Preserves completed drawings and stops unfinished rendering.
+
+        Args:
+            result: Selected hit or fresh execution.
+            options: Validated drawing options.
+
+        Returns:
+            A drawing, an explained skip or None without a trace.
+        """
+        trace = result.trace
+        if trace is None:
+            return None
+        reason = "Drawing cancelled"
+        if not self._closed.is_set() and result.failure != "cancelled":
+            if trace.steps and options.get("step", 1) > len(trace.steps):
+                reason = "Step outside the trace"
+            else:
+                drawing = _visualize.render(
+                    trace, renderer=self._renderer, **options
+                )
+                if not self._closed.is_set():
+                    return drawing
+                return maps.RenderResult(
+                    "failed", drawing.decision, reason=reason
+                )
+        decision = trace.render_decision(
+            supported=self._renderer.supports(trace.language),
+            allow_incomplete=options.get("allow_incomplete", False),
+        )
+        return maps.RenderResult("skipped", decision, reason=reason)
+
+    def _validate(self, jobs: Sequence[Job]) -> tuple[Job, ...]:
+        """Validates every position before lookup or execution.
+
+        Args:
+            jobs: Caller-supplied batch.
+
+        Returns:
+            The batch in input order.
+
+        Raises:
+            RuntimeError: Session is closed.
+            TypeError: A position is not a Job.
+        """
+        if self._closed.is_set():
+            raise RuntimeError("Session is closed")
+        batch = tuple(jobs)
+        if isinstance(jobs, (str, bytes)) or not all(
+            isinstance(job, Job) for job in batch
+        ):
+            raise TypeError("Expected a sequence of Job instances")
+        return batch
+
+    @contextlib.contextmanager
+    def _claim(self) -> Generator[None]:
+        """Reserves an adapter whose stop switch would affect other callers.
+
+        Yields:
+            Control for the duration of capture, including worker cleanup.
+
+        Raises:
+            RuntimeError: Another call already owns the global stop switch.
+        """
+        if self._cancel_all is None:
+            yield
+            return
+        key = id(self._tracer)
+        with self._guard, _owners:
+            if key in _exclusive:
+                raise RuntimeError(
+                    "Cannot overlap calls with global cancellation"
+                )
+            _exclusive.add(key)
+            self._owns_tracer = True
+        try:
+            yield
+        finally:
+            with self._guard, _owners:
+                self._owns_tracer = False
+                _exclusive.remove(key)
+
+    def _execute(self, request: _cache.Request) -> TraceResult:
+        """Checks cancellation on the worker thread before and after capture.
+
+        Args:
+            request: Prepared miss.
+
+        Returns:
+            A completed result or cancellation with any valid observations.
+        """
+        if self._closed.is_set():
+            return TraceResult(None, ("Session closed",), "cancelled")
+        with _jobs._cancellation.set(self._closed):
+            result = request.execute()
+        if self._closed.is_set():
+            return dataclasses.replace(result, failure="cancelled")
+        return result
+
+    def _capture(self, batch: tuple[Job, ...]) -> list[_cache.Request]:
+        """Selects hits and runs misses without publishing pending writes.
+
+        Args:
+            batch: Validated requests.
+
+        Returns:
+            Prepared positions with completed or cancelled results.
+
+        Raises:
+            KeyboardInterrupt: Workers were signalled before joining.
+            RuntimeError: Global cancellation would affect another call.
+            ValueError: Invalid configuration or source selection.
+            OSError: An input or executable is unavailable.
+        """
+        requests = _cache.prepare(
+            batch, self._tracer, self._cache, self._directory
+        )
+        misses = [r for r in requests if r.result is None]
+        if not misses:
+            return requests
+        with self._claim():
+            if self._tracer is None or len(misses) < 2:
+                for request in misses:
+                    request.result = self._execute(request)
+            else:
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=4
+                ) as pool:
+                    try:
+                        pending = {
+                            pool.submit(self._execute, request): request
+                            for request in misses
+                        }
+                        for future in concurrent.futures.as_completed(pending):
+                            pending[future].result = future.result()
+                    except KeyboardInterrupt:
+                        self.close()
+                        raise
+        return requests

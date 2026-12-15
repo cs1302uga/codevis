@@ -14,14 +14,15 @@ from codevis._jobs import (
     CacheIdentity,
     CacheMode,
     Job,
-    Session,
     TraceOptions,
     TraceResult,
     breakpoints,
     breakpoints_file,
+    cancellation_requested,
     trace,
     trace_file,
 )
+from codevis._session import Session
 from codevis._visualize import (
     Renderer,
     VisualizationResult,
@@ -45,6 +46,7 @@ __all__ = [
     "VisualizationResult",
     "breakpoints",
     "breakpoints_file",
+    "cancellation_requested",
     "clear_cache",
     "inspect_cache",
     "remove_cache_entry",

@@ -25,7 +25,10 @@ engine for breakpoint discovery and tracing. Start with the
   Match verified inputs and builds, keep the cache off by default and
   run guests outside the storage lock. For [batch tracing](docs/preview.md#trace-independent-programs),
   select hits before dispatch, run every miss independently and publish
-  the last eligible result per key in input order.
+  the last eligible result per key in input order. The integrated
+  [session](docs/preview.md#close-a-session-with-work-in-progress) owns
+  cancellation. Preserve completed captures on close and discard pending
+  writes on interrupt. Keep caller-owned adapters reusable.
   The libraries under `packages/` are
   `core`, `renderer-memory-map` and `tracer-java`. Only isolated implementers
   may add tracer implementation. Keep one root `uv.lock`.
