@@ -32,6 +32,7 @@
           - "tests/test_release.py"
           - "tests/test_workspace.py"
           - "tests/integration/installed.py"
+          - "tests/test_preview.py"  # Runs in the isolated root wheel.
           - "tests/test_workflow.py"
           - "tests/test_policy.py"
           - "tests/test_docstrings.py"

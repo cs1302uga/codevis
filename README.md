@@ -4,8 +4,10 @@ Codevis is a Python workspace for tracing programs and drawing memory maps.
 The core preview can inspect snapshots, exchange native trace files and
 [adapt in-memory Java results](docs/java-results.md). It can also
 [read modern Java JSON](docs/modern-java.md) without a JDK.
-The CLI supports help and version reporting. Tracing, rendering,
-visualization, breakpoint discovery and listing are still unsupported.
+The [internal tracing preview](docs/preview.md) adds `codevis.trace()`,
+`codevis.trace_file()` and `codevis trace` for trusted Java programs.
+Execution requires a separately supplied engine and a JDK. The remaining
+CLI commands are still under development.
 
 With uv 0.13.15 and standard CPython 3.14, run these commands from the
 repository root.

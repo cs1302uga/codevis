@@ -71,7 +71,14 @@ class InstalledWheel(unittest.TestCase):
         self.assertEqual(
             result.stdout.strip(), f"codevis {importlib.metadata.version(name)}"
         )
-        for command in ("trace", "render", "visualize", "breakpoints", "list"):
+        result = subprocess.run(
+            ["codevis", "trace", "--help"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn("--source-root", result.stdout)
+        for command in ("render", "visualize", "breakpoints", "list"):
             with self.subTest(command=command):
                 result = subprocess.run(
                     ["codevis", command],
@@ -88,6 +95,12 @@ if __name__ == "__main__":
     loader = unittest.defaultTestLoader
     suite = loader.loadTestsFromTestCase(InstalledWheel)
     package = {_CORE: "core", _RENDERER: "renderer-memory-map"}.get(sys.argv[1])
+    if sys.argv[1] == "codevis":
+        root = pathlib.Path(__file__).resolve().parents[2]
+        tests = loader.discover(str(root / "tests"), pattern="test_preview.py")
+        if not tests.countTestCases():
+            sys.exit("Missing integrated preview wheel tests")
+        suite.addTests(tests)
     if package:
         root = pathlib.Path(__file__).resolve().parents[2]
         tests = loader.discover(str(root / "packages" / package / "tests"))

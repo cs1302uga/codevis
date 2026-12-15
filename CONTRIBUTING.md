@@ -3,7 +3,10 @@
 Read [AGENTS.md](AGENTS.md) first. Use the [glossary](docs/GLOSSARY.md)
 for Codevis terminology. Humans and coding agents use the same
 [Git rules and labels](.agents/rules/git.md). One uv workspace builds four distributions.
-The CLI currently supports help and version reporting.
+The [internal trace preview](docs/preview.md) runs trusted Java programs
+from Python or the CLI. The root wheel runs `tests/test_preview.py` with
+synthetic responses and no JDK. Check real requests separately with the
+external engine. Never commit the JAR, private inputs or captured data.
 
 ## Local setup
 
