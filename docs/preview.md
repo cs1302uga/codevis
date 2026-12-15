@@ -199,6 +199,32 @@ tries to save one private native trace and reports the path on stderr.
 When possible, it prints a `codevis render` command for a retry. A retry
 reads only the saved trace. See the [recovery rules](adr/0002-rendering-eligibility-and-recovery.md#recovery).
 
+### Retry a skipped image
+
+If a program throws an uncaught exception, `visualize` skips the image
+by default and exits with status 3. Copy the retry command from stderr.
+Keep the quotes around the recovery path. Add `--step` to choose a
+snapshot and `-o` to save the image.
+
+```sh
+saved='my examples/codevis-example.trace.json'
+codevis render "$saved" --allow-incomplete --step 4 -o before.png
+codevis render "$saved" --allow-incomplete --step 6 --theme dark -o stopped.png
+```
+
+In this example, `scores` and `alias` refer to one array. Step 4 marks
+the run as incomplete. The final step shows why the program stopped.
+Both images come from the same saved trace.
+
+![Step 4 warns of an uncaught exception above the shared array.](images/retry-light.png)
+
+![Step 6 shows that index 3 is outside the valid range of 0 to 2.](images/retry-dark.png)
+
+If the program produced output before the first snapshot, the recovery
+file can still contain that output. With no snapshot to draw, Codevis
+omits the retry command. A second interrupt during recovery removes the
+unfinished copy.
+
 ## Results and delivery
 
 All five commands write to stdout by default. Use `-o -` for explicit

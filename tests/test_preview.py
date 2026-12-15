@@ -678,12 +678,15 @@ class PreviewTest(unittest.TestCase):
         self.assertFalse(list(self.root.glob("*.trace.json")))
 
     def test_visualization_retry(self) -> None:
-        """Recovers one skipped capture and redraws it without another run."""
+        """Marks every retry frame even when exception capture was complete."""
         self.response.update(
             status="failed",
-            complete=False,
+            complete=True,
             stopReason="guest_exception",
             diagnostics=["ArrayIndexOutOfBoundsException"],
+        )
+        self.response["trace"]["steps"].insert(
+            0, {"callStack": [], "stdout": ""}
         )
         folder = self.root / "student examples"
         folder.mkdir()
@@ -703,17 +706,143 @@ class PreviewTest(unittest.TestCase):
                 ["codevis", "render", str(saved), "--allow-incomplete"],
             )
             self.assertEqual(saved.stat().st_mode & 0o077, 0)
-        status, data, _ = self._cli(
-            str(saved), "--allow-incomplete", command="render"
-        )
-        self.assertEqual(status, 0)
-        self.assertIn(b"Incomplete run", data)
+        original = saved.read_bytes()
+        self.assertEqual(native.load(saved).completeness, "complete")
+        for step, reason in [
+            ("1", b"uncaught exception"),
+            ("2", b"ArrayIndexOutOfBoundsException"),
+        ]:
+            status, data, _ = self._cli(
+                str(saved),
+                "--allow-incomplete",
+                "--step",
+                step,
+                command="render",
+            )
+            self.assertEqual(status, 0)
+            self.assertIn(b"Incomplete run / " + reason + b"</text>", data)
+        self.assertEqual(saved.read_bytes(), original)
         self.launch.assert_called_once()
+        self.response["complete"] = False
         status, data, _ = self._cli(
             "Main.java", "--allow-incomplete", command="visualize"
         )
         self.assertEqual(status, 1)
         self.assertIn(b"Incomplete run", data)
+
+    def test_visualization_delivery(self) -> None:
+        """Preserves both files and falls back after an adjacent save fails."""
+        folder = self.root / "figures"
+        folder.mkdir()
+        target = folder / "frame.svg"
+        target.write_bytes(b"original")
+        previous = folder / "codevis-existing.trace.json"
+        previous.write_bytes(b"prior")
+        create = tempfile.NamedTemporaryFile
+
+        def temporary(**options: Any) -> Any:
+            """Refuses only a recovery attempt inside the output directory.
+
+            Args:
+                **options: File creation options from the CLI.
+
+            Returns:
+                A staging file or a private temporary recovery file.
+
+            Raises:
+                PermissionError: Recovery beside the target is unavailable.
+            """
+            if (
+                options.get("suffix") == ".trace.json"
+                and options["dir"] == folder
+            ):
+                raise PermissionError("adjacent save denied")
+            return create(**options)
+
+        with (
+            mock.patch.object(tempfile, "tempdir", str(self.root)),
+            mock.patch.object(tempfile, "NamedTemporaryFile", temporary),
+            mock.patch("os.replace", side_effect=OSError("late failure")),
+        ):
+            status, data, err = self._cli(
+                "Main.java", "-o", str(target), "--force", command="visualize"
+            )
+        self.assertEqual((status, data), (3, b""))
+        self.assertIn("Image output failed: late failure", err)
+        self.assertIn("Recovery failed: adjacent save denied", err)
+        self.assertEqual(set(folder.iterdir()), {target, previous})
+        self.assertEqual(target.read_bytes(), b"original")
+        self.assertEqual(previous.read_bytes(), b"prior")
+        (saved,) = self.root.glob("*.trace.json")
+        self.assertIn(str(saved), err)
+        if os.name != "nt":
+            self.assertEqual(saved.stat().st_mode & 0o077, 0)
+        self.assertEqual(native.load(saved).output("stdout"), "A")
+        self.launch.assert_called_once()
+
+    def test_recovery_interrupt(self) -> None:
+        """Closes a partial save before removing it on a second interrupt."""
+        target = self.root / "frame.svg"
+        target.write_bytes(b"original")
+        previous = self.root / "codevis-existing.trace.json"
+        previous.write_bytes(b"prior")
+        before = set(self.root.iterdir())
+        recovery = self.enterContext(
+            tempfile.NamedTemporaryFile(dir=self.root, delete=False)
+        )
+        recovery.write(b"partial")
+        unlink = pathlib.Path.unlink
+
+        def remove(path: pathlib.Path, *, missing_ok: bool = False) -> None:
+            """Checks the order required on systems that lock open files.
+
+            Args:
+                path: File being removed.
+                missing_ok: Whether to tolerate an absent file.
+            """
+            if path == pathlib.Path(recovery.name):
+                self.assertTrue(recovery.closed)
+            unlink(path, missing_ok=missing_ok)
+
+        with (
+            mock.patch(
+                "codevis_renderer_memory_map.render",
+                side_effect=KeyboardInterrupt,
+            ),
+            mock.patch.object(
+                tempfile, "NamedTemporaryFile", return_value=recovery
+            ),
+            mock.patch.object(recovery, "write", side_effect=KeyboardInterrupt),
+            mock.patch.object(pathlib.Path, "unlink", remove),
+        ):
+            status, data, err = self._cli(
+                "Main.java", "-o", str(target), "--force", command="visualize"
+            )
+        self.assertEqual((status, data), (130, b""))
+        self.assertNotIn("Recovered", err)
+        self.assertEqual(set(self.root.iterdir()), before)
+        self.assertEqual(target.read_bytes(), b"original")
+        self.assertEqual(previous.read_bytes(), b"prior")
+        self.launch.assert_called_once()
+
+    def test_zero_step_recovery(self) -> None:
+        """Keeps output before the first snapshot without suggesting a retry."""
+        self.response.update(
+            status="stopped", complete=False, stopReason="timeout"
+        )
+        self.response["trace"]["steps"] = []
+        status, data, err = self._cli(
+            "Main.java", "-o", "frame.svg", command="visualize"
+        )
+        self.assertEqual((status, data), (3, b""))
+        (saved,) = self.root.glob("*.trace.json")
+        self.assertIn(str(saved), err)
+        self.assertNotIn("Retry:", err)
+        self.assertNotIn("--allow-incomplete", err)
+        trace = native.load(saved)
+        self.assertEqual(trace.steps, ())
+        self.assertEqual(trace.output("stdout"), "A")
+        self.launch.assert_called_once()
 
     def test_missing_step(self) -> None:
         """Keeps a short capture and never retries an invalid step number."""
