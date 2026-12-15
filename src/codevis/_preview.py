@@ -30,6 +30,9 @@ LIMITS = {
     "max_threads": "threads",
 }
 _PACKAGE = re.compile(r"\bpackage\s+([\w.]+)\s*;")
+_BUNDLE_HEADER = re.compile(
+    r"^//[ \t]*[=-]{3,}.*\.java[ \t]*[=-]{3,}", re.MULTILINE
+)
 _LITERAL = re.compile(
     r'//[^\n\r]*|/\*.*?\*/|""".*?"""|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
     re.DOTALL,
@@ -61,21 +64,24 @@ def neighbor_roots(files: tuple[pathlib.Path, ...]) -> tuple[pathlib.Path, ...]:
     return tuple(roots)
 
 
-def _source(job: _jobs.Job) -> str:
+def _source(
+    job: _jobs.Job, *, listing: bool = False
+) -> tuple[bytes, str | None]:
     """Streams text or bundles files so Python never infers source roots.
 
     Args:
         job: Explicit text or the files to compile together.
+        listing: Keep a single file unwrapped for accurate line numbers.
 
     Returns:
-        One UTF-8 source payload for the engine's stdin.
+        UTF-8 payload and the logical name of a single unwrapped file.
 
     Raises:
         OSError: A source could not be read.
         ValueError: Unsafe bundle names or ambiguous entry selection.
     """
     if job.text is not None:
-        return job.text
+        return job.text.encode(), None
     files = {}
     for path in job.files:
         text = path.read_bytes().decode("utf-8")
@@ -86,9 +92,7 @@ def _source(job: _jobs.Job) -> str:
         if (
             not re.fullmatch(r"[\w$]+(?:/[\w$]+)*\.java", name)
             or name in files
-            or re.search(
-                r"^//[ \t]*[=-]{3,}.*\.java[ \t]*[=-]{3,}", text, re.MULTILINE
-            )
+            or _BUNDLE_HEADER.search(text)
         ):
             raise ValueError(f"Unsupported or duplicate preview source: {path}")
         files[name] = text
@@ -113,7 +117,11 @@ def _source(job: _jobs.Job) -> str:
             )
         order.remove(entry)
         order.insert(0, entry)
-    return "\n".join(f"// --- {name} ---\n{files[name]}" for name in order)
+    if listing and len(order) == 1:
+        # A single bundle header counts as a source line in the listing.
+        return files[order[0]].encode(), order[0]
+    bundle = "\n".join(f"// --- {name} ---\n{files[name]}" for name in order)
+    return bundle.encode(), None
 
 
 def _stream(
@@ -247,6 +255,43 @@ def _adapt(
     return _jobs.TraceResult(trace, tuple(diagnostics), reason, _modern=modern)
 
 
+def _engine(
+    options: _jobs.TraceOptions,
+) -> tuple[str, pathlib.Path, list[str], dict[str, str], str]:
+    """Resolves the same JDK, search paths and heap for both operations.
+
+    Args:
+        options: Effective job settings.
+
+    Returns:
+        Launcher, engine path, root flags, child environment and JVM notice.
+
+    Raises:
+        OSError: A source root cannot be accessed.
+        ValueError: The JDK, external engine or roots are misconfigured.
+    """
+    roots = []
+    for root in options.source_roots:
+        path = pathlib.Path(root).resolve(strict=True)
+        if not path.is_dir() or os.pathsep in str(path):
+            raise ValueError(f"Invalid source root: {path}")
+        roots.append(f"--source-path={path}")
+    jar = pathlib.Path(os.environ.get("CODEVIS_PREVIEW_JAR", ""))
+    if not jar.is_file():
+        raise ValueError("Set CODEVIS_PREVIEW_JAR to the external preview JAR")
+    home = os.environ.get("JAVA_HOME")
+    search = str(pathlib.Path(home) / "bin") if home else None
+    java = shutil.which("java", path=search)
+    if not java or not shutil.which("javac", path=search):
+        raise ValueError("Configure a JDK with java and javac")
+    env = os.environ.copy()
+    for key in ("CLASSPATH", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"):
+        env.pop(key, None)
+    env["JAVA_TOOL_OPTIONS"] = f"-Xmx{options.heap_mib}m"
+    notice = f"Picked up JAVA_TOOL_OPTIONS: {env['JAVA_TOOL_OPTIONS']}\n"
+    return java, jar, roots, env, notice
+
+
 def run(job: _jobs.Job) -> _jobs.TraceResult:
     """Starts one external engine for one trusted program.
 
@@ -261,29 +306,11 @@ def run(job: _jobs.Job) -> _jobs.TraceResult:
         ValueError: The engine or the source request is misconfigured.
         KeyboardInterrupt: The caller interrupted execution.
     """
-    source = _source(job)
+    source, _ = _source(job)
     options = job.options
-    roots = []
-    for root in options.source_roots:
-        path = pathlib.Path(root).resolve(strict=True)
-        if not path.is_dir() or os.pathsep in str(path):
-            raise ValueError(f"Invalid source root: {path}")
-        roots.append(f"--source-path={path}")
-    jar = pathlib.Path(os.environ.get("CODEVIS_PREVIEW_JAR", ""))
-    if not jar.is_file():
-        raise ValueError("Set CODEVIS_PREVIEW_JAR to the external preview JAR")
+    java, jar, roots, env, notice = _engine(options)
     with jar.open("rb") as file:
         digest = hashlib.file_digest(file, "sha256").hexdigest()
-    home = os.environ.get("JAVA_HOME")
-    search = str(pathlib.Path(home) / "bin") if home else None
-    java = shutil.which("java", path=search)
-    if not java or not shutil.which("javac", path=search):
-        raise ValueError("Configure a JDK with java and javac")
-    env = os.environ.copy()
-    for key in ("CLASSPATH", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"):
-        env.pop(key, None)
-    env["JAVA_TOOL_OPTIONS"] = f"-Xmx{options.heap_mib}m"
-    notice = f"Picked up JAVA_TOOL_OPTIONS: {env['JAVA_TOOL_OPTIONS']}\n"
     budgets = [
         f"--{key.replace('_', '-')}={getattr(options, key)}" for key in LIMITS
     ]
@@ -311,7 +338,7 @@ def run(job: _jobs.Job) -> _jobs.TraceResult:
             proc = subprocess.run(
                 command,
                 check=False,
-                input=source.encode(),
+                input=source,
                 capture_output=True,
                 env=env,
                 timeout=options.timeout_ms / 1000 + 15,
@@ -340,3 +367,122 @@ def run(job: _jobs.Job) -> _jobs.TraceResult:
             result, trace=interrupted, failure="tracer_failure"
         )
     return result
+
+
+def _locations(
+    data: bytes, filename: str | None
+) -> tuple[_jobs.Breakpoint, ...]:
+    """Reads executable rows without deriving locations from source text.
+
+    Args:
+        data: Preview engine JSON for every listed source line.
+        filename: Logical name when the engine leaves a single file unnamed.
+
+    Returns:
+        Breakpoint locations in the order the compiler reported them.
+
+    Raises:
+        TypeError: The engine did not return an array.
+        ValueError: The document or a location is malformed.
+    """
+    rows = json.loads(data)
+    if not isinstance(rows, list):
+        raise TypeError("Expected an array of breakpoint rows")
+    locations = []
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or type(row.get("validBreakpoint")) is not bool
+        ):
+            raise ValueError("Invalid breakpoint flag")
+        if not row["validBreakpoint"]:
+            continue
+        file = row.get("file")
+        line = row.get("lineNumber")
+        if file is not None and (not isinstance(file, str) or not file.strip()):
+            raise ValueError("Invalid breakpoint file")
+        if type(line) is not int or line < 1:
+            raise ValueError("Invalid breakpoint line")
+        locations.append(_jobs.Breakpoint(file or filename, line))
+    return tuple(locations)
+
+
+def breakpoints(job: _jobs.Job) -> _jobs.BreakpointResult:
+    """Uses one compile-only invocation, with no tracing or fallback run.
+
+    Args:
+        job: One program and the source roots to search.
+
+    Returns:
+        Valid locations or an explicit compilation or discovery failure.
+
+    Raises:
+        OSError: An input file or executable is unavailable.
+        ValueError: The preview configuration or source selection is invalid.
+    """
+    source, filename = _source(job, listing=True)
+    options = job.options
+    java, jar, roots, env, notice = _engine(options)
+    file_count = len(job.files)
+    if job.text is not None:
+        file_count = max(1, len(_BUNDLE_HEADER.findall(job.text)))
+    if (
+        file_count > options.max_source_files
+        or len(source) > options.max_source_bytes
+    ):
+        return _jobs.BreakpointResult(
+            diagnostics=("Source exceeds the discovery budget",),
+            failure="source_limit",
+        )
+    # The preview compiler runs inside the launcher. Its version probes
+    # require one additional concurrent JVM before compilation.
+    jvm_limit = min(4, os.process_cpu_count() or 1)
+    if jvm_limit < 2:
+        return _jobs.BreakpointResult(
+            diagnostics=("Preview discovery requires two JVM slots",),
+            failure="jvm_limit",
+        )
+    try:
+        proc = subprocess.run(
+            [
+                java,
+                "-jar",
+                str(jar.resolve()),
+                "list-breakpoints",
+                "--json",
+                *roots,
+            ],
+            input=source,
+            capture_output=True,
+            check=False,
+            env=env,
+            timeout=options.timeout_ms / 1000,
+        )
+    except subprocess.TimeoutExpired:
+        return _jobs.BreakpointResult(
+            diagnostics=("Breakpoint discovery timed out",), failure="timeout"
+        )
+    message = (
+        proc.stderr.decode(errors="replace")
+        .replace("\r\n", "\n")
+        .removeprefix(notice)
+        .strip()
+    )
+    diagnostics = (message,) if message else ()
+    if proc.returncode:
+        return _jobs.BreakpointResult(
+            diagnostics=diagnostics or ("Breakpoint discovery failed",),
+            failure="compile_error"
+            if proc.returncode == 1
+            else "discovery_error",
+        )
+    try:
+        locations = _locations(proc.stdout, filename)
+        if file_count > 1 and any(loc.file is None for loc in locations):
+            raise ValueError("Missing file in multi-source listing")
+    except (TypeError, ValueError) as exc:
+        return _jobs.BreakpointResult(
+            diagnostics=(*diagnostics, f"Invalid breakpoint response: {exc}"),
+            failure="discovery_error",
+        )
+    return _jobs.BreakpointResult(locations, diagnostics)

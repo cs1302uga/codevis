@@ -1,4 +1,12 @@
-# Trace a trusted Java program
+# Discover breakpoints and trace trusted Java programs
+
+Run `codevis list` to see the bundled choices without starting Java.
+`codevis list --json` returns
+`{"tracers": ["java"], "renderers": ["memory-map"]}`. In Python, use
+`codevis.tracers()` and `codevis.renderers()`. These names describe the
+available integrations. Listing them does not check local configuration.
+
+## Set up the Java preview
 
 The internal preview runs Java with your account's permissions. Use only
 trusted programs. Point `JAVA_HOME` at a JDK with `java` and `javac`, or
@@ -15,6 +23,48 @@ public class Main {
     }
 }
 ```
+
+## Find executable lines
+
+Use `codevis breakpoints Main.java` to compile the example without running
+it. Each output line pairs a logical filename with a one-based line
+number, such as `Main.java:3`. Add `--json` for an array of objects with
+`file` and `line` fields. To include a helper's locations, name both files.
+
+```sh
+codevis breakpoints Main.java Helper.java --source-root . --json
+```
+
+```python
+import codevis
+
+job = codevis.Job.from_files(
+    ["Main.java", "Helper.java"],
+    options=codevis.TraceOptions(source_roots=["."]),
+)
+result = codevis.breakpoints(job)
+if result.failure:
+    print(result.failure, *result.diagnostics)
+else:
+    for location in result.locations:
+        print(location.file, location.line)
+```
+
+Use `codevis.breakpoints_file("Main.java")` for one file and
+`codevis.breakpoints(text)` for literal Java source. Unnamed text can
+yield locations with `file=None`. Discovery ignores guest input and
+arguments. A failed compilation returns diagnostics and no locations.
+It never creates a trace. A custom provider supplied as `tracer=` must
+implement `breakpoints(job)`.
+
+Discovery shares the tracing rules for source roots. The preview limits
+submitted files and UTF-8 bytes, applies the per-JVM heap limit and
+times out the compiler request. The engine compiles in its own JVM and
+starts a second JVM for version checks. The default budget allows up to
+four JVMs, capped by the CPU count available to Python. With fewer than
+two slots, discovery returns `jvm_limit` before launch.
+
+## Trace a program
 
 Run either example once. Running both executes the program twice.
 
@@ -70,11 +120,14 @@ owns that callable and its resources.
 
 ## Results and delivery
 
+All three commands write to stdout by default. Use `-o -` for explicit
+stdout or `-o PATH` for a file. Replacing a regular file requires
+`--force`. Inputs stay protected. A failed compile produces no file.
+
 Python reports execution failures alongside any captured observations.
 Missing files and configuration errors raise exceptions. The CLI sends
-diagnostics to stderr. Without `-o`, or with `-o -`, stdout carries just
-the JSON document when a trace exists. Use `--force` to replace a regular
-output file. Inputs stay protected. A failed compile produces no file.
+diagnostics to stderr. When tracing to stdout, only the JSON document
+appears there.
 
 Native Codevis JSON preserves capture status and any extra output after
 the last snapshot. Use `--format modern` for the engine's original modern
@@ -85,8 +138,8 @@ triggers a private native recovery attempt. Check stderr for the path.
 
 | Status | Meaning |
 | ---: | --- |
-| 0 | Successful trace and delivery |
-| 1 | Compiler, guest or capture failure, possibly with a saved trace |
+| 0 | Successful request and delivery |
+| 1 | Discovery, compiler, guest or capture failure |
 | 2 | Invalid usage, input or configuration |
 | 3 | Refused or failed output, even after a guest failure |
 | 130 | Interrupted request |

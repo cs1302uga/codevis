@@ -3,10 +3,12 @@
 Read [AGENTS.md](AGENTS.md) first. Use the [glossary](docs/GLOSSARY.md)
 for Codevis terminology. Humans and coding agents use the same
 [Git rules and labels](.agents/rules/git.md). One uv workspace builds four distributions.
-The [internal trace preview](docs/preview.md) runs trusted Java programs
-from Python or the CLI. The root wheel runs `tests/test_preview.py` with
+The [internal Java preview](docs/preview.md) discovers breakpoints and
+traces trusted programs. The root wheel runs `tests/test_preview.py` with
 synthetic responses and no JDK. Check real requests separately with the
-external engine. Never commit the JAR, private inputs or captured data.
+external engine. For discovery, compare Python and CLI locations under
+equivalent source roots and verify that the program never starts.
+Never commit the JAR, private inputs or captured data.
 
 ## Local setup
 
@@ -83,7 +85,7 @@ The build writes source archives and wheels to `dist/`. The installation
 check builds again in an empty temporary directory outside the checkout.
 It installs each wheel in a fresh environment with its declared dependencies,
 using the local builds and locked third-party versions. It checks imports,
-the installed package set, CLI ownership and unsupported requests with
+the installed package set, CLI ownership, component listing and help with
 Java off PATH. Logs include platform, Python and JPype versions, wheel
 sizes and elapsed build, install and check times. Cache state affects
 these timings. No timing threshold applies at this stage.
