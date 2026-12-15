@@ -1,0 +1,288 @@
+"""Build immutable requests and run one program with a fresh preview tracer."""
+
+import dataclasses
+import os
+import pathlib
+from collections.abc import Callable, Sequence
+
+import codevis_core as core
+
+type PathInput = str | os.PathLike[str]
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class TraceOptions:
+    """Finite preview budgets and optional neighboring source directories.
+
+    Attributes:
+        source_roots: Ordered search roots. Python infers none.
+        timeout_ms: Deadline for tracing in milliseconds.
+        max_snapshots: Number of committed observations.
+        max_output_bytes: Bytes per stream, including JVM startup output.
+        max_heap_objects: Objects per snapshot.
+        max_elements: Elements inspected per snapshot.
+        max_trace_bytes: Accounted trace bytes.
+        max_source_bytes: UTF-8 bytes submitted to the engine.
+        max_source_files: Submitted source count.
+        max_snapshot_bytes: Bytes per snapshot where supported.
+        max_frames: Frame budget for multithread capture only.
+        max_threads: Thread budget for multithread capture only.
+        heap_mib: Maximum heap in MiB for each preview JVM.
+    """
+
+    source_roots: Sequence[PathInput] = ()
+    timeout_ms: int = 30_000
+    max_snapshots: int = 1_000
+    max_output_bytes: int = 1_048_576
+    max_heap_objects: int = 10_000
+    max_elements: int = 100_000
+    max_trace_bytes: int = 64 * 1024 * 1024
+    max_source_bytes: int = 4 * 1024 * 1024
+    max_source_files: int = 256
+    max_snapshot_bytes: int = 8 * 1024 * 1024
+    max_frames: int = 512
+    max_threads: int = 64
+    heap_mib: int = 512
+
+    def __post_init__(self) -> None:
+        """Copies paths and checks limits before a JVM can start.
+
+        Raises:
+            TypeError: A single path was supplied instead of a sequence.
+            ValueError: A budget is outside the positive Java integer range.
+        """
+        if isinstance(self.source_roots, (str, bytes, os.PathLike)):
+            raise TypeError("Pass source_roots as a sequence of directories")
+        roots = tuple(pathlib.Path(root) for root in self.source_roots)
+        object.__setattr__(self, "source_roots", roots)
+        for key, value in vars(self).items():
+            if key != "source_roots" and (
+                type(value) is not int or not 0 < value < 2**31
+            ):
+                raise ValueError(f"{key} must be a positive 32-bit integer")
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class Job:
+    """One Java program. Files are read at execution time.
+
+    Attributes:
+        text: Literal source, mutually exclusive with files.
+        files: Ordered Java source paths for a single compilation.
+        main_class: Requested top-level entry class, if specified.
+        stdin: Standard input text for the guest.
+        args: Arguments for the guest's main method.
+        options: Source roots and execution limits.
+    """
+
+    text: str | None = None
+    files: tuple[pathlib.Path, ...] = ()
+    main_class: str | None = None
+    stdin: str = ""
+    args: Sequence[str] = ()
+    options: TraceOptions = TraceOptions()
+
+    def __post_init__(self) -> None:
+        """Freezes inputs and rejects ambiguous requests.
+
+        Raises:
+            ValueError: Sources or the entry class are ambiguous.
+            TypeError: Input types do not match the public contract.
+        """
+        if (self.text is None) == (not self.files):
+            raise ValueError("Supply source text or one or more files")
+        if self.text is not None and not isinstance(self.text, str):
+            raise TypeError("Expected source text")
+        if not isinstance(self.options, TraceOptions):
+            raise TypeError("Expected TraceOptions")
+        if self.main_class is not None and (
+            not self.files or not self.main_class
+        ):
+            raise ValueError("Select an entry class for named files only")
+        if not isinstance(self.stdin, str) or isinstance(
+            self.args, (str, bytes)
+        ):
+            raise TypeError("Expected stdin text and a sequence of arguments")
+        args = tuple(self.args)
+        if any(not isinstance(s, str) or "\0" in s for s in args):
+            raise TypeError("Guest arguments must be strings without NUL")
+        object.__setattr__(self, "args", args)
+        object.__setattr__(self, "files", tuple(map(pathlib.Path, self.files)))
+
+    @classmethod
+    def from_text(
+        cls,
+        text: str,
+        *,
+        stdin: str = "",
+        args: Sequence[str] = (),
+        options: TraceOptions = TraceOptions(),
+    ) -> Job:
+        """Builds one request without probing for a path named by the text.
+
+        Args:
+            text: Java source.
+            stdin: Guest input text.
+            args: Guest arguments.
+            options: Search roots and limits.
+
+        Returns:
+            An immutable, unexecuted job.
+        """
+        return cls(text=text, stdin=stdin, args=args, options=options)
+
+    @classmethod
+    def from_file(
+        cls,
+        path: PathInput,
+        *,
+        stdin: str = "",
+        args: Sequence[str] = (),
+        options: TraceOptions = TraceOptions(),
+    ) -> Job:
+        """Names one explicit file without discovering neighboring sources.
+
+        Args:
+            path: Java source path.
+            stdin: Guest input text.
+            args: Guest arguments.
+            options: Search roots and limits.
+
+        Returns:
+            An immutable, unexecuted job.
+        """
+        return cls.from_files([path], stdin=stdin, args=args, options=options)
+
+    @classmethod
+    def from_files(
+        cls,
+        paths: Sequence[PathInput],
+        *,
+        main_class: str | None = None,
+        stdin: str = "",
+        args: Sequence[str] = (),
+        options: TraceOptions = TraceOptions(),
+    ) -> Job:
+        """Groups named sources into one program.
+
+        Args:
+            paths: Nonempty sequence of Java source paths.
+            main_class: Optional fully qualified entry class.
+            stdin: Guest input text.
+            args: Guest arguments.
+            options: Search roots and limits.
+
+        Returns:
+            An immutable, unexecuted job.
+
+        Raises:
+            TypeError: The input is a single path.
+            ValueError: No source files were supplied.
+        """
+        if isinstance(paths, (str, bytes, os.PathLike)):
+            raise TypeError("Pass a sequence of paths to from_files")
+        return cls(
+            files=tuple(map(pathlib.Path, paths)),
+            main_class=main_class,
+            stdin=stdin,
+            args=args,
+            options=options,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class TraceResult:
+    """Outcome of one request, independent of subsequent file delivery.
+
+    Attributes:
+        trace: Validated observations, including any usable partial capture.
+        diagnostics: Request messages, separate from captured guest streams.
+        failure: Engine stop reason or adapter failure, absent on success.
+        cached: Whether a previous execution supplied this result.
+    """
+
+    trace: core.Trace | None
+    diagnostics: tuple[str, ...] = ()
+    failure: str | None = None
+    cached: bool = False
+    _modern: bytes | None = dataclasses.field(default=None, repr=False)
+
+
+type Tracer = Callable[[Job], TraceResult]
+
+
+def trace(
+    source: str | Job,
+    *,
+    stdin: str | None = None,
+    args: Sequence[str] | None = None,
+    options: TraceOptions | None = None,
+    tracer: Tracer | None = None,
+) -> TraceResult:
+    """Runs trusted Java text or a prepared job once, without caching.
+
+    Args:
+        source: Literal source text or one job with its own inputs.
+        stdin: Guest input for text only. Defaults to empty.
+        args: Guest arguments for text only. Defaults to none.
+        options: Roots and limits for text only. Defaults to finite budgets.
+        tracer: Caller-owned synchronous job callable. By default the
+            preview adapter launches a fresh process and closes it on return.
+
+    Returns:
+        Diagnostics and any trace, even on guest, limit or compiler failure.
+
+    Raises:
+        TypeError: A job was combined with separate inputs or types are wrong.
+        OSError: A source or configured executable is unavailable.
+        ValueError: Invalid configuration or unsupported source selection.
+        KeyboardInterrupt: Interrupted while tracing, after cleanup.
+    """
+    if isinstance(source, Job):
+        if stdin is not None or args is not None or options is not None:
+            raise TypeError("Supply execution inputs on the job only")
+        job = source
+    else:
+        job = Job.from_text(
+            source,
+            stdin="" if stdin is None else stdin,
+            args=() if args is None else args,
+            options=TraceOptions() if options is None else options,
+        )
+    if tracer is None:
+        from codevis import _preview
+
+        tracer = _preview.run
+    return tracer(job)
+
+
+def trace_file(
+    path: PathInput,
+    *,
+    stdin: str = "",
+    args: Sequence[str] = (),
+    options: TraceOptions = TraceOptions(),
+    tracer: Tracer | None = None,
+) -> TraceResult:
+    """Runs a named trusted Java file once, with no implicit source roots.
+
+    Args:
+        path: Source path, read only by the selected tracer.
+        stdin: Guest input text.
+        args: Guest arguments.
+        options: Search roots and execution budgets.
+        tracer: Caller-owned job callable or the fresh preview adapter.
+
+    Returns:
+        Diagnostics and any complete or partial trace.
+
+    Raises:
+        OSError: An input or executable is unavailable.
+        ValueError: Invalid configuration or unsupported source selection.
+        TypeError: Inputs have invalid types.
+        KeyboardInterrupt: Interrupted while tracing, after cleanup.
+    """
+    return trace(
+        Job.from_file(path, stdin=stdin, args=args, options=options),
+        tracer=tracer,
+    )
