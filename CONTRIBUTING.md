@@ -5,13 +5,17 @@ for Codevis terminology. Humans and coding agents use the same
 [Git rules and labels](.agents/rules/git.md). One uv workspace builds four distributions.
 The [internal Java preview](docs/preview.md) discovers breakpoints,
 traces trusted programs and draws their memory maps.
-The root wheel runs `tests/test_preview.py` with
+The root wheel runs `tests/test_preview*.py` with
 synthetic responses and no JDK. Check real requests separately with the
 external engine. For discovery, compare Python and CLI locations under
 equivalent source roots and verify that the program never starts.
 For visualization, count guest runs before and after redrawing the saved
 trace. Check a refusal before launch and a drawing failure after capture.
-Never commit the JAR, private inputs or captured data.
+For [execution reuse](docs/preview.md#reuse-a-previous-execution),
+use a private cache and count guest side effects in separate processes.
+Test a changed and restored dependency, and verify that a hit preserves
+provenance and eligible label notices.
+Never commit the JAR, private inputs, cache entries or captured data.
 
 ## Local setup
 

@@ -172,6 +172,8 @@ def visualize(
     args: Sequence[str] | None = None,
     options: _jobs.TraceOptions | None = None,
     tracer: _jobs.Tracer | None = None,
+    cache: _jobs.CacheMode = "off",
+    cache_dir: _jobs.PathInput | None = None,
     renderer: Renderer = maps,
     step: int = 1,
     theme: Literal["light", "dark"] = "light",
@@ -186,7 +188,9 @@ def visualize(
         stdin: Guest input for text only.
         args: Guest arguments for text only.
         options: Source roots and execution limits for text only.
-        tracer: Caller-owned job callable or the fresh preview adapter.
+        tracer: Caller-owned job callable or the preview adapter.
+        cache: Execute fresh by default, reuse a match or refresh it.
+        cache_dir: Private storage location required for reuse and refresh.
         renderer: Caller-owned renderer or the bundled memory map renderer.
         step: One-based snapshot number. Defaults to the first.
         theme: Light or dark palette.
@@ -196,7 +200,7 @@ def visualize(
 
     Returns:
         Both stages, including any capture after a skip or drawing failure.
-        The preview closes its process. No files are saved automatically.
+        Only explicit caching can save a trace. Images stay in memory.
 
     Raises:
         TypeError: Invalid inputs or separate settings supplied with a job.
@@ -209,7 +213,7 @@ def visualize(
     maps.validate_options(step, theme, layout, width, allow_incomplete)
     if not renderer.supports("java"):
         return VisualizationResult(None, _unsupported("java"))
-    result = _jobs.trace(job, tracer=tracer)
+    result = _jobs.trace(job, tracer=tracer, cache=cache, cache_dir=cache_dir)
     if result.trace is None:
         return VisualizationResult(result, None)
     if result.trace.steps and step > len(result.trace.steps):
@@ -241,6 +245,8 @@ def visualize_file(
     args: Sequence[str] = (),
     options: _jobs.TraceOptions = _DEFAULT_OPTIONS,
     tracer: _jobs.Tracer | None = None,
+    cache: _jobs.CacheMode = "off",
+    cache_dir: _jobs.PathInput | None = None,
     renderer: Renderer = maps,
     step: int = 1,
     theme: Literal["light", "dark"] = "light",
@@ -251,11 +257,13 @@ def visualize_file(
     """Visualizes one trusted Java file with explicit neighboring roots.
 
     Args:
-        path: Java file to run once after preflight.
+        path: Java file for tracing after preflight.
         stdin: Guest input.
         args: Guest arguments.
         options: Source roots and execution limits.
-        tracer: Caller-owned job callable or the fresh preview adapter.
+        tracer: Caller-owned job callable or the preview adapter.
+        cache: Execute fresh by default, reuse a match or refresh it.
+        cache_dir: Private storage location required for reuse and refresh.
         renderer: Caller-owned renderer or the bundled memory map renderer.
         step: One-based snapshot number. Defaults to the first.
         theme: Light or dark palette.
@@ -276,6 +284,8 @@ def visualize_file(
     return visualize(
         _jobs.Job.from_file(path, stdin=stdin, args=args, options=options),
         tracer=tracer,
+        cache=cache,
+        cache_dir=cache_dir,
         renderer=renderer,
         step=step,
         theme=theme,

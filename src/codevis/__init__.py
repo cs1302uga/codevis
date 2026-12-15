@@ -5,6 +5,8 @@ from codevis_renderer_memory_map import RenderResult
 from codevis._jobs import (
     Breakpoint,
     BreakpointResult,
+    CacheIdentity,
+    CacheMode,
     Job,
     TraceOptions,
     TraceResult,
@@ -24,6 +26,8 @@ from codevis._visualize import (
 __all__ = [
     "Breakpoint",
     "BreakpointResult",
+    "CacheIdentity",
+    "CacheMode",
     "Job",
     "RenderResult",
     "Renderer",
