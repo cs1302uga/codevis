@@ -123,6 +123,16 @@ class PreviewTest(unittest.TestCase):
             output.flush()
             return status, buf.getvalue(), error.getvalue()
 
+    def test_saved_trace_error(self) -> None:
+        """Rejects a damaged saved trace without falling back to execution."""
+        saved = self.root / "broken.json"
+        saved.write_bytes(b'{"format":"codevis.trace",')
+        status, output, error = self._cli(str(saved), command="render")
+        self.assertEqual(status, 2)
+        self.assertEqual(output, b"")
+        self.assertTrue(error)
+        self.launch.assert_not_called()
+
     def test_preview_reuse(self) -> None:
         """Reuses the submitted bundle across CLI formats and Python calls."""
         home = self.root / "jdk"

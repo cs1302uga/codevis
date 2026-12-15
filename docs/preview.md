@@ -176,6 +176,53 @@ if view.trace_result:
   arguments, input and captured output. Cache errors appear in diagnostics.
   Keep deliberate saves outside this subdirectory.
 
+### Inspect and clear the cache
+
+Use the same private directory you passed to tracing. These commands work
+without Java. Listing prints full execution keys, status, file sizes and
+the total bytes used by entries. It omits the lock, temporary files and
+directory overhead. Use `--json` for a report with `entries` and `total_bytes`.
+
+```sh
+codevis cache list --cache-dir "$cache"
+codevis cache list --cache-dir "$cache" --json
+```
+
+A `valid` entry passed the checksum and trace checks. A future request
+still has to match the inputs and builds. An `invalid` entry is damaged
+or incompatible. An `unreadable` entry could be measured but could not be
+read. Reuse reports either problem and runs the guest again. A failed
+cache write returns the fresh result with a diagnostic. In contrast,
+`codevis render` reports an invalid saved trace without running a guest.
+
+To remove one entry, copy its full key from the listing into `key`.
+Use the last command only to discard every cached execution.
+
+```sh
+codevis cache remove "$key" --cache-dir "$cache"
+codevis cache clear --cache-dir "$cache"
+```
+
+The Python API exposes the same operations. Both removal calls take
+effect immediately.
+
+```python
+entries = codevis.inspect_cache(cache)
+print(sum(entry.size_bytes for entry in entries))
+for entry in entries:
+    print(entry.key, entry.status, entry.size_bytes)
+    if entry.status == "invalid":
+        codevis.remove_cache_entry(cache, entry.key)
+```
+
+`remove_cache_entry` returns whether it removed a file. Calling
+`codevis.clear_cache(cache)` returns the number removed. Codevis reserves
+regular files named with 64 lowercase hexadecimal digits and `.entry`
+directly inside `codevis-v1`. Clearing skips links, subdirectories and
+other files. Keep saved traces outside the reserved names. Readers retain
+selected results after removal. A guest already running can add a new
+entry after clearing.
+
 ### Supplied tracers
 
 A plain callable always runs fresh. To support caching, implement

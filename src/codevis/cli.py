@@ -32,6 +32,23 @@ def _parser() -> argparse.ArgumentParser:
         version=f"%(prog)s {importlib.metadata.version('codevis')}",
     )
     commands = parser.add_subparsers(dest="command")
+    cache = commands.add_parser(
+        "cache",
+        allow_abbrev=False,
+        help="Manage cached executions without Java.",
+    )
+    actions = cache.add_subparsers(dest="action", required=True)
+    for name, help_text in (
+        ("list", "Show execution keys, integrity and storage usage."),
+        ("remove", "Remove one execution by its full key."),
+        ("clear", "Remove all entries from this cache."),
+    ):
+        action = actions.add_parser(name, allow_abbrev=False, help=help_text)
+        action.add_argument("--cache-dir", type=pathlib.Path, required=True)
+        if name == "remove":
+            action.add_argument("key", help="Full key from codevis cache list.")
+        if name == "list":
+            action.add_argument("--json", action="store_true")
     trace = commands.add_parser(
         "trace",
         allow_abbrev=False,
@@ -433,6 +450,38 @@ def _draw(
     return 3
 
 
+def _maintenance(args: argparse.Namespace) -> str:
+    """Inspects or removes stored executions without loading the preview JDK.
+
+    Args:
+        args: Parsed cache subcommand and private directory.
+
+    Returns:
+        A metadata report or removal count suitable for stdout.
+
+    Raises:
+        ValueError: The key or directory is invalid.
+        OSError: Cache access failed.
+    """
+    if args.action == "remove":
+        removed = codevis.remove_cache_entry(args.cache_dir, args.key)
+        return "Removed 1 entry." if removed else "No matching entry."
+    if args.action == "clear":
+        return f"Entries removed: {codevis.clear_cache(args.cache_dir)}"
+    entries = codevis.inspect_cache(args.cache_dir)
+    total = sum(e.size_bytes for e in entries)
+    if args.json:
+        return json.dumps(
+            {
+                "entries": [dataclasses.asdict(e) for e in entries],
+                "total_bytes": total,
+            }
+        )
+    lines = [f"{e.key}  {e.size_bytes} bytes  {e.status}" for e in entries]
+    lines.append(f"Entries: {len(entries)}   Total: {total} bytes")
+    return "\n".join(lines)
+
+
 def _execute(args: argparse.Namespace, guest: list[str]) -> int:
     """Dispatches a validated request and delivers its primary output.
 
@@ -448,6 +497,14 @@ def _execute(args: argparse.Namespace, guest: list[str]) -> int:
         ValueError: Configuration or source selection failed.
         KeyboardInterrupt: Delivery stopped after attempting recovery.
     """
+    if args.command == "cache":
+        report = _maintenance(args)
+        try:
+            _write((report + "\n").encode(), None, False)
+        except OSError as exc:
+            print(f"Output failed: {exc}", file=sys.stderr)
+            return 3
+        return 0
     try:
         target = _destination(args)
     except OSError as exc:
