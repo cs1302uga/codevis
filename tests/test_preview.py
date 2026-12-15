@@ -836,7 +836,11 @@ class PreviewTest(unittest.TestCase):
         )
         self.assertEqual((status, data), (3, b""))
         (saved,) = self.root.glob("*.trace.json")
-        self.assertIn(str(saved), err)
+        # A relative destination can produce a Windows short path on stderr.
+        reported = err.partition("Recovered native trace at ")[2].partition(
+            ". It may contain"
+        )[0]
+        self.assertTrue(saved.samefile(reported))
         self.assertNotIn("Retry:", err)
         self.assertNotIn("--allow-incomplete", err)
         trace = native.load(saved)
