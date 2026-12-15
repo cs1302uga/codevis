@@ -543,7 +543,8 @@ class MemoryMapTest(unittest.TestCase):
                 cells = [
                     r
                     for r in root.findall("{*}rect[@rx='3']")
-                    if int(r.attrib["y"]) == y + 5
+                    if int(r.attrib["y"])
+                    == y + (6 if layout == "desktop" else 5)
                     and int(r.attrib["x"])
                     < x
                     < int(r.attrib["x"]) + int(r.attrib["width"])
@@ -555,6 +556,73 @@ class MemoryMapTest(unittest.TestCase):
                     int(cell.attrib["x"]) + int(cell.attrib["width"]) / 2,
                     delta=0.5,
                 )
+
+    def test_desktop_array_outlines(self) -> None:
+        """Fits short rows to cells while reserving their longer captions."""
+        root = ElementTree.fromstring(self._image(nested_arrays()).svg)
+        outlines = {
+            root[i - 2].text: (
+                int(box.attrib["width"]),
+                int(box.attrib["height"]),
+            )
+            for i, box in enumerate(root)
+            if box.get("rx") == "4"
+            and (root[i - 1].text or "").startswith("(length")
+        }
+        self.assertEqual(outlines["int[][]@10"], (95, 104))
+        self.assertEqual(outlines["int[]@11"], (46, 56))
+        self.assertEqual(outlines["int[]@12"][1], 18)
+        self.assertEqual(outlines["Widget[]@21"], (72, 56))
+        self.assertEqual(outlines["Widget[]@22"], (136, 56))
+
+    def test_desktop_array_routes(self) -> None:
+        """Turns toward the next object only when no lower band intervenes."""
+        for count in (2, 12):
+            refs = tuple(core.Reference(str(1000 + i)) for i in range(count))
+            heap = {ref.object_id: core.ObjectState("Item", {}) for ref in refs}
+            heap["a"] = core.ObjectState("Item[]", refs)
+            frame = core.Frame("f", "main", {"items": core.Reference("a")})
+            trace = core.Trace(
+                "java",
+                (core.Snapshot((core.Thread("t", (frame,)),), heap),),
+                completeness="complete",
+            )
+            root = ElementTree.fromstring(self._image(trace).svg)
+            routes = [
+                e.attrib["d"]
+                for e in root.findall("{*}path")
+                if e.get("stroke-width") == "1.8"
+                and re.match(r"M[0-9]+ [0-9]+ V", e.attrib["d"])
+            ]
+            self.assertEqual(len(routes), count)
+            self.assertEqual(routes[0].count("H"), 2 if count == 2 else 3)
+            self.assertEqual(routes[1].count("H"), 3)
+            cells = [
+                box
+                for box in root.findall("{*}rect[@height='24'][@rx='3']")
+                if box.get("stroke") != "none"
+            ]
+            self.assertEqual(len(cells), count)
+            self.assertGreater(int(cells[0].attrib["width"]), 56)
+            self.assertEqual(len({e.get("y") for e in cells}) > 1, count > 2)
+
+    def test_desktop_array_back_edges(self) -> None:
+        """Leaves room for every turn below a final self-referencing array."""
+        ref = core.Reference("a")
+        frame = core.Frame("f", "main", {"items": ref})
+        heap = {"a": core.ObjectState("Object[]", (ref, ref, ref))}
+        trace = core.Trace(
+            "java",
+            (core.Snapshot((core.Thread("t", (frame,)),), heap),),
+            completeness="complete",
+        )
+        root = ElementTree.fromstring(self._image(trace).svg)
+        turns = [
+            int(y)
+            for path in root.findall("{*}path[@stroke-width='1.8']")
+            for y in re.findall(r"V([0-9]+)", path.attrib["d"])
+        ]
+        self.assertLess(max(turns), int(root.attrib["height"]))
 
     def test_bounds_evidence(self) -> None:
         """Uses a matching uncaught diagnostic and keeps output separate."""
