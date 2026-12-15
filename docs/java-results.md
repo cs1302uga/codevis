@@ -113,10 +113,23 @@ Core keeps each declaration on its binding. It rejects a declared type
 that disagrees with a primitive or typed null. Use bare slots for array
 elements.
 
-`objects` maps IDs to `("fields", type_name, fields)`,
-`("array", type_name, elements)`, `("omitted", type_name, reason)`
-or `("unavailable", type_name)`. Array elements are a tuple of slots.
-A known target needs a table entry even when its contents are missing.
+`objects` maps each ID to one record. A known target needs a table entry
+even when its contents are missing.
+
+| Record | Contents |
+| --- | --- |
+| `("fields", type_name, fields)` | Named bindings in observation order. |
+| `("array", type_name, elements)` | Tuple of slots in index order. |
+| `("string", type_name, text)` | Text including unpaired UTF-16 units. |
+| `("box", type_name, value)` | Primitive payload for the wrapper type. |
+| `("omitted", type_name, reason)` | Deliberate omission, reason optional. |
+| `("unavailable", type_name)` | Contents could not be observed. |
+
+Use simple or `java.lang`-qualified names for Strings and wrappers.
+For example, an `Integer` variable can hold `("ref", "17")` with
+`("box", "Integer", 42)` at ID `"17"`. An `int` variable holds
+`("primitive", "int", 42)` directly. A wrapper uses the same exact
+payload as its primitive, including hexadecimal bits for floating point.
 
 Keep records stable throughout the call. Unchanged objects may share
 a record across steps. Supply a new record when contents change.
