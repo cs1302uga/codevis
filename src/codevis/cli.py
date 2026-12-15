@@ -223,18 +223,18 @@ def _recover(
     folders = [None] if target is None else [target.parent, None]
     for folder in folders:
         try:
-            with tempfile.NamedTemporaryFile(
-                dir=folder,
-                prefix="codevis-",
-                suffix=".trace.json",
-                delete=False,
-            ) as recovery:
-                try:
+            with contextlib.ExitStack() as cleanup:
+                with tempfile.NamedTemporaryFile(
+                    dir=folder,
+                    prefix="codevis-",
+                    suffix=".trace.json",
+                    delete=False,
+                ) as recovery:
+                    # Windows requires closing the handle before removal.
+                    path = pathlib.Path(recovery.name)
+                    cleanup.callback(path.unlink, missing_ok=True)
                     recovery.write(data)
-                    recovery.close()
-                except BaseException:
-                    pathlib.Path(recovery.name).unlink(missing_ok=True)
-                    raise
+                cleanup.pop_all()
         except OSError as exc:
             print(f"Recovery failed: {exc}", file=sys.stderr)
             continue
@@ -250,12 +250,12 @@ def _recover(
             core.RenderDecision.RENDER,
             core.RenderDecision.NEEDS_PERMISSION,
         ):
-            path = str(pathlib.Path(recovery.name).absolute())
+            absolute = str(path.absolute())
             # PowerShell escapes an embedded apostrophe by doubling it.
             quoted = (
-                "'" + path.replace("'", "''") + "'"
+                "'" + absolute.replace("'", "''") + "'"
                 if os.name == "nt"
-                else shlex.quote(path)
+                else shlex.quote(absolute)
             )
             command = f"codevis render {quoted}"
             if 1 < step <= len(trace.steps):
