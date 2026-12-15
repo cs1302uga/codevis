@@ -16,7 +16,8 @@ from codevis_renderer_memory_map._svg import Arrow, Canvas
 _Card = diagram._Card
 _MARGIN = 10
 _GAP = 12
-_BOOK = 640
+_MAX_WIDTH = 1216
+_COLUMN_GAP = 34
 
 
 @dataclasses.dataclass
@@ -201,6 +202,8 @@ class _Plan:
         static: Space at the top of the heap for class fields.
         heap: Stable slots keyed by trace identity.
         side: Singly attached strings and array rows by target ID.
+        beside: Lower access lane for groups in a second column.
+        outside: Right-hand lanes for indirect references.
         divider: Horizontal coordinate separating the two regions.
         left: First heap column.
         right: Rightmost object edge before routing.
@@ -208,7 +211,7 @@ class _Plan:
     """
 
     def __init__(
-        self, trace: core.Trace, top: int, selected: core.Snapshot
+        self, trace: core.Trace, top: int, selected: core.Snapshot, limit: int
     ) -> None:
         """Measures slots once in observation order for this drawing.
 
@@ -216,6 +219,7 @@ class _Plan:
             trace: All recorded steps, in execution order.
             top: Space above each region in pixels.
             selected: Observation whose calls need coordinates.
+            limit: Preferred width of the complete drawing in CSS pixels.
         """
         font = ImageFont.truetype(str(diagram.FONT), 14)
         length = cache(font.getlength)
@@ -224,6 +228,8 @@ class _Plan:
         self.heap: dict[str, _Slot] = {}
         owners: dict[str, set[str]] = defaultdict(set)
         roots: set[str] = set()
+        static_refs: set[str] = set()
+        links: dict[str, set[str]] = defaultdict(set)
         order: list[str] = []
         startup = diagram._startup_array(trace.steps[0])
         gap = 54
@@ -232,7 +238,7 @@ class _Plan:
             if step.statics:
                 static = stack.pop(0)
                 self.static.reserve(static, length)
-                roots.update(diagram._targets(static))
+                static_refs.update(diagram._targets(static))
             targets = set()
             for key, card in zip(_calls(step), stack, strict=True):
                 self.frames[key].reserve(card, length)
@@ -261,9 +267,11 @@ class _Plan:
                     else:
                         order.insert(order.index(following), key)
                 self.heap[key].reserve(card, length)
+                links[key].update(refs)
                 for target in refs:
                     owners[target].add(key)
 
+        roots.update(static_refs)
         for key, parents in owners.items():
             if self.heap[key].kind == "array" and any(
                 self.heap[parent].kind == "outer" for parent in parents
@@ -294,9 +302,43 @@ class _Plan:
         self.static.x, self.static.y = self.left, top
         self.right = self.left + max(166, self.static.width)
         self.side: dict[str, str] = {}
+        self.beside: dict[str, int] = {}
+        self.outside: dict[str, int] = {}
+        start = top + (self.static.height + 18 if self.static.height else 0)
+        self.bottom = max(self.bottom, top + self.static.height)
+        self._place_heap(
+            start,
+            limit - self.left - _MARGIN,
+            order,
+            links,
+            owners,
+            roots,
+            static_refs,
+        )
+
+    def _place_heap(
+        self,
+        y: int,
+        available: int,
+        order: list[str],
+        links: dict[str, set[str]],
+        owners: dict[str, set[str]],
+        roots: set[str],
+        static_refs: set[str],
+    ) -> None:
+        """Fits leaves, then packs neighboring groups in observation order.
+
+        Args:
+            y: First free position below the class fields.
+            available: Width remaining after the stack, gutter and margins.
+            order: Stable object order for the entire trace.
+            links: Outgoing targets by object ID.
+            owners: Source objects by target ID.
+            roots: Objects referenced by frames or static fields.
+            static_refs: Objects requiring access from the class fields.
+        """
         children: dict[str, list[str]] = defaultdict(list)
         # Attach only unambiguous leaves. Reserve a lane for temporary aliases.
-        available = _BOOK - self.left - 36
         for key in order:
             slot = self.heap[key]
             if len(owners[key]) != 1 or (
@@ -317,37 +359,154 @@ class _Plan:
                 self.side[key] = parent
                 children[parent].append(key)
 
-        y = top + (self.static.height + 18 if self.static.height else 0)
-        previous_array: _Slot | None = None
-        for key in order:
-            if key in self.side:
-                continue
+        primary = [k for k in order if k not in self.side]
+        # Reserve exit lanes before wrapping. A record with a side string
+        # uses its own local gutter for the other fields.
+        indirect = static_refs.copy()
+        for key, targets in links.items():
+            if not children.get(key):
+                indirect.update(targets)
+        indirect.difference_update(self.side)
+        exits = [k for k in primary if k in indirect]
+        space = available - (4 + 10 * len(exits) if exits else 0)
+        spans = {}
+        heights = {}
+        for key in primary:
             obj = self.heap[key]
-            obj.fit(available)
-            if any(c in roots for c in children[key]):
-                y += 10 * len(children[key])
-            obj.x, obj.y = self.left, y
-            if previous_array is not None:
-                previous_array.below = key
-            previous_array = obj if obj.single_row else None
-            self.right = max(self.right, obj.x + obj.width)
-            end = y + obj.height
-            siblings = children[key]
+            obj.fit(space)
+            siblings = [self.heap[k] for k in children[key]]
+            spans[key] = obj.width
+            heights[key] = obj.height
             if siblings:
-                x = self.left + obj.width + 44
-                cell = max(self.heap[k].cell for k in siblings)
-                for rank, child in enumerate(siblings):
-                    side = self.heap[child]
+                offset = obj.width + 44
+                cell = max(s.cell for s in siblings)
+                for rank, side in enumerate(siblings):
                     side.cell = cell
                     side.lane = rank
-                    side.fit(available - (x - self.left), side=True)
-                    side.x, side.y = x, y
-                    self.right = max(self.right, x + side.width)
-                    y += side.height + 10
-                end = max(end, y - 10)
-            y = end + (5 if obj.single_row else 22)
-            self.bottom = max(self.bottom, end)
-        self.bottom = max(self.bottom, top + self.static.height)
+                    side.fit(space - offset, side=True)
+                spans[key] = offset + max(s.width for s in siblings)
+                heights[key] = max(
+                    obj.height, sum(s.height + 10 for s in siblings) - 10
+                )
+
+        direct = set()
+        previous = None
+        i = 0
+        while i < len(primary):
+            key = primary[i]
+            obj = self.heap[key]
+            if previous is not None:
+                self.heap[previous].below = key
+            row = [key]
+            if i + 1 < len(primary):
+                other = primary[i + 1]
+                if self._pair(
+                    key, other, previous, children, links, owners, static_refs
+                ):
+                    local = {other}
+                    if previous is not None:
+                        local.add(key)
+                    remaining = len(exits) - len(local & indirect)
+                    margin = 4 + 10 * remaining if remaining else 0
+                    if (
+                        spans[key] + _COLUMN_GAP + spans[other] + margin
+                        <= available
+                    ):
+                        row.append(other)
+                        direct.update(local)
+
+            # A constructor can expose strings before their owning record
+            # is stored in the array. Keep their approach lanes clear.
+            y += max(
+                (
+                    10 * len(children[k])
+                    for k in row
+                    if any(c in roots for c in children[k])
+                ),
+                default=0,
+            )
+            bottom = y + max(heights[k] for k in row)
+            x = self.left
+            for k in row:
+                item = self.heap[k]
+                item.x, item.y = x, y
+                if k != key:
+                    self.beside[k] = bottom + 10
+                side_y = y
+                for child in children[k]:
+                    side = self.heap[child]
+                    side.x, side.y = x + item.width + 44, side_y
+                    side_y += side.height + 10
+                self.right = max(self.right, x + spans[k])
+                x += spans[k] + _COLUMN_GAP
+            self.bottom = max(self.bottom, bottom + (10 if len(row) > 1 else 0))
+            previous = key if obj.single_row else None
+            y = bottom + (5 if obj.single_row else 22)
+            i += len(row)
+        self.outside = {
+            k: self.right + 14 + 10 * rank
+            for rank, k in enumerate(k for k in exits if k not in direct)
+        }
+
+    def _pair(
+        self,
+        left: str,
+        right: str,
+        previous: str | None,
+        children: dict[str, list[str]],
+        links: dict[str, set[str]],
+        owners: dict[str, set[str]],
+        static_refs: set[str],
+    ) -> bool:
+        """Checks whether two adjacent groups have clear entry paths.
+
+        Args:
+            left: First primary object in observation order.
+            right: Its immediate neighbor.
+            previous: Single-row array immediately above, if any.
+            children: Side slots for each primary object.
+            links: Outgoing references observed across the trace.
+            owners: All observed incoming heap references.
+            static_refs: Targets reached directly from class fields.
+
+        Returns:
+            Whether both groups can share a row without a back edge.
+        """
+        a, b = self.heap[left], self.heap[right]
+        if right in static_refs or (owners[left] and previous is None):
+            return False
+        if links[left] != set(children[left]) or links[right] != set(
+            children[right]
+        ):
+            return False
+        if a.kind == "object" and b.kind == "object":
+            return (
+                previous is not None
+                and self.heap[previous].count == 2
+                and links[previous] == {left, right}
+                and owners[left] == owners[right] == {previous}
+                and left not in static_refs
+            )
+        if a.kind != "outer" or previous is not None:
+            return False
+        rows = children[left]
+        if b.kind == "outer":
+            return (
+                bool(rows and children[right])
+                and not owners[right]
+                and all(not links[k] for k in rows + children[right])
+            )
+        return (
+            b.kind == "object"
+            and len(owners[right]) > 1
+            and owners[right].issubset(rows)
+            and all(
+                links[k] <= {right}
+                and self.heap[k].exits <= 1
+                and self.heap[k].single_row
+                for k in rows
+            )
+        )
 
 
 def _paint(c: Canvas, card: _Card, s: _Slot) -> list[tuple[int, int, str]]:
@@ -469,7 +628,9 @@ def _paint(c: Canvas, card: _Card, s: _Slot) -> list[tuple[int, int, str]]:
     return dots
 
 
-def draw(trace: core.Trace, step: int, theme: str, warning: str) -> str:
+def draw(
+    trace: core.Trace, step: int, theme: str, warning: str, width: int | None
+) -> str:
     """Draws a desktop view at a fixed divider for this trace.
 
     Args:
@@ -477,6 +638,7 @@ def draw(trace: core.Trace, step: int, theme: str, warning: str) -> str:
         step: One-based position.
         theme: Selected palette.
         warning: Run-level safeguard text, empty on success.
+        width: Host budget in CSS pixels, or None for the default.
 
     Returns:
         Standalone SVG markup before embedding the font.
@@ -511,21 +673,16 @@ def draw(trace: core.Trace, step: int, theme: str, warning: str) -> str:
         if lines
         else 0
     )
-    plan = _Plan(trace, top + 32, state)
+    plan = _Plan(trace, top + 32, state, min(width or _MAX_WIDTH, _MAX_WIDTH))
     roots = list(
         dict.fromkeys(k for f in reversed(frames) for k in diagram._targets(f))
     )
     lanes = {k: plan.left - 34 - 12 * i for i, k in enumerate(roots)}
-    outside: dict[str, int] = {}
-    for source in [*heap.values(), *([static] if static else [])]:
-        for key in diagram._targets(source):
-            if key not in plan.side:
-                outside.setdefault(key, plan.right + 14 + 10 * len(outside))
     width = (
         max(
             [
                 plan.right,
-                *outside.values(),
+                *plan.outside.values(),
                 *(math.ceil(len(line) * 8.4) + 10 for line in lines),
             ]
         )
@@ -588,6 +745,17 @@ def draw(trace: core.Trace, step: int, theme: str, warning: str) -> str:
                     else:
                         entry = plan.right + 10
                     bends = f"H{entry} V{approach} " + bends
+            elif key in plan.beside:
+                lane = target.x - 18
+                if card.kind == "frame":
+                    approach = plan.beside[key]
+                    crossings.add(approach)
+                    bends = f"H{lanes[key]} V{approach} H{lane} V{end}"
+                else:
+                    # If elements swap, the left dot must turn right
+                    # before the right dot turns left.
+                    drop = 25 if x == origins[0][0] else 35
+                    bends = f"V{y + drop} H{lane} V{end}"
             elif card.kind == "frame":
                 bends = f"H{lanes[key]} V{end}"
                 crossings.add(end)
@@ -595,16 +763,12 @@ def draw(trace: core.Trace, step: int, theme: str, warning: str) -> str:
                 bends = f"V{y + 35} H{plan.left - 11} V{end}"
                 turns[y] += 1
             else:
-                lane = outside[key]
+                # Leave the record before reaching its attached strings.
+                lane = plan.outside.get(key, slot.x + slot.width + 10)
                 bends = ""
                 if card.kind == "array":
                     bends = f"V{y + 25 + 10 * turns[y]} "
                     turns[y] += 1
-                elif any(
-                    parent in plan.heap and plan.heap[parent] is slot
-                    for parent in plan.side.values()
-                ):
-                    lane = slot.x + slot.width + 10
                 approach = target.y - 10
                 bends += f"H{lane} V{approach} H{plan.left - 11} V{end}"
             paths[key].append(Arrow(x, y, bends, target.x, end, "left"))

@@ -11,17 +11,18 @@ from codevis_core import java
 from PIL import Image
 
 
-def _view(trace: core.Trace, step: int) -> ET.Element:
+def _view(trace: core.Trace, step: int, width: int | None = None) -> ET.Element:
     """Reads a rendered desktop diagram.
 
     Args:
         trace: Synthetic recording.
         step: One-based snapshot number.
+        width: Available desktop width in CSS pixels.
 
     Returns:
         The exported SVG root.
     """
-    image = maps.render(trace, step=step).image
+    image = maps.render(trace, step=step, width=width).image
     assert image
     return ET.fromstring(image.svg)
 
@@ -199,6 +200,7 @@ class DesktopTest(unittest.TestCase):
                 (core.Snapshot((core.Thread("t", (frame,)),), {"a": array}),),
             ),
             1,
+            width=640,
         )
         self.assertLessEqual(int(root.attrib["width"]), 640)
         labels = _positions(root)
@@ -290,3 +292,142 @@ class DesktopTest(unittest.TestCase):
                 self.assertIn("Incomplete run", text)
                 self.assertEqual("Index 3" in text, n == 2)
                 self.assertEqual("stopped at line 14" in text, n == 2)
+
+    def test_width_budget(self) -> None:
+        """Uses the host budget for wrapping without enlarging cells."""
+        array = core.ObjectState(
+            "int[]", tuple(java.Primitive("int", -1) for _ in range(22))
+        )
+        frame = core.Frame("c", "main", {"a": core.Reference("a")})
+        step = core.Snapshot((core.Thread("t", (frame,)),), {"a": array})
+        trace = core.Trace("java", (step,))
+        for width, rows in ((640, 3), (928, 2), (1216, 1)):
+            root = _view(trace, 1, width)
+            self.assertLessEqual(int(root.attrib["width"]), width)
+            labels = _positions(root)
+            self.assertEqual(len({labels[str(i)][1] for i in range(22)}), rows)
+        self.assertEqual(_positions(_view(trace, 1)), labels)
+        self.assertEqual(_positions(_view(trace, 1, 5000)), labels)
+        narrow = _view(trace, 1, 180)
+        self.assertGreater(int(narrow.attrib["width"]), 180)
+        self.assertTrue(
+            all(
+                int(n.attrib["font-size"]) >= 12
+                for n in narrow.findall("{*}text")
+            )
+        )
+        self.assertLess(
+            _positions(narrow)["main"][0], _positions(narrow)["int[]@a"][0]
+        )
+
+    def test_width_validation(self) -> None:
+        """Rejects invalid widths and leaves explicit compact views alone."""
+        trace = _aliases()
+        for width in (0, -1):
+            with self.assertRaises(ValueError):
+                maps.render(trace, width=width)
+        with self.assertRaises(TypeError):
+            maps.render(trace, width=True)
+        with self.assertRaises(TypeError):
+            maps.render(trace, width=640.5)  # ty: ignore[invalid-argument-type]
+        self.assertEqual(
+            maps.render(trace, layout="compact"),
+            maps.render(trace, layout="compact", width=928),
+        )
+
+    def test_array_records(self) -> None:
+        """Pairs adjacent records only when both records and leaves fit."""
+        ref = core.Reference
+        frame = core.Frame("f", "main", {"items": ref("1")})
+        thread = core.Thread("t", (frame,))
+        items = ("left", "right")
+        heap = {"1": core.ObjectState("Item[]", tuple(map(ref, items)))}
+        for key in items:
+            heap[key] = core.ObjectState(
+                "Item",
+                {
+                    "name": ref(key[0]),
+                    "age": java.Primitive("int", 3),
+                },
+            )
+            heap[key[0]] = core.ObjectState("String", java.String(key))
+        first = core.Snapshot(
+            (thread,),
+            {
+                "1": core.ObjectState(
+                    "Item[]", (java.Null("Item"), java.Null("Item"))
+                )
+            },
+        )
+        last = core.Snapshot((thread,), heap)
+        trace = core.Trace("java", (first, last))
+        narrow = _positions(_view(trace, 2, 640))
+        self.assertLess(narrow["Item@left"][1], narrow["Item@right"][1])
+        wide = _positions(_view(trace, 2, 928))
+        self.assertEqual(wide["Item@left"][1], wide["Item@right"][1])
+        self.assertEqual(wide, _positions(_view(trace, 2, 1216)))
+        early = _positions(_view(trace, 1, 928))
+        self.assertNotIn("Item@right", early)
+        self.assertEqual(early["Item[]@1"], wide["Item[]@1"])
+        self.assertEqual(wide, _positions(_view(trace, 2, 928)))
+
+    def test_swapped_elements(self) -> None:
+        """Swapping references keeps the objects fixed and routes distinct."""
+        frame = core.Frame("c", "main", {"a": core.Reference("a")})
+        steps = tuple(
+            core.Snapshot(
+                (core.Thread("t", (frame,)),),
+                {
+                    "a": core.ObjectState(
+                        "Box[]", tuple(map(core.Reference, ids))
+                    ),
+                    "1": core.ObjectState("Box", {}),
+                    "2": core.ObjectState("Box", {}),
+                },
+            )
+            for ids in (("1", "2"), ("2", "1"))
+        )
+        trace = core.Trace("java", steps)
+        before, after = _view(trace, 1), _view(trace, 2)
+        for label in ("Box@1", "Box@2"):
+            self.assertEqual(
+                _positions(before)[label], _positions(after)[label]
+            )
+        paths = [
+            p.attrib["d"].split()
+            for p in after.findall("{*}path[@stroke-width='1.8']")
+            if p.attrib["d"].split()[2].startswith("V")
+        ]
+        self.assertEqual(len(paths), 2)
+        self.assertNotEqual(paths[0][2], paths[1][2])
+
+    def test_default_ceiling(self) -> None:
+        """A host cannot widen array rows beyond the default budget."""
+        frame = core.Frame("f", "main", {"data": core.Reference("a")})
+        row = core.ObjectState("int[]", (java.Primitive("int", 1),) * 50)
+        t = core.Trace(
+            "java", (core.Snapshot((core.Thread("t", (frame,)),), {"a": row}),)
+        )
+        default = _view(t, 1)
+        self.assertLessEqual(int(default.attrib["width"]), 1216)
+        self.assertGreater(int(default.attrib["width"]), 928)
+        self.assertEqual(_positions(default), _positions(_view(t, 1, 3000)))
+
+    def test_independent_outer_arrays(self) -> None:
+        """Groups whole arrays while preserving vertical rows and order."""
+        ref = core.Reference
+        frame = core.Frame("c", "main", {"a": ref("1"), "b": ref("2")})
+        row = core.ObjectState("int[]", (java.Primitive("int", 7),) * 3)
+        objects = {
+            "1": core.ObjectState("int[][]", (ref("3"), ref("4"))),
+            "2": core.ObjectState("int[][]", (ref("5"), ref("6"))),
+            **{str(i): row for i in range(3, 7)},
+        }
+        snapshot = core.Snapshot((core.Thread("t", (frame,)),), objects)
+        trace = core.Trace("java", (snapshot,))
+        narrow = _positions(_view(trace, 1, 640))
+        wide = _positions(_view(trace, 1, 928))
+        self.assertLess(narrow["int[][]@1"][1], narrow["int[][]@2"][1])
+        self.assertEqual(wide["int[][]@1"][1], wide["int[][]@2"][1])
+        self.assertLess(wide["int[]@4"][0], wide["int[][]@2"][0])
+        self.assertLess(wide["int[]@5"][1], wide["int[]@6"][1])

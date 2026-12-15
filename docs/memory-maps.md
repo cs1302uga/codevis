@@ -71,6 +71,36 @@ reference paths can need more width. Allow horizontal scrolling in the
 surrounding page to keep text at its original size. Choose the layout when
 rendering. Resizing the exported SVG scales the drawing.
 
+## Set the available desktop width
+
+Pass the space available to the figure in whole CSS pixels. For example,
+a page with 928 px between its margins can request the following view.
+
+```python
+result = render(trace, step=7, width=928)
+```
+
+Use a positive integer. Omitting `width` or passing `None` gives the
+renderer up to 1,216 px. Larger requests use the same ceiling. The canvas
+fits the drawing, so a short array stays small. A wider view can put
+two records from one array side by side or bring a shared target closer
+to its rows. Independently referenced records can stay stacked to keep
+their arrows short.
+
+At the same width, direct and sequential visits use the same positions
+and array wrapping. Change the width by rendering again. The renderer
+keeps labels at 12 px or larger. If a label, value or route still needs
+more space after wrapping, display the drawing at its natural size
+and allow horizontal scrolling in the host. Compact mode stays explicit
+and uses its own layout regardless of the width.
+
+Here the same 22 integers take three lines at 640 px and one line at
+the default width. The indices continue across line breaks.
+
+![Three lines in a 640 px column](images/array-wrap-640.png)
+
+![All 22 elements in a single row](images/array-wrap-1216.png)
+
 ## Reading the arrows
 
 Each reference starts at its own dot. Several paths can join at one
@@ -107,8 +137,7 @@ Read a two-dimensional array down the outer column and across each row.
 On desktop, a short row can have a narrower outline than its caption.
 The first arrow can turn left toward an object directly below the array.
 A long row can wrap within one outline. Follow the indices
-across the line break. Allow horizontal scrolling when a label, value or
-collection of arrows needs more than the book's 640 px column.
+across the line break.
 A missing row (`null`) differs from a row of length zero. SVG descriptions
 list the displayed calls, bindings and objects in reading order.
 
@@ -117,6 +146,11 @@ In this example, follow the index numbers above the cells. Compare
 array. The two rows of `groups` each hold a reference to the same widget.
 
 ![Rows with a shared widget and a separate empty row](images/array-rows-light.png)
+
+The first diagram uses a 640 px column. With 928 px available, the same
+widget sits beside the rows. Both arrows still lead to one object.
+
+![Both rows reach the widget on their right](images/array-rows-wide.png)
 
 Some recordings start with a single empty `String[]` and an otherwise
 empty `main` frame. The drawing treats that array as an unused argument
