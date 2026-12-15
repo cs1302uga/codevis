@@ -122,6 +122,7 @@ even when its contents are missing.
 | `("array", type_name, elements)` | Tuple of slots in index order. |
 | `("string", type_name, text)` | Text including unpaired UTF-16 units. |
 | `("box", type_name, value)` | Primitive payload for the wrapper type. |
+| `("lambda", type_name, sam, fields)` | Method text and captured fields. |
 | `("omitted", type_name, reason)` | Deliberate omission, reason optional. |
 | `("unavailable", type_name)` | Contents could not be observed. |
 
@@ -130,6 +131,13 @@ For example, an `Integer` variable can hold `("ref", "17")` with
 `("box", "Integer", 42)` at ID `"17"`. An `int` variable holds
 `("primitive", "int", 42)` directly. A wrapper uses the same exact
 payload as its primitive, including hexadecimal bits for floating point.
+
+For a lambda, supply the reconstructed method as nonblank text in `sam`.
+Use `None` for unreported fields, `{}` for a known empty set, or named
+bindings for observed fields. Read the text from
+`state.lambda_method.sam` and the fields from `state.contents`.
+Unreported fields give `core.Unavailable()`. With no reconstructed method,
+use the observed object record and leave `state.lambda_method` as `None`.
 
 Keep records stable throughout the call. Unchanged objects may share
 a record across steps. Supply a new record when contents change.

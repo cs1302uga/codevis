@@ -17,6 +17,7 @@ from typing import Any
 from codevis_core import _json, capture, java, python, snapshots
 
 _FORMAT = "codevis.trace"
+_LAMBDA = "java.lambda"
 type _Record = dict[str, Any]
 
 
@@ -134,7 +135,13 @@ def _state(state: snapshots.ObjectState, language: str) -> _Record:
     """
     contents = state.contents
     record: _Record = {"type": state.type_name}
-    if isinstance(contents, Mapping):
+    if state.lambda_method is not None:
+        if language != "java":
+            raise ValueError("Expected a Java trace for a lambda")
+        record.update(kind="lambda", sam=state.lambda_method.sam)
+        if isinstance(contents, Mapping):
+            record["fields"] = _bindings(contents, language, state.declarations)
+    elif isinstance(contents, Mapping):
         record.update(
             kind="object",
             fields=_bindings(contents, language, state.declarations),
@@ -202,6 +209,24 @@ def _step(step: snapshots.Snapshot, language: str) -> _Record:
     }
 
 
+def _features(trace: snapshots.Trace) -> list[str]:
+    """Finds features required by the current observations.
+
+    Args:
+        trace: Recording to read or write, including any edits.
+
+    Returns:
+        The feature names a reader must understand.
+    """
+    if any(
+        state.lambda_method is not None
+        for step in trace.steps
+        for state in step.objects.values()
+    ):
+        return [_LAMBDA]
+    return []
+
+
 def _encode(trace: snapshots.Trace) -> bytes:
     """Serializes the fields understood by this codec in version 1.0.
 
@@ -228,7 +253,7 @@ def _encode(trace: snapshots.Trace) -> bytes:
     document = {
         "format": _FORMAT,
         "version": {"major": 1, "minor": 0},
-        "required_features": [],
+        "required_features": _features(trace),
         "language": trace.language,
         "provenance": dict(trace.provenance),
         "streams": {
@@ -477,7 +502,15 @@ class _Reader:
         if not isinstance(name, str) or not name:
             raise ValueError("Missing object type")
         declarations = {}
+        method = None
         match item.get("kind"):
+            case "lambda" if self._language == "java":
+                self._record(item, "type kind sam", "fields")
+                method = java.Lambda(item["sam"])
+                if "fields" in item:
+                    contents, declarations = self._bindings(item["fields"])
+                else:
+                    contents = snapshots.Unavailable()
             case "object":
                 self._record(item, "type kind fields")
                 contents, declarations = self._bindings(item["fields"])
@@ -505,7 +538,9 @@ class _Reader:
                 contents = snapshots.Unavailable()
             case _:
                 raise ValueError(f"Invalid object state for {name}")
-        return snapshots.ObjectState(name, contents, declarations=declarations)
+        return snapshots.ObjectState(
+            name, contents, declarations=declarations, lambda_method=method
+        )
 
     def _step(self, raw: Any) -> snapshots.Snapshot:
         """Builds one snapshot without consulting another step.
@@ -601,7 +636,7 @@ class _Reader:
         features = _json.array(doc.get("required_features"))
         if any(not isinstance(f, str) or not f for f in features):
             raise ValueError("Invalid required feature")
-        if features:
+        if any(f != _LAMBDA for f in features):
             raise UnsupportedTraceError(
                 f"Unsupported required features {features}"
             )
@@ -630,6 +665,8 @@ class _Reader:
             ),
             provenance=provenance,
         )
+        if features != _features(trace):
+            raise ValueError("Required features disagree with trace contents")
         if self._extensions or version["minor"] > 0:
             digest = hashlib.sha256(_encode(trace)).digest()
             return dataclasses.replace(trace, _native_source=(original, digest))

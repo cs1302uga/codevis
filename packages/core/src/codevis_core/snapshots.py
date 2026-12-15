@@ -177,6 +177,7 @@ class ObjectState:
         type_name: Guest language type.
         contents: Named fields, ordered elements, scalar state or missing state.
         declarations: Java types and modifiers recorded for fields.
+        lambda_method: Reconstructed Java method, independent of the fields.
     """
 
     type_name: str
@@ -192,6 +193,9 @@ class ObjectState:
     declarations: Declarations = dataclasses.field(
         default_factory=dict, kw_only=True
     )
+    lambda_method: java.Lambda | None = dataclasses.field(
+        default=None, kw_only=True
+    )
 
     def __post_init__(self) -> None:
         """Copies fields and checks that every element is immutable.
@@ -201,6 +205,13 @@ class ObjectState:
             TypeError: A field, element or payload has an invalid type.
         """
         _name(self.type_name)
+        if self.lambda_method is not None and (
+            not isinstance(self.lambda_method, java.Lambda)
+            or not isinstance(self.contents, Mapping | Unavailable)
+        ):
+            raise ValueError(
+                "Expected a Java lambda with fields or unreported state"
+            )
         fields = self.contents if isinstance(self.contents, Mapping) else {}
         object.__setattr__(
             self, "declarations", _declarations(fields, self.declarations)

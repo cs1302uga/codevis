@@ -119,6 +119,26 @@ class String:
             raise TypeError("Expected Java string text")
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class Lambda:
+    """A reconstructed implementation of a functional interface method.
+
+    Attributes:
+        sam: Recorded method text, independent of captured field values.
+    """
+
+    sam: str
+
+    def __post_init__(self) -> None:
+        """Checks the observation without parsing or executing its text.
+
+        Raises:
+            ValueError: The method text is missing or blank.
+        """
+        if not isinstance(self.sam, str) or not self.sam.strip():
+            raise ValueError("Expected reconstructed Java method text")
+
+
 def box_type(name: str) -> str:
     """Looks up the primitive type inside a Java wrapper object.
 
@@ -160,6 +180,7 @@ type State = (
     | tuple[Literal["array"], str, tuple[Slot, ...]]
     | tuple[Literal["string"], str, str]
     | tuple[Literal["box"], str, int | bool | str]
+    | tuple[Literal["lambda"], str, str, Fields | None]
     | tuple[Literal["omitted"], str, str | None]
     | tuple[Literal["unavailable"], str]
 )
@@ -351,7 +372,7 @@ def _state(state: State) -> core.ObjectState:
         Immutable contents independent of the producer's table.
 
     Raises:
-        TypeError: A String payload is not text.
+        TypeError: A String payload is not text or lambda fields are invalid.
         ValueError: The record has an invalid tag, shape or value.
     """
     match state:
@@ -364,6 +385,18 @@ def _state(state: State) -> core.ObjectState:
             return core.ObjectState(name, String(text))
         case ("box", str() as name, value):
             return core.ObjectState(name, Primitive(box_type(name), value))
+        case ("lambda", name, sam, captured):
+            method = Lambda(sam)
+            if captured is None:
+                return core.ObjectState(
+                    name, core.Unavailable(), lambda_method=method
+                )
+            if not isinstance(captured, Mapping):
+                raise TypeError("Invalid Java lambda fields")
+            values, declarations = _fields(captured)
+            return core.ObjectState(
+                name, values, declarations=declarations, lambda_method=method
+            )
         case ("omitted", name, reason):
             return core.ObjectState(name, core.Omitted(reason))
         case ("unavailable", name):
