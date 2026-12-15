@@ -193,6 +193,14 @@ in the same local transaction. Compare the full inventories again to catch
 new refs. On interruption verify the mappings and any completed update
 before resuming. Preserve intervening work and reconcile discrepancies.
 
+## Performance checks
+
+Keep timing separate from pull request checks. On the quiet reference
+Mac, use `.github/scripts/benchmark.sh` to run the pinned Linux ARM64
+job with act. See the [reference setup](docs/java-results.md#benchmark-reference)
+for limits, retained evidence and the portable rehearsal command.
+A new runner image or host starts a new baseline.
+
 ## Release process
 
 Keep the repository variable `CODEVIS_RELEASES_ENABLED` unset until the

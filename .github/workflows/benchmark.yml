@@ -1,0 +1,52 @@
+name: Local adapter benchmark
+on: workflow_dispatch
+
+permissions: {}
+
+jobs:
+  adapter:
+    # The local launcher supplies this event field and a clean source archive.
+    if: github.event.local_benchmark == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the reference runner
+        shell: bash
+        run: |
+          set -eu
+          umask 077
+          {
+            uname -a
+            cat /etc/os-release
+            python3 -VV
+            for field in cpu.max memory.max memory.swap.max; do
+              echo "$field $(cat "/sys/fs/cgroup/$field")"
+            done
+          } | tee runner.txt
+          test "$(uname -m)" = aarch64
+          read -r quota period < /sys/fs/cgroup/cpu.max
+          test "$quota" -eq "$((4 * period))"
+          test "$(cat /sys/fs/cgroup/memory.max)" = 6442450944
+          test "$(cat /sys/fs/cgroup/memory.swap.max)" = 0
+          python3 - <<'PY'
+          import sys
+          import sysconfig
+
+          assert sys.implementation.name == "cpython"
+          assert sys.version_info[:3] == (3, 14, 4)
+          assert not sysconfig.get_config_var("Py_GIL_DISABLED")
+          PY
+      - name: Verify observations and measure paired runs
+        shell: bash
+        env:
+          PYTHONHASHSEED: '0'
+          PYTHONPATH: packages/core/src
+        run: |
+          set -euo pipefail
+          umask 077
+          # Keep interpreter imports and benchmark I/O off the shared mount.
+          work=$(mktemp -d)
+          cp -R packages "$work/"
+          out=$PWD
+          cd "$work"
+          python3 -m unittest discover -s packages/core/tests -p test_java_adapter.py
+          python3 packages/core/tests/benchmark_java.py | tee "$out/samples.jsonl"

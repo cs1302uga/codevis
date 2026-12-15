@@ -23,7 +23,9 @@ in Python. The CLI preview supports help and version reporting. Start with the
   Keep snapshot tests in `packages/core/tests/`. The isolated core wheel
   runs them without the other packages or Java. Keep the
   [Java result examples](docs/java-results.md) independent of core.
-  Run the paired benchmark separately from the functional tests.
+  Run the [paired benchmark](docs/java-results.md#benchmark-reference)
+  separately on the designated host. Use `.github/scripts/benchmark.sh`
+  for acceptance. Keep private inputs outside the checkout.
   Keep drawing tests in `packages/renderer-memory-map/tests/`. Run them
   with the isolated renderer wheel and core, without Java or the tracer.
   Use synthetic images in `docs/images/` for public examples.

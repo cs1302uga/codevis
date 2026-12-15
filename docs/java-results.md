@@ -99,12 +99,39 @@ that misreports an exact position as a bound still supplies valid data.
 The [contract tests](../packages/core/tests/test_java_adapter.py) compare
 these meanings against independent expectations.
 
+## Benchmark reference
+
+Run the reference benchmark from a quiet Apple M2 Pro using Docker
+Desktop and [act](https://nektosact.com/usage/runners.html). At the
+repository root, with the benchmark and core changes committed, run
+
+```sh
+.github/scripts/benchmark.sh
+```
+
+The [launcher](../.github/scripts/benchmark.sh) maps `ubuntu-latest`
+to the medium `catthehacker/ubuntu:act-latest` image by immutable
+digest. It uses the native Linux ARM64 build, Ubuntu 26.04.1 and standard
+CPython 3.14.4. Allow four virtual CPUs, 6 GiB of RAM and no swap.
+Docker applies a CPU quota. The host schedules the underlying cores.
+Keep the machine idle and run one benchmark at a time.
+
+The launcher archives the committed core and workflow, then runs the
+[local job](../.github/workflows/benchmark.yml) with no Docker socket
+mounted. It checks the effective limits and runs the adapter tests before
+timing. A GitHub dispatch lacks the local event flag and skips the job.
+Keep the host and runner records, raw samples, logs and checksums under
+`~/Backups/codevis/adapter-*/`. Retain failed and inconclusive runs too.
+
+Use the same host, pinned image and limits for M3, M6 and M7. Record the
+exact JDK builds for JVM work. Rebaseline on a changed host or runner
+image. Keep functional checks on Ubuntu x64, macOS ARM64 and Windows x64.
+Private tracing inputs and the earlier engine stay outside this workflow.
+
 ## Rehearse the adaptation budget
 
-Run from a clean revision with standard CPython 3.14. Save the output
-outside the checkout along with the revision, CPU model, OS and software
-builds. Only a quiet Ubuntu 24.04 x86-64 host with four dedicated cores
-and 16 GiB RAM qualifies for acceptance. A macOS run is a rehearsal.
+For a portable development check, run the same workload directly on
+standard CPython 3.14. Only the reference run counts toward acceptance.
 
 ```sh
 uv run --locked python packages/core/tests/benchmark_java.py
