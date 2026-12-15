@@ -1,5 +1,7 @@
 """Translate one trusted Codevis job to the external preview JAR and back."""
 
+import concurrent.futures
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -7,8 +9,10 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 from collections.abc import Callable
 from typing import Any, Literal
 
@@ -432,6 +436,82 @@ def _stamps(paths: list[pathlib.Path]) -> list[tuple[int, int, int, int]]:
     return [_stamp(path.stat()) for path in paths]
 
 
+def _stop(process: subprocess.Popen[bytes]) -> None:
+    """Terminates the preview launcher and its guest before returning.
+
+    Args:
+        process: Launcher in its own process group on POSIX.
+    """
+    if process.poll() is not None:
+        return
+    if os.name == "nt":
+        # The installed-wheel checks intentionally use a minimal PATH.
+        taskkill = (
+            pathlib.Path(os.environ["SystemRoot"]) / "System32/taskkill.exe"
+        )
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(
+                [str(taskkill), "/PID", str(process.pid), "/T", "/F"],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+    else:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+    process.kill()
+    process.wait()
+
+
+def _run(
+    command: list[str], *, input: bytes, env: dict[str, str], timeout: float
+) -> subprocess.CompletedProcess[bytes]:
+    """Waits for the external engine while observing session cancellation.
+
+    Args:
+        command: Launcher and arguments.
+        input: Source bytes sent once to standard input.
+        env: Effective preview environment.
+        timeout: Total time budget in seconds.
+
+    Returns:
+        Completed launcher status and output.
+
+    Raises:
+        OSError: The process could not start or communicate.
+        subprocess.TimeoutExpired: The launcher exceeded its budget.
+        concurrent.futures.CancelledError: The session closed.
+        KeyboardInterrupt: The caller interrupted the process.
+    """
+    with subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        start_new_session=os.name != "nt",
+    ) as process:
+        deadline = time.monotonic() + timeout
+        payload: bytes | None = input
+        try:
+            while not _jobs.cancellation_requested():
+                try:
+                    stdout, stderr = process.communicate(
+                        payload, timeout=min(0.1, deadline - time.monotonic())
+                    )
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise
+                    payload = None
+                else:
+                    return subprocess.CompletedProcess(
+                        command, process.returncode, stdout, stderr
+                    )
+            raise concurrent.futures.CancelledError
+        finally:
+            _stop(process)
+
+
 def _launch(
     job: _jobs.Job,
     source: bytes,
@@ -479,14 +559,14 @@ def _launch(
             *job.args,
         ]
         try:
-            proc = subprocess.run(
+            proc = _run(
                 command,
-                check=False,
                 input=source,
-                capture_output=True,
                 env=env,
                 timeout=options.timeout_ms / 1000 + 15,
             )
+        except concurrent.futures.CancelledError:
+            return _jobs.TraceResult(None, ("Session closed",), "cancelled")
         except subprocess.TimeoutExpired:
             return _jobs.TraceResult(
                 None, ("Preview engine timed out",), "timeout"

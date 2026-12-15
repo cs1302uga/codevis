@@ -40,6 +40,7 @@ class PreviewTest(unittest.TestCase):
         )
         self.enterContext(mock.patch("shutil.which", return_value="java"))
         self.launch = self.enterContext(mock.patch("subprocess.run"))
+        self.enterContext(mock.patch("codevis._preview._run", self.launch))
         self.launch.side_effect = self._engine
         self.returncode = 0
         self.response: dict[str, Any] = {

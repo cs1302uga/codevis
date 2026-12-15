@@ -275,10 +275,59 @@ or guest failure is an outcome for that job. With caching off or
 The external Java preview runs one request at a time within a batch.
 A supplied tracer must support concurrent calls for a batch of misses.
 It should report expected failures as trace results. Unexpected exceptions
-propagate after worker cleanup. Each call waits for its workers. Close the
-session after the call returns to prevent further submissions. The caller
-retains ownership of a supplied tracer. Closing a session during a running
-batch does not yet cancel that batch.
+propagate after worker cleanup. A supplied tracer receives each job with
+its execution limits in `job.options`. It enforces its own resource limits
+and can report effective inputs and builds through `cache_identity(job)`.
+Use result diagnostics for adjustments and unsupported settings.
+
+## Close a session with work in progress
+
+Use `session.visualize(job)` for one program or
+`session.visualize_all(jobs)` for independent programs. Both accept the
+same drawing settings as `codevis.render`. Pass the renderer to the session.
+Codevis checks the display settings and Java support before tracing.
+It collects the captures, draws them in order and then publishes eligible
+cache entries.
+
+```python
+with codevis.Session(tracer=my_tracer, renderer=my_renderer) as session:
+    results = session.visualize_all(jobs, theme="dark")
+    for result in results:
+        if result.image is None:
+            print(result.reason)
+```
+
+Another thread can call `session.close()` to signal cancellation. Repeated
+closes are safe. New calls raise `RuntimeError`. Wait for the original call
+to return before reusing its resources. It joins its workers and returns
+one outcome per input, in order.
+
+| Stage at close | What the caller receives |
+| --- | --- |
+| Queued capture | A `cancelled` failure without a guest launch |
+| Running capture | A `cancelled` failure with any observations returned |
+| Capture complete, drawing pending | The trace and a skipped drawing |
+| Drawing underway | The trace and a failed drawing with a cancellation reason |
+| Drawing complete | The original trace and image |
+
+The external preview stops its launcher and requests guest cleanup.
+Codevis never closes a supplied tracer or renderer. A synchronous adapter
+can check `codevis.cancellation_requested()` inside its callback. Pass
+`timeout=0.1` to wait up to a tenth of a second for that session to close.
+The signal applies to the current callback, including on a batch worker.
+It does not automatically follow threads an adapter creates. A callback
+that ignores cancellation must return before the operation can finish.
+
+If a tracer can only stop all its jobs together, implement `cancel_all()`
+as a prompt stop signal. Share the same callable instance between sessions.
+Codevis reserves that instance while capturing. An overlapping batch with
+fresh work raises `RuntimeError` before dispatch. A later call can reuse
+the tracer after cleanup. Cache hits need no reservation.
+
+Ordinary close preserves eligible captures for reuse, even when drawing
+stops. A main-thread `KeyboardInterrupt` closes the session, discards
+pending writes and propagates after cleanup. Python returns no result and
+writes no recovery file. Earlier cache entries remain available.
 
 ## Draw a step and keep the trace
 
@@ -445,6 +494,7 @@ no capture leaves nothing to recover.
   independent heap controls with the replacement.
 - Repeat the three-session execution count and dependency swap with
   the replacement tracer. Verify discovery against consumed bytes.
-  Check shared session cancellation, worker cleanup and edited Java exports.
+  Repeat session cancellation and worker cleanup with the replacement
+  tracer and check edited Java exports.
   Keep the migration adapter, original engine and private evidence outside
   the clean-room handoff.

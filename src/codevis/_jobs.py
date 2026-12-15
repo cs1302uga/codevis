@@ -1,10 +1,10 @@
 """Build immutable requests and trace independent programs in input order."""
 
-import concurrent.futures
-import contextlib
+import contextvars
 import dataclasses
 import os
 import pathlib
+import threading
 from collections.abc import Callable, Sequence
 from typing import Literal, Protocol
 
@@ -276,117 +276,23 @@ def _as_job(
     return job
 
 
-class Session(contextlib.AbstractContextManager["Session"]):
-    """Traces independent jobs under a shared reuse policy.
+_cancellation = contextvars.ContextVar[threading.Event | None](
+    "codevis_cancellation", default=None
+)
 
-    Use a context manager or close after the last call. The caller owns
-    a supplied tracer and must allow concurrent calls within one batch.
-    Each batch owns and joins its workers before returning.
+
+def cancellation_requested(*, timeout: float = 0) -> bool:
+    """Checks for close from inside a supplied tracer or renderer.
+
+    Args:
+        timeout: Maximum seconds to wait. By default check immediately.
+
+    Returns:
+        True if the calling operation's session has closed. Outside an
+        operation this returns False immediately.
     """
-
-    def __init__(
-        self,
-        *,
-        tracer: Tracer | None = None,
-        cache: CacheMode = "off",
-        cache_dir: PathInput | None = None,
-    ) -> None:
-        """Configures tracing without launching Java or touching storage.
-
-        Args:
-            tracer: Thread-safe job callable or None for the Java preview.
-            cache: Execute fresh, reuse eligible matches or refresh.
-            cache_dir: Private storage location for reuse or refresh.
-
-        Raises:
-            TypeError: The supplied tracer cannot be called.
-        """
-        if tracer is not None and not callable(tracer):
-            raise TypeError("Expected a callable tracer")
-        self._tracer = tracer
-        self._cache = cache
-        self._directory = cache_dir
-        self._closed = False
-
-    def __exit__(self, *exc: object) -> None:
-        """Closes the session and propagates any exception.
-
-        Args:
-            *exc: Exception information from the context manager.
-        """
-        self.close()
-
-    def close(self) -> None:
-        """Rejects future calls without closing the caller's tracer."""
-        self._closed = True
-
-    def trace(self, job: Job) -> TraceResult:
-        """Traces one job with this session's settings.
-
-        Args:
-            job: A single program.
-
-        Returns:
-            A retained hit or a fresh outcome with any diagnostics.
-
-        Raises:
-            RuntimeError: The session has closed.
-            TypeError: The request is not a job.
-            ValueError: Configuration or source selection is invalid.
-            OSError: An input or executable is unavailable.
-            KeyboardInterrupt: Tracing was interrupted.
-        """
-        return self.trace_all((job,))[0]
-
-    def trace_all(self, jobs: Sequence[Job]) -> tuple[TraceResult, ...]:
-        """Selects all hits before executing every miss independently.
-
-        The preview runs serially. Supplied tracers can run concurrently.
-        Only the last eligible fresh result per key in input order is
-        published. Expected guest and capture failures stay in their slots.
-
-        Args:
-            jobs: Independent requests. Repeated jobs are permitted.
-
-        Returns:
-            One result per input position, in the original order.
-
-        Raises:
-            RuntimeError: The session has closed.
-            TypeError: An input is not a job.
-            ValueError: Configuration or source selection is invalid.
-            OSError: An input or executable is unavailable.
-            KeyboardInterrupt: The session closed after interruption.
-        """
-        from codevis import _cache
-
-        if self._closed:
-            raise RuntimeError("Session is closed")
-        batch = tuple(jobs)
-        if isinstance(jobs, (str, bytes)) or not all(
-            isinstance(job, Job) for job in batch
-        ):
-            raise TypeError("Expected a sequence of Job instances")
-        try:
-            requests = _cache.prepare(
-                batch, self._tracer, self._cache, self._directory
-            )
-            misses = [r for r in requests if r.result is None]
-            if self._tracer is None or len(misses) < 2:
-                for request in misses:
-                    request.result = request.execute()
-            else:
-                pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
-                try:
-                    futures = [pool.submit(r.execute) for r in misses]
-                    for request, future in zip(misses, futures, strict=True):
-                        request.result = future.result()
-                finally:
-                    pool.shutdown(wait=True, cancel_futures=True)
-            return _cache.finalize(requests)
-        except KeyboardInterrupt:
-            self.close()
-            raise
+    event = _cancellation.get()
+    return event is not None and event.wait(timeout)
 
 
 def trace(
@@ -418,8 +324,11 @@ def trace(
         TypeError: A job was combined with separate inputs or types are wrong.
         OSError: A source or configured executable is unavailable.
         ValueError: Invalid configuration or unsupported source selection.
+        RuntimeError: A tracer with global cancellation is already busy.
         KeyboardInterrupt: Interrupted while tracing, after cleanup.
     """
+    from codevis._session import Session
+
     job = _as_job(source, stdin, args, options)
     with Session(tracer=tracer, cache=cache, cache_dir=cache_dir) as session:
         return session.trace(job)
@@ -453,6 +362,7 @@ def trace_file(
         OSError: An input or executable is unavailable.
         ValueError: Invalid configuration or unsupported source selection.
         TypeError: Inputs have invalid types.
+        RuntimeError: A tracer with global cancellation is already busy.
         KeyboardInterrupt: Interrupted while tracing, after cleanup.
     """
     return trace(

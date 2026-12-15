@@ -23,6 +23,11 @@ For concurrent cache changes, verify that a separate writer attempts
 the lock between reads. Run the suite with `python -m unittest` or
 `python -c`. With `python -`, spawned writers try to reopen `<stdin>`
 as a file and exit before they reach the lock.
+For [session cleanup](docs/preview.md#close-a-session-with-work-in-progress),
+hold two calls on the same tracer and close one. Check that its queued
+jobs never launch and the other call finishes. Interrupt drawing with
+a pending write and verify the next lookup misses. Repeat with ordinary
+close and require a hit.
 Never commit the JAR, private inputs, cache entries or captured data.
 
 ## Local setup
