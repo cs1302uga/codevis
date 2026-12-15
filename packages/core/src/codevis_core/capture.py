@@ -72,19 +72,28 @@ class GuestOutcome:
     Attributes:
         kind: Observed success, uncaught exception or unknown outcome.
         exception_type: Guest exception type, when observed.
+        exit_code: Observed guest process status, including zero if known.
     """
 
     kind: Literal["unknown", "success", "uncaught_exception"] = "unknown"
     exception_type: str | None = None
+    exit_code: int | None = None
 
     def __post_init__(self) -> None:
-        """Rejects exception details for a successful or unknown outcome.
+        """Checks that termination evidence agrees with the outcome.
 
         Raises:
-            ValueError: The outcome or exception type is inconsistent.
+            ValueError: The outcome, exception or exit code is inconsistent.
         """
         if self.kind not in ("unknown", "success", "uncaught_exception"):
             raise ValueError("Unknown outcome kind")
+        if self.exit_code is not None:
+            if type(self.exit_code) is not int:
+                raise ValueError("Expected an integer guest exit code")
+            if self.kind == "success" and self.exit_code != 0:
+                raise ValueError(
+                    "Successful guest cannot have a nonzero exit code"
+                )
         if self.exception_type is not None and (
             self.kind != "uncaught_exception"
             or not isinstance(self.exception_type, str)

@@ -73,6 +73,20 @@ def _modern() -> dict:
 class LambdaTest(unittest.TestCase):
     """Exercises feature negotiation and the two Java input paths."""
 
+    def test_combined_features(self) -> None:
+        """Accepts both required features in either order."""
+        trace = dataclasses.replace(
+            core.loads(json.dumps(_modern())),
+            guest_outcome=core.GuestOutcome(exit_code=7),
+        )
+        doc = json.loads(native.dumps(trace))
+        self.assertCountEqual(
+            doc["required_features"], [_FEATURE, "guest.exit_code"]
+        )
+        doc["required_features"].reverse()
+        loaded = native.loads(json.dumps(doc))
+        self.assertEqual(native.dumps(loaded), native.dumps(trace))
+
     def test_modern(self) -> None:
         """Keeps aliasing, text and receiver identity through native reload."""
         trace = core.loads(json.dumps(_modern()))

@@ -594,6 +594,7 @@ class Trace:
             self.completeness == "incomplete"
             or self.stop_reason is not None
             or self.guest_outcome.kind == "uncaught_exception"
+            or self.guest_outcome.exit_code not in (None, 0)
         ):
             return (
                 decision.MARKED

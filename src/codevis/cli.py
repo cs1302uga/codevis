@@ -313,6 +313,8 @@ def _losses(trace: core.Trace) -> list[str]:
         losses.append(trace.stop_reason)
     if trace.guest_outcome.kind == "uncaught_exception":
         losses.append("uncaught guest exception")
+    if trace.guest_outcome.exit_code is not None:
+        losses.append("guest exit code")
     for name in ("stdout", "stderr"):
         stream = getattr(trace, name)
         if stream.truncated:

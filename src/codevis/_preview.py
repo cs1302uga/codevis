@@ -252,14 +252,21 @@ def _adapt(
         )
     modern = json.dumps(result["trace"], allow_nan=False).encode()
     raw = core.loads(modern, format="modern")
+    counts = result["counters"]
+    if not isinstance(counts, dict):
+        raise TypeError("Invalid preview counters")
+    # After a timeout or a capture limit the counter can describe cleanup.
+    code = counts.get("guestExitCode")
     outcome = core.GuestOutcome()
     stop: Literal["deadline", "limit", "tracer_failure"] | None = None
     if not reason:
-        outcome = core.GuestOutcome("success")
+        outcome = core.GuestOutcome("success", exit_code=code)
     elif reason == "guest_exception":
         outcome = core.GuestOutcome(
-            "uncaught_exception", diagnostics[0] if diagnostics else None
+            "uncaught_exception", diagnostics[0] if diagnostics else None, code
         )
+    elif reason == "guest_exit" and code is not None:
+        outcome = core.GuestOutcome(exit_code=code)
     elif reason == "timeout":
         stop = "deadline"
     elif reason.endswith("_limit"):
@@ -267,7 +274,6 @@ def _adapt(
     else:
         stop = "tracer_failure"
     capped = reason == "output_limit"
-    counts = result["counters"]
     budget = job.options.max_output_bytes
     err = result["stderr"]
     notice = notice.rstrip("\n") + (
@@ -630,7 +636,9 @@ def _launch(
             result.trace,
             completeness="incomplete",
             stop_reason="tracer_failure",
-            guest_outcome=core.GuestOutcome(),
+            guest_outcome=core.GuestOutcome(
+                exit_code=result.trace.guest_outcome.exit_code
+            ),
         )
         return dataclasses.replace(
             result, trace=interrupted, failure="tracer_failure"

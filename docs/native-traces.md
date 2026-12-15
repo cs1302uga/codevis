@@ -95,6 +95,27 @@ of `guest_outcome`. The example's deadline leaves the guest outcome
 unknown. An independently observed uncaught exception can retain its
 exception `type` even after a capture failure.
 
+### Guest process exit codes
+
+When the guest's own process status is known, include the integer
+`guest_outcome.exit_code` and list `guest.exit_code` exactly once in
+`required_features`. Omit both when the code is unknown. Zero is an
+observed value. A reader that lacks this feature refuses the file.
+Required features can appear in any order, including alongside
+`java.lambda`.
+
+An uncaught exception and its exit code describe the same run.
+
+```json
+{"kind":"uncaught_exception","type":"java.lang.IllegalStateException","exit_code":1}
+```
+
+A code alone cannot identify an exception or prove a successful capture.
+For example, `{"kind":"unknown","exit_code":7}` records a failed exit
+without guessing its cause. A successful outcome permits only zero or
+an absent code. A nonzero code requires permission to render committed
+steps and prevents cache reuse.
+
 ## Compatible files and edits
 
 Optional data belongs in a record's `extensions` object under a

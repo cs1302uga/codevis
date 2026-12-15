@@ -267,7 +267,11 @@ class Capture(Protocol):
 
 
 class Result(Protocol):
-    """The structural input accepted from a standalone Java producer."""
+    """The structural input accepted from a standalone Java producer.
+
+    A producer may also supply guest_exit_code, an integer when observed
+    and None otherwise. Older producers can omit that attribute.
+    """
 
     @property
     def capture(self) -> Capture | None:
@@ -491,10 +495,13 @@ def adapt(result: Result) -> AdaptedResult:
     if quality is not None and not isinstance(quality, str):
         raise TypeError("Expected a label quality description")
     observed = result.guest_outcome
+    code = getattr(result, "guest_exit_code", None)
+    if observed is None and code is not None:
+        raise ValueError("An exit code requires a guest outcome")
     outcome = None
     if observed is not None:
         termination, exception = observed
-        outcome = capture.GuestOutcome(termination, exception)
+        outcome = capture.GuestOutcome(termination, exception, code)
     source = result.capture
     trace = None
     if source is not None:

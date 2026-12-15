@@ -18,6 +18,7 @@ from codevis_core import _json, capture, java, python, snapshots
 
 _FORMAT = "codevis.trace"
 _LAMBDA = "java.lambda"
+_EXIT_CODE = "guest.exit_code"
 type _Record = dict[str, Any]
 
 
@@ -218,13 +219,16 @@ def _features(trace: snapshots.Trace) -> list[str]:
     Returns:
         The feature names a reader must understand.
     """
+    required = []
     if any(
         state.lambda_method is not None
         for step in trace.steps
         for state in step.objects.values()
     ):
-        return [_LAMBDA]
-    return []
+        required.append(_LAMBDA)
+    if trace.guest_outcome.exit_code is not None:
+        required.append(_EXIT_CODE)
+    return required
 
 
 def _encode(trace: snapshots.Trace) -> bytes:
@@ -244,6 +248,8 @@ def _encode(trace: snapshots.Trace) -> bytes:
     guest: _Record = {"kind": trace.guest_outcome.kind}
     if trace.guest_outcome.exception_type is not None:
         guest["type"] = trace.guest_outcome.exception_type
+    if trace.guest_outcome.exit_code is not None:
+        guest["exit_code"] = trace.guest_outcome.exit_code
     facts: _Record = {
         "completeness": trace.completeness,
         "final_input": _cursor(trace.final_input),
@@ -636,7 +642,7 @@ class _Reader:
         features = _json.array(doc.get("required_features"))
         if any(not isinstance(f, str) or not f for f in features):
             raise ValueError("Invalid required feature")
-        if any(f != _LAMBDA for f in features):
+        if any(f not in (_LAMBDA, _EXIT_CODE) for f in features):
             raise UnsupportedTraceError(
                 f"Unsupported required features {features}"
             )
@@ -649,7 +655,7 @@ class _Reader:
         facts = self._record(
             doc["capture"], "completeness final_input", "stop_reason"
         )
-        outcome = self._record(doc["guest_outcome"], "kind", "type")
+        outcome = self._record(doc["guest_outcome"], "kind", "type exit_code")
         provenance = _json.record(doc["provenance"])
         self._take_extensions(provenance)
         trace = snapshots.Trace(
@@ -661,11 +667,11 @@ class _Reader:
             completeness=facts["completeness"],
             stop_reason=facts.get("stop_reason"),
             guest_outcome=capture.GuestOutcome(
-                outcome["kind"], outcome.get("type")
+                outcome["kind"], outcome.get("type"), outcome.get("exit_code")
             ),
             provenance=provenance,
         )
-        if features != _features(trace):
+        if sorted(features) != sorted(_features(trace)):
             raise ValueError("Required features disagree with trace contents")
         if self._extensions or version["minor"] > 0:
             digest = hashlib.sha256(_encode(trace)).digest()

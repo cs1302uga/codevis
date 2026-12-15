@@ -1,7 +1,7 @@
 ---
 status: accepted
 date: 2026-12-13
-amended: 2026-12-14
+amended: 2026-12-15
 ---
 
 # Decide when to render and preserve the trace on failure
@@ -39,6 +39,7 @@ rendering only if the renderer can draw the available steps.
 | Unsupported semantics | Skip | Use a compatible renderer |
 | Complete success | Render | Render |
 | Uncaught guest exception | Skip | Mark incomplete |
+| Observed nonzero guest exit | Skip | Mark incomplete |
 | Execution stopped by a limit or cancellation | Skip | Mark incomplete |
 | Incomplete capture or tracing failure | Skip | Mark incomplete |
 | Unknown legacy completeness alone | Render | No mark required |
