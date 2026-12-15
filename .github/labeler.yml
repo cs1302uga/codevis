@@ -16,6 +16,7 @@
   - changed-files:
       - any-glob-to-any-file:
           - ".github/**"
+          - "CONTRIBUTING.md"  # Release controls and runner instructions.
           - "prek.toml"
           - ".python-version"
           - "ruff.toml"

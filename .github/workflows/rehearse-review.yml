@@ -1,0 +1,13 @@
+name: Rehearse maintainer approval
+on: workflow_dispatch
+
+permissions: {}
+
+jobs:
+  rehearsal:
+    if: github.ref == 'refs/heads/main' && github.actor == 'mepcotterell'
+    runs-on: ubuntu-latest
+    environment: codevis-release-review
+    steps:
+      - name: Record the approved rehearsal revision
+        run: echo "Rehearsal only. $GITHUB_ACTOR requested review of $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"

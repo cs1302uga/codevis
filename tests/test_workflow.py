@@ -149,6 +149,20 @@ class ContributorChecks(unittest.TestCase):
             self.assertEqual(len(pins), 1, tool)
             self.assertEqual(re.findall(pattern, guide), pins, tool)
 
+    def test_maintainer_rehearsal(self) -> None:
+        """Keeps the manual rehearsal isolated from release automation."""
+        workflows = ROOT / ".github/workflows"
+        rehearsal = (workflows / "rehearse-review.yml").read_text()
+        self.assertIn("on: workflow_dispatch", rehearsal)
+        self.assertIn("github.ref == 'refs/heads/main'", rehearsal)
+        self.assertIn("github.actor == 'mepcotterell'", rehearsal)
+        self.assertIn("permissions: {}", rehearsal)
+        self.assertEqual(rehearsal.count("permissions:"), 1)
+        for forbidden in ("uses:", "secrets.", "git push", "release-please"):
+            self.assertNotIn(forbidden, rehearsal)
+        for job in (rehearsal, (workflows / "pr-lint.yml").read_text()):
+            self.assertIn("environment: codevis-release-review", job)
+
     def test_import_and_release_baseline(self) -> None:
         """Checks the shared instruction pointer and release version files."""
         self.assertEqual((ROOT / "CLAUDE.md").read_text().strip(), "@AGENTS.md")

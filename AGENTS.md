@@ -69,7 +69,11 @@ Follow the [review process](CONTRIBUTING.md#release-process).
 Follow the [Python rules](.agents/rules/python.md) for Google style and
 full docstrings. Prek checks private helpers and complete parameter lists.
 Run the [verification skill](.agents/skills/verify-codevis/SKILL.md)
-before handoff. Report failures, skipped work and unverified behavior.
+before handoff. Only the maintainer can accept a release candidate after
+an isolated advisory audit by a different provider. Keep the protected
+job pending until separate GitHub release authorization. PyPI publication
+also requires separate authorization. Report failures, skipped work and
+unverified behavior.
 
 ## Workflow and routing
 
