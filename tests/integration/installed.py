@@ -122,7 +122,7 @@ if __name__ == "__main__":
     package = {_CORE: "core", _RENDERER: "renderer-memory-map"}.get(sys.argv[1])
     if sys.argv[1] == "codevis":
         root = pathlib.Path(__file__).resolve().parents[2]
-        tests = loader.discover(str(root / "tests"), pattern="test_preview.py")
+        tests = loader.discover(str(root / "tests"), pattern="test_preview*.py")
         if not tests.countTestCases():
             sys.exit("Missing integrated preview wheel tests")
         suite.addTests(tests)

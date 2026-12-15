@@ -118,11 +118,86 @@ Each request runs fresh with caching off. A caller-supplied
 `tracer=callable` takes one job and returns a `TraceResult`. The caller
 owns that callable and its resources.
 
+## Reuse a previous execution
+
+By default, tracing and visualization run the guest every time. Use
+`reuse` when you want to repeat an observation and can accept the
+original result even if the clock or a file read by the guest has changed.
+A hit skips **all** guest side effects. A miss runs the program. To
+guarantee no execution, use `render` with a saved trace.
+
+The preview can verify the bytes it sends directly to the compiler.
+It cannot identify all files found through source discovery. The CLI
+keeps discovery on by default. For reuse, name every Java file and
+add `--no-source-discovery`. In Python, leave `source_roots` empty.
+A request with discovery enabled runs fresh and reports the bypass.
+
+Run these commands from the example directory with a fresh private
+cache. The second command can draw the first execution in another theme.
+
+```sh
+cache="$HOME/.cache/codevis"
+codevis trace Main.java --no-source-discovery --cache reuse \
+  --cache-dir "$cache" -o first.json -- hello
+codevis visualize Main.java --no-source-discovery --cache reuse \
+  --cache-dir "$cache" --theme dark -o dark.png -- hello
+```
+
+In Python, the same settings apply to text, files and jobs. Check
+`cached` on the trace result. The CLI reports hits and fresh requests
+on stderr.
+
+```python
+from pathlib import Path
+
+import codevis
+
+cache = Path.home() / ".cache" / "codevis"
+job = codevis.Job.from_file("Main.java", args=["hello"])
+first = codevis.trace(job, cache="refresh", cache_dir=cache)
+view = codevis.visualize(job, theme="dark", cache="reuse", cache_dir=cache)
+if view.trace_result:
+    print(view.trace_result.cached, view.trace_result.diagnostics)
+```
+
+- `off` skips lookup and storage. Both active modes require a directory.
+- `reuse` looks up a match. `refresh` always runs the guest. Either mode
+  saves an eligible fresh result. A failed refresh leaves an earlier
+  entry intact. A drawing failure still allows a successful capture
+  to be reused.
+- The preview matches the submitted bytes, paths, entry point, arguments,
+  input, limits, working directory, launch environment and builds of the
+  JDK, engine and adapter. Keep those installations stable during use.
+  Use a full JDK with an identifiable launcher, release file and modules.
+  A different renderer, theme, width or export format can use the same
+  trace. The original execution provenance stays with it.
+- Choose a trusted private directory. The `codevis-v1` subdirectory
+  contains the original trace and export data, which can include code,
+  arguments, input and captured output. Cache errors appear in diagnostics.
+  Keep deliberate saves outside this subdirectory.
+
+### Supplied tracers
+
+A plain callable always runs fresh. To support caching, implement
+`cache_identity(job)` and return a `codevis.CacheIdentity` with exact
+tracer and adapter build IDs and a digest of all tracked inputs and
+settings. Include dependency contents, resolution order, runtime and
+effective environment. Return `None` if any of these are unknown.
+
+On execution, set `TraceResult.cache_identity` from what the tracer
+actually consumed. Matching file hashes before and after compilation
+cannot rule out a temporary change. Withhold the identity if the
+consumed bytes are uncertain or a worker failed. For a deterministic
+label fallback, include the notice in `diagnostics` so it survives a
+hit. The preview conservatively skips publication on engine diagnostics.
+Only a successful complete capture with matching evidence can be stored.
+See [the reuse decision](adr/0003-execution-and-trace-reuse.md).
+
 ## Draw a step and keep the trace
 
 Use `codevis visualize Main.java -o main.svg -- hello` for a single
-image. Each invocation runs the program. To draw several views of one
-run, save the trace first and pass that file to `render` each time.
+image. To draw several views of one run, save the trace first and pass
+that file to `render` each time.
 
 ```sh
 codevis trace Main.java -o run.json -- hello
@@ -281,7 +356,8 @@ no capture leaves nothing to recover.
   budget, so very small output limits can stop a run before guest code.
   The preview accepts only finite overrides. Repeat small limits and
   independent heap controls with the replacement.
-- This adapter supports fresh runs only. Verify shared session cancellation,
-  worker cleanup, reuse and edited Java exports in their dedicated checks.
+- Repeat the three-session execution count and dependency swap with
+  the replacement tracer. Verify discovery against consumed bytes.
+  Check shared session cancellation, worker cleanup and edited Java exports.
   Keep the migration adapter, original engine and private evidence outside
   the clean-room handoff.

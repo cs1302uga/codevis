@@ -97,14 +97,28 @@ def _parser() -> argparse.ArgumentParser:
     for command in (trace, visual, locations):
         command.add_argument("files", nargs="+", type=pathlib.Path)
         command.add_argument("--main-class")
-        command.add_argument(
-            "--source-root", type=pathlib.Path, action="append"
+        roots = command.add_mutually_exclusive_group()
+        roots.add_argument(
+            "--no-source-discovery",
+            action="store_true",
+            help="Compile only the named files. Required for preview reuse.",
         )
+        roots.add_argument("--source-root", type=pathlib.Path, action="append")
     for command in (trace, visual):
         command.add_argument(
             "--stdin", metavar="FILE", help="Use - to read stdin."
         )
-        command.add_argument("--cache", choices=("off",), default="off")
+        command.add_argument(
+            "--cache",
+            choices=("off", "reuse", "refresh"),
+            default="off",
+            help="Run fresh (default), reuse a match or refresh the cache.",
+        )
+        command.add_argument(
+            "--cache-dir",
+            type=pathlib.Path,
+            help="Private directory for reuse or refresh.",
+        )
     trace.add_argument(
         "--format", choices=("codevis", "modern"), default="codevis"
     )
@@ -370,7 +384,7 @@ def _image_format(args: argparse.Namespace, target: pathlib.Path | None) -> str:
 def _draw(
     args: argparse.Namespace, trace: core.Trace, target: pathlib.Path | None
 ) -> int:
-    """Draws and delivers one image, recovering a fresh capture on failure.
+    """Draws one image and recovers the visualization trace on failure.
 
     Args:
         args: Validated display settings and image format.
@@ -461,7 +475,11 @@ def _execute(args: argparse.Namespace, guest: list[str]) -> int:
             if args.stdin == "-"
             else pathlib.Path(args.stdin).read_bytes()
         ).decode()
-    roots = args.source_root or _preview.neighbor_roots(tuple(args.files))
+    roots = (
+        ()
+        if args.no_source_discovery
+        else (args.source_root or _preview.neighbor_roots(tuple(args.files)))
+    )
     options = codevis.TraceOptions(
         source_roots=roots,
         **{
@@ -479,8 +497,9 @@ def _execute(args: argparse.Namespace, guest: list[str]) -> int:
     )
     if args.command == "breakpoints":
         return _report(args, target, codevis.breakpoints(job))
-    result = codevis.trace(job)
-    print("codevis: fresh request (cache off)", file=sys.stderr)
+    result = codevis.trace(job, cache=args.cache, cache_dir=args.cache_dir)
+    action = "cache hit" if result.cached else "fresh request"
+    print(f"codevis: {action} (cache {args.cache})", file=sys.stderr)
     for message in result.diagnostics:
         print(message, file=sys.stderr)
     if result.failure:
@@ -531,6 +550,12 @@ def main() -> int:
         return 0
     if args.command not in ("trace", "visualize") and split < len(argv):
         parser.error("Only trace and visualize accept guest arguments")
+    if (
+        args.command in ("trace", "visualize")
+        and args.cache != "off"
+        and args.cache_dir is None
+    ):
+        parser.error("Use --cache-dir with reuse or refresh")
     try:
         return _execute(args, argv[split + 1 :])
     except (OSError, ValueError, IndexError) as exc:

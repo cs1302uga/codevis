@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable
 from typing import Any, Literal
 
 import codevis_core as core
@@ -189,6 +190,8 @@ def _adapt(
         isinstance(d, str) for d in diagnostics
     ):
         raise ValueError("Invalid preview diagnostics")
+    if result.get("classPathError"):
+        diagnostics = [*diagnostics, f"Class path: {result['classPathError']}"]
     reason = result["stopReason"]
     if not reason and (
         result["status"] != "completed" or not result["complete"]
@@ -306,11 +309,161 @@ def run(job: _jobs.Job) -> _jobs.TraceResult:
         ValueError: The engine or the source request is misconfigured.
         KeyboardInterrupt: The caller interrupted execution.
     """
+    _, execute = prepare(job, identify=False)
+    return execute()
+
+
+def _fingerprint(paths: list[pathlib.Path]) -> str:
+    """Identifies installed build files by content, including their order.
+
+    Args:
+        paths: Files belonging to a trusted installation.
+
+    Returns:
+        A composite SHA-256 fingerprint.
+
+    Raises:
+        OSError: An installation file cannot be read.
+    """
+    digest = hashlib.sha256()
+    for path in paths:
+        with path.open("rb") as stream:
+            digest.update(hashlib.file_digest(stream, "sha256").digest())
+    return digest.hexdigest()
+
+
+def prepare(
+    job: _jobs.Job, *, identify: bool = True
+) -> tuple[_jobs.CacheIdentity | None, Callable[[], _jobs.TraceResult]]:
+    """Binds lookup and execution to the same in-memory source bundle.
+
+    Args:
+        job: One validated tracing request.
+        identify: Check the toolchain for explicit reuse or refresh.
+
+    Returns:
+        Optional build and input evidence and a single-use execution.
+
+    Raises:
+        OSError: An input or engine is unavailable.
+        ValueError: The engine or source configuration is invalid.
+    """
     source, _ = _source(job)
-    options = job.options
-    java, jar, roots, env, notice = _engine(options)
+    engine = _engine(job.options)
+    java, jar, roots, env, _ = engine
     with jar.open("rb") as file:
+        initial = os.fstat(file.fileno())
         digest = hashlib.file_digest(file, "sha256").hexdigest()
+    identity = None
+    # Discovered sources can be absent from the engine's source inventory.
+    if identify and not roots:
+        try:
+            launcher = pathlib.Path(java).resolve(strict=True)
+            home = launcher.parent.parent
+            runtime = [
+                home / "release",
+                launcher,
+                launcher.with_name("javac" + launcher.suffix),
+                home / "lib/modules",
+            ]
+            adapter = [
+                pathlib.Path(__file__),
+                *sorted(pathlib.Path(core.__file__).parent.glob("*.py")),
+            ]
+            builds = [jar, *runtime, *adapter]
+            before = _stamps(builds)
+            inputs = [
+                str(jar.resolve()),
+                str(launcher),
+                _fingerprint(runtime),
+                [str(p.resolve()) for p in job.files],
+                hashlib.sha256(source).hexdigest(),
+                env,
+            ]
+            identity = _jobs.CacheIdentity(
+                digest,
+                _fingerprint(adapter),
+                hashlib.sha256(
+                    json.dumps(inputs, sort_keys=True).encode()
+                ).hexdigest(),
+            )
+            if before[0] != _stamp(initial) or _stamps(builds) != before:
+                identity = None
+        except OSError:
+            identity = None
+
+    def execute() -> _jobs.TraceResult:
+        """Runs the prepared bytes and checks for changes to installed builds.
+
+        Returns:
+            The fresh result with reuse evidence only for a stable toolchain.
+        """
+        result = _launch(job, source, engine, digest)
+        if (
+            identity is not None
+            and not result.failure
+            and not result.diagnostics
+        ):
+            try:
+                if _stamps(builds) == before:
+                    return dataclasses.replace(result, cache_identity=identity)
+            except OSError:
+                pass
+        return result
+
+    return identity, execute
+
+
+def _stamp(info: os.stat_result) -> tuple[int, int, int, int]:
+    """Identifies an installed artifact across build checks.
+
+    Args:
+        info: Metadata from an open file or its path.
+
+    Returns:
+        Device, file identity and change timestamps.
+    """
+    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns
+
+
+def _stamps(paths: list[pathlib.Path]) -> list[tuple[int, int, int, int]]:
+    """Checks installed tools for replacement during a run.
+
+    Args:
+        paths: Build artifacts, excluding submitted source bytes.
+
+    Returns:
+        Device, file identity and change timestamps in input order.
+
+    Raises:
+        OSError: An artifact is no longer available.
+    """
+    return [_stamp(path.stat()) for path in paths]
+
+
+def _launch(
+    job: _jobs.Job,
+    source: bytes,
+    engine: tuple[str, pathlib.Path, list[str], dict[str, str], str],
+    digest: str,
+) -> _jobs.TraceResult:
+    """Executes a prepared request without rereading submitted files.
+
+    Args:
+        job: Execution settings, input and arguments.
+        source: Exact UTF-8 bundle to submit.
+        engine: Resolved launcher, JAR, roots, environment and notice.
+        digest: Preview JAR SHA-256.
+
+    Returns:
+        Validated result or a diagnostic for a failed attempt.
+
+    Raises:
+        ValueError: The engine could not start.
+        OSError: A process or temporary file was unavailable.
+    """
+    options = job.options
+    java, jar, roots, env, notice = engine
     budgets = [
         f"--{key.replace('_', '-')}={getattr(options, key)}" for key in LIMITS
     ]

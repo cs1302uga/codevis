@@ -123,6 +123,62 @@ class PreviewTest(unittest.TestCase):
             output.flush()
             return status, buf.getvalue(), error.getvalue()
 
+    def test_preview_reuse(self) -> None:
+        """Reuses the submitted bundle across CLI formats and Python calls."""
+        home = self.root / "jdk"
+        (home / "bin").mkdir(parents=True)
+        (home / "lib").mkdir()
+        for name in ("release", "bin/java", "bin/javac", "lib/modules"):
+            (home / name).write_text(name, encoding="utf-8")
+        self.enterContext(
+            mock.patch("shutil.which", return_value=str(home / "bin/java"))
+        )
+        self.response["diagnostics"] = []
+        cache = self.root / "private data"
+        args = ("Main.java", "--cache", "reuse", "--cache-dir", str(cache))
+        status, _, _ = self._cli("Main.java", "--cache", "reuse")
+        self.assertEqual(status, 2)
+        self.launch.assert_not_called()
+        closed = (*args, "--no-source-discovery")
+        status, data, err = self._cli(*closed)
+        self.assertEqual(status, 0)
+        self.assertIn("fresh request", err)
+        self.assertEqual(native.loads(data).output("stdout"), "A")
+        status, data, err = self._cli(*closed, "--format", "modern")
+        self.assertEqual(status, 0)
+        self.assertIn("cache hit", err)
+        self.assertEqual(json.loads(data), self.response["trace"])
+        visual = codevis.visualize_file(
+            "Main.java", cache="reuse", cache_dir=cache
+        )
+        assert visual.trace_result
+        self.assertTrue(visual.trace_result.cached)
+        self.assertIsNotNone(visual.image)
+        self.launch.assert_called_once()
+        for path in (
+            self.file,
+            home / "lib/modules",
+            self.root / "preview.jar",
+        ):
+            path.write_bytes(path.read_bytes() + b" ")
+            self.assertFalse(
+                codevis.trace_file(
+                    "Main.java", cache="reuse", cache_dir=cache
+                ).cached
+            )
+        for _ in range(2):
+            status, _, err = self._cli(*args)
+            self.assertEqual(status, 0)
+            self.assertIn("source discovery", err)
+        self.assertEqual(self.launch.call_count, 6)
+        self.response["classPathError"] = "worker unavailable"
+        for _ in range(2):
+            status, _, err = self._cli(*closed, "--", "new request")
+            self.assertEqual(status, 0)
+            self.assertIn("worker unavailable", err)
+            self.assertIn("Cache write skipped", err)
+        self.assertEqual(self.launch.call_count, 8)
+
     def test_text_file_and_job(self) -> None:
         """Never reads a filename as source and freezes caller-owned lists."""
         codevis.trace("Main.java")

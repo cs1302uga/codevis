@@ -1,10 +1,10 @@
-"""Build immutable requests and run one program with a fresh preview tracer."""
+"""Build immutable requests and trace one program with optional reuse."""
 
 import dataclasses
 import os
 import pathlib
 from collections.abc import Callable, Sequence
-from typing import Protocol
+from typing import Literal, Protocol
 
 import codevis_core as core
 
@@ -191,6 +191,30 @@ class Job:
         )
 
 
+type CacheMode = Literal["off", "reuse", "refresh"]
+
+
+@dataclasses.dataclass(frozen=True)
+class CacheIdentity:
+    """Identifies a tracer's effective inputs before and after execution.
+
+    A supplied tracer can implement cache_identity(job) for lookup. Return
+    the matching identity on the result only when the consumed bytes are
+    known and any label fallback is deterministic. Include its notice in
+    diagnostics. Omit the identity for transient worker failures.
+
+    Attributes:
+        tracer_build: Exact producer build, independent of release version.
+        adapter_build: Exact build interpreting the returned observations.
+        inputs: Fingerprint covering all source and dependency bytes, search
+            order, runtime build, environment and tracer-specific settings.
+    """
+
+    tracer_build: str
+    adapter_build: str
+    inputs: str
+
+
 @dataclasses.dataclass(frozen=True)
 class TraceResult:
     """Outcome of one request, independent of subsequent file delivery.
@@ -200,12 +224,16 @@ class TraceResult:
         diagnostics: Request messages, separate from captured guest streams.
         failure: Engine stop reason or adapter failure, absent on success.
         cached: Whether a previous execution supplied this result.
+        cache_identity: Verified execution inputs for eligible reuse, if known.
     """
 
     trace: core.Trace | None
     diagnostics: tuple[str, ...] = ()
     failure: str | None = None
     cached: bool = False
+    cache_identity: CacheIdentity | None = dataclasses.field(
+        default=None, kw_only=True
+    )
     _modern: bytes | None = dataclasses.field(default=None, repr=False)
 
 
@@ -253,8 +281,10 @@ def trace(
     args: Sequence[str] | None = None,
     options: TraceOptions | None = None,
     tracer: Tracer | None = None,
+    cache: CacheMode = "off",
+    cache_dir: PathInput | None = None,
 ) -> TraceResult:
-    """Runs trusted Java text or a prepared job once, without caching.
+    """Traces trusted Java text or a job, executing by default.
 
     Args:
         source: Literal source text or one job with its own inputs.
@@ -262,7 +292,9 @@ def trace(
         args: Guest arguments for text only. Defaults to none.
         options: Roots and limits for text only. Defaults to finite budgets.
         tracer: Caller-owned synchronous job callable. By default the
-            preview adapter launches a fresh process and closes it on return.
+            preview adapter closes its process after execution.
+        cache: Execute fresh by default, reuse a match or refresh it.
+        cache_dir: Private storage location required for reuse and refresh.
 
     Returns:
         Diagnostics and any trace, even on guest, limit or compiler failure.
@@ -274,6 +306,10 @@ def trace(
         KeyboardInterrupt: Interrupted while tracing, after cleanup.
     """
     job = _as_job(source, stdin, args, options)
+    if cache != "off":
+        from codevis import _cache
+
+        return _cache.run(job, tracer, cache, cache_dir)
     if tracer is None:
         from codevis import _preview
 
@@ -288,15 +324,19 @@ def trace_file(
     args: Sequence[str] = (),
     options: TraceOptions = TraceOptions(),
     tracer: Tracer | None = None,
+    cache: CacheMode = "off",
+    cache_dir: PathInput | None = None,
 ) -> TraceResult:
-    """Runs a named trusted Java file once, with no implicit source roots.
+    """Traces a named trusted Java file with no implicit source roots.
 
     Args:
         path: Source path, read only by the selected tracer.
         stdin: Guest input text.
         args: Guest arguments.
         options: Search roots and execution budgets.
-        tracer: Caller-owned job callable or the fresh preview adapter.
+        tracer: Caller-owned job callable or the preview adapter.
+        cache: Execute fresh by default, reuse a match or refresh it.
+        cache_dir: Private storage location required for reuse and refresh.
 
     Returns:
         Diagnostics and any complete or partial trace.
@@ -310,6 +350,8 @@ def trace_file(
     return trace(
         Job.from_file(path, stdin=stdin, args=args, options=options),
         tracer=tracer,
+        cache=cache,
+        cache_dir=cache_dir,
     )
 
 

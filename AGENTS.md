@@ -20,7 +20,10 @@ engine for breakpoint discovery and tracing. Start with the
   Listing and saved-trace rendering must work without Java. Breakpoint
   discovery must never run a guest. Keep a visualization's trace available
   after a drawing failure. Keep preview code, the external JAR and its
-  output outside the tracer handoff.
+  output outside the tracer handoff. The root package owns the
+  [execution cache](docs/preview.md#reuse-a-previous-execution).
+  Match verified inputs and builds, keep the cache off by default and
+  run guests outside the storage lock.
   The libraries under `packages/` are
   `core`, `renderer-memory-map` and `tracer-java`. Only isolated implementers
   may add tracer implementation. Keep one root `uv.lock`.
