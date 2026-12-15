@@ -153,7 +153,8 @@ type Slot = (
     | tuple[Literal["omitted"], str | None]
     | tuple[Literal["unavailable"]]
 )
-type Fields = Mapping[str, Slot]
+type Binding = Slot | tuple[Literal["declared"], str, bool | None, Slot]
+type Fields = Mapping[str, Binding]
 type State = (
     tuple[Literal["fields"], str, Fields]
     | tuple[Literal["array"], str, tuple[Slot, ...]]
@@ -312,16 +313,30 @@ def _value(slot: Slot) -> core.Value:
             raise ValueError("Invalid Java slot")
 
 
-def _fields(fields: Fields) -> Mapping[str, core.Value]:
+def _fields(
+    fields: Fields,
+) -> tuple[dict[str, core.Value], dict[str, Declaration]]:
     """Copies a set of bindings in producer order.
 
     Args:
         fields: A frame, class or object's named slots.
 
     Returns:
-        Core values indexed by the original names.
+        Values and any reported declarations indexed by binding name.
+
+    Raises:
+        ValueError: A declaration or its value is malformed.
     """
-    return {name: _value(slot) for name, slot in fields.items()}
+    values = {}
+    declarations = {}
+    for name, binding in fields.items():
+        match binding:
+            case ("declared", type_name, final, slot):
+                declarations[name] = Declaration(type_name, final)
+                values[name] = _value(slot)
+            case _:
+                values[name] = _value(binding)
+    return values, declarations
 
 
 def _state(state: State) -> core.ObjectState:
@@ -338,7 +353,8 @@ def _state(state: State) -> core.ObjectState:
     """
     match state:
         case ("fields", name, fields):
-            return core.ObjectState(name, _fields(fields))
+            values, declarations = _fields(fields)
+            return core.ObjectState(name, values, declarations=declarations)
         case ("array", name, elements):
             return core.ObjectState(name, tuple(map(_value, elements)))
         case ("omitted", name, reason):
@@ -347,6 +363,25 @@ def _state(state: State) -> core.ObjectState:
             return core.ObjectState(name, core.Unavailable())
         case _:
             raise ValueError("Invalid Java object state")
+
+
+def _frame(record: Call) -> core.Frame:
+    """Adapts the local bindings of a single invocation.
+
+    Args:
+        record: Call identity, method, locals and source location.
+
+    Returns:
+        A frame retaining the reported local declarations.
+
+    Raises:
+        ValueError: A declaration contradicts its value or the call is invalid.
+    """
+    call, method, bindings, file, line = record
+    values, declarations = _fields(bindings)
+    return core.Frame(
+        call, method, values, file, line, declarations=declarations
+    )
 
 
 def _steps(source: Capture) -> tuple[core.Snapshot, ...]:
@@ -371,25 +406,21 @@ def _steps(source: Capture) -> tuple[core.Snapshot, ...]:
         }
         previous = objects
         threads = tuple(
-            core.Thread(
-                thread,
-                tuple(
-                    core.Frame(call, method, _fields(local), file, line)
-                    for call, method, local, file, line in stack
-                ),
-            )
+            core.Thread(thread, tuple(map(_frame, stack)))
             for thread, stack in step.threads
         )
+        statics, declarations = _fields(step.statics)
         kind, position, unit = step.input
         stdout, stderr = step.visible_chunks
         result.append(
             core.Snapshot(
                 threads,
                 converted,
-                _fields(step.statics),
+                statics,
                 capture.InputCursor(kind, position, unit),
                 stdout,
                 stderr,
+                declarations=declarations,
             )
         )
     return tuple(result)

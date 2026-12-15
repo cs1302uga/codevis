@@ -141,6 +141,129 @@ class JavaAdapterTest(unittest.TestCase):
                 snapshot.resolve(contents["other"]).contents, core.Unavailable()
             )
 
+    def test_declarations_belong_to_bindings(self) -> None:
+        """Keeps distinct declarations on aliases through native reload."""
+        edge = ("ref", "items")
+        bindings = {
+            "view": ("declared", "Object", True, edge),
+            "holder": ("ref", "box"),
+            "array": ("declared", "int[]", False, edge),
+        }
+        fields = {"data": ("declared", "int[]", None, edge)}
+        objects = examples.Heap(
+            box=("fields", "Box", fields),
+            items=("array", "int[]", (("primitive", "int", 7),)),
+        )
+        statics = {"Main.items": ("declared", "Object", False, edge)}
+        call = ("0", "main", bindings, "Main.java", 4)
+        step = examples.Step(objects, statics, (("thread", (call,)),))
+        for producer in examples.PRODUCERS:
+            result = producer(
+                examples.Recording((step,)), (), None, ("success", None)
+            )
+            trace = java.adapt(result).trace
+            assert trace is not None
+            for saved in (trace, native.loads(native.dumps(trace))):
+                snapshot = saved.snapshot(1)
+                frame = snapshot.threads[0].frames[0]
+                self.assertEqual(
+                    tuple(frame.locals), ("view", "holder", "array")
+                )
+                self.assertEqual(
+                    frame.declarations,
+                    {
+                        "view": java.Declaration("Object", True),
+                        "array": java.Declaration("int[]", False),
+                    },
+                )
+                self.assertEqual(
+                    snapshot.declarations,
+                    {"Main.items": java.Declaration("Object", False)},
+                )
+                box = snapshot.resolve(frame.locals["holder"])
+                self.assertEqual(
+                    box.declarations, {"data": java.Declaration("int[]")}
+                )
+                assert isinstance(box.contents, Mapping)
+                for alias in (
+                    frame.locals["array"],
+                    box.contents["data"],
+                    snapshot.statics["Main.items"],
+                ):
+                    self.assertTrue(
+                        snapshot.aliases(frame.locals["view"], alias)
+                    )
+
+    def test_invalid_declarations(self) -> None:
+        """Rejects malformed, contradictory and misplaced declarations."""
+        value = ("primitive", "int", 7)
+        for binding, message in (
+            (("declared", " ", None, value), "declared Java type"),
+            (("declared", "int", 1, value), "boolean final flag"),
+            (("declared", "long", False, value), "Declared type disagrees"),
+            (
+                ("declared", "Box", None, ("null", "Other")),
+                "Declared type disagrees",
+            ),
+            (("declared", "int", None), "Invalid Java slot"),
+        ):
+            step = examples.Step(examples.Heap(), {"Main.x": binding})
+            result = examples.RecordResult(
+                examples.Recording((step,)), (), None, ("success", None)
+            )
+            with (
+                self.subTest(binding=binding),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                java.adapt(result)
+        element = ("declared", "int", True, value)
+        heap = examples.Heap(items=("array", "int[]", (element,)))
+        source = examples.Recording((examples.Step(heap, {}),))
+        with self.assertRaisesRegex(ValueError, "Invalid Java slot"):
+            java.adapt(
+                examples.TupleResult(source, (), None, ("success", None))
+            )
+
+    def test_invocation_ids(self) -> None:
+        """Distinguishes initialization, main and repeated helper calls."""
+        init = ("0", "<clinit>", {}, "Main.java", 2)
+        helper = ("1", "begin", {}, "Main.java", 3)
+        main = ("2", "main", {}, "Main.java", 5)
+        first = ("3", "again", {}, "Main.java", 8)
+        second = ("4", "again", {}, "Main.java", 8)
+        stacks = (
+            (init,),
+            (init, helper),
+            (init,),
+            (main,),
+            (main, first),
+            (main,),
+            (main, second),
+        )
+        steps = tuple(
+            examples.Step(examples.Heap(), {}, (("thread", stack),))
+            for stack in stacks
+        )
+        for producer in examples.PRODUCERS:
+            result = producer(
+                examples.Recording(steps), (), None, ("success", None)
+            )
+            trace = java.adapt(result).trace
+            assert trace is not None
+            saved = native.loads(native.dumps(trace))
+            for step, stack in zip(saved.steps, stacks, strict=True):
+                self.assertEqual(
+                    [(f.id, f.method) for f in step.threads[0].frames],
+                    [(call[0], call[1]) for call in stack],
+                )
+            reused = ("0", *main[1:])
+            collision = examples.Step(
+                examples.Heap(), {}, (("thread", (reused,)),)
+            )
+            broken = examples.Recording((steps[0], collision))
+            with self.assertRaisesRegex(ValueError, "Reused invocation ID"):
+                java.adapt(producer(broken, (), None, ("success", None)))
+
     def test_shared_state_then_mutation(self) -> None:
         """Keeps old snapshots stable even if producer storage changes."""
         fields = {"x": ("primitive", "int", 1)}

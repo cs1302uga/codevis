@@ -70,9 +70,19 @@ cannot decrease or exceed the retained streams.
 `threads` is a tuple of `(thread_id, calls)` pairs in observation order.
 Each call in the oldest-first tuple has the form
 `(invocation_id, method, locals, file, line)`. Locations use one-based
-lines and `None` for missing details. Keep invocation IDs distinct across
-recursive calls. Preserve the order of local names, qualified `statics`
-and object fields. Each maps names to slots.
+lines and `None` for missing details. Keep each invocation's ID for its
+entire lifetime. Assign a fresh ID to each new call, including recursive
+calls and calls made after an earlier invocation returns.
+
+The v5.0.1 tracer can give the class initializer (`<clinit>`) and `main`
+the same ID. New traces must give them distinct IDs in the typed result,
+modern JSON and Python Tutor output. Use the same identity for a call
+across those representations. Zero is valid and separate jobs may reuse
+numbers. This compatibility exception leaves existing imports unchanged.
+Core rejects a reused invocation ID within a job.
+
+Preserve the order of local names, qualified `statics` and object fields.
+Each name can map directly to a slot.
 
 | Slot | Meaning |
 | --- | --- |
@@ -85,6 +95,23 @@ and object fields. Each maps names to slots.
 
 Supply float and double bits as hexadecimal strings. Use integers for
 integral types, a boolean for `boolean` and one UTF-16 unit for `char`.
+
+When the declared type is known, wrap a named slot in
+`("declared", type_name, final, slot)`. For example, two locals can refer
+to the same array through different declared types.
+
+```python
+locals_at_step = {
+    "view": ("declared", "Object", True, ("ref", "42")),
+    "array": ("declared", "int[]", False, ("ref", "42")),
+}
+```
+
+Here `view` is final and `array` can be reassigned. Use `None` if the
+modifier went unreported. A bare slot leaves the declaration absent.
+Core keeps each declaration on its binding. It rejects a declared type
+that disagrees with a primitive or typed null. Use bare slots for array
+elements.
 
 `objects` maps IDs to `("fields", type_name, fields)`,
 `("array", type_name, elements)`, `("omitted", type_name, reason)`
