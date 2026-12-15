@@ -220,6 +220,7 @@ class MemoryMapTest(unittest.TestCase):
         *,
         step: int = 1,
         layout: Literal["desktop", "compact"] = "desktop",
+        width: int | None = None,
         allow_incomplete: bool = False,
     ) -> maps.MemoryMap:
         """Renders one eligible trace and diagnoses any rejection.
@@ -229,6 +230,7 @@ class MemoryMapTest(unittest.TestCase):
             theme: Palette for both exports.
             step: One-based frame number.
             layout: Requested arrangement of the two regions.
+            width: Available desktop width in CSS pixels.
             allow_incomplete: Whether to permit marked frames.
 
         Returns:
@@ -239,6 +241,7 @@ class MemoryMapTest(unittest.TestCase):
             theme=theme,
             step=step,
             layout=layout,
+            width=width,
             allow_incomplete=allow_incomplete,
         )
         self.assertEqual(result.status, "rendered", result.reason)
@@ -518,7 +521,7 @@ class MemoryMapTest(unittest.TestCase):
         """Shows sibling rows before the shared object and centers indices."""
         for layout in ("desktop", "compact"):
             root = ElementTree.fromstring(
-                self._image(nested_arrays(), layout=layout).svg
+                self._image(nested_arrays(), layout=layout, width=640).svg
             )
             labels = {
                 n.text: int(n.attrib["y"]) for n in root.findall("{*}text")
@@ -587,7 +590,7 @@ class MemoryMapTest(unittest.TestCase):
                 (core.Snapshot((core.Thread("t", (frame,)),), heap),),
                 completeness="complete",
             )
-            root = ElementTree.fromstring(self._image(trace).svg)
+            root = ElementTree.fromstring(self._image(trace, width=432).svg)
             routes = [
                 e.attrib["d"]
                 for e in root.findall("{*}path")
@@ -943,3 +946,20 @@ class MemoryMapTest(unittest.TestCase):
         legacy = maps.render(dataclasses.replace(trace, completeness="unknown"))
         self.assertEqual(legacy.status, "rendered")
         self.assertTrue(legacy.limitations)
+
+    def test_room_for_shared_widget(self) -> None:
+        """Wider columns let both rows share a nearby target and arrowhead."""
+        roots = [
+            ElementTree.fromstring(self._image(nested_arrays(), width=w).svg)
+            for w in (640, 928, 1216)
+        ]
+        narrow, wide, full = roots
+        self.assertEqual(wide.attrib["width"], full.attrib["width"])
+        self.assertLess(
+            int(wide.attrib["height"]), int(narrow.attrib["height"])
+        )
+        self.assertEqual(wide.findtext("{*}desc"), narrow.findtext("{*}desc"))
+        self.assertEqual(len(wide.findall("{*}path[@stroke='none']")), 7)
+        self.assertEqual(len(wide.findall("{*}circle")), 8)
+        labels = {n.text: int(n.attrib["x"]) for n in wide.findall("{*}text")}
+        self.assertGreater(labels["Widget@30"], labels["Widget[]@22"])

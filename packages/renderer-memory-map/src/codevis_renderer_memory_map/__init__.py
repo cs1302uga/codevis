@@ -104,6 +104,7 @@ def render(
     step: int = 1,
     theme: Literal["light", "dark"] = "light",
     layout: Literal["desktop", "compact"] = "desktop",
+    width: int | None = None,
     allow_incomplete: bool = False,
 ) -> RenderResult:
     """Draws a Java snapshot without starting a tracer or running guest code.
@@ -114,6 +115,9 @@ def render(
         theme: Light or dark palette.
         layout: Desktop places objects on the right. Compact puts them
             below the frames for narrow embeds.
+        width: Available desktop width in whole CSS pixels. None uses
+            1,216. Larger requests use the same ceiling. An indivisible
+            label or route can overflow. Compact ignores valid widths.
         allow_incomplete: Permit marked images of incomplete runs.
 
     Returns:
@@ -121,15 +125,20 @@ def render(
         no steps always skips. The input remains available to the caller.
 
     Raises:
-        ValueError: The file is invalid or the theme or layout is unknown.
+        ValueError: Invalid file, theme, layout or nonpositive width.
         OSError: The input file cannot be read.
-        TypeError: The permission flag is not a boolean.
+        TypeError: Invalid permission flag or noninteger width.
         IndexError: The step is outside a nonempty trace.
     """
     if theme not in ("light", "dark"):
         raise ValueError("Expected a light or dark theme")
     if layout not in ("desktop", "compact"):
         raise ValueError("Expected a desktop or compact layout")
+    if width is not None:
+        if isinstance(width, bool) or not isinstance(width, int):
+            raise TypeError("Expected a whole number of CSS pixels")
+        if width <= 0:
+            raise ValueError("Expected a positive width")
     if not isinstance(trace, core.Trace):
         trace = core.load(trace)
     snapshot = trace.snapshot(step) if trace.steps else None
@@ -157,7 +166,7 @@ def render(
             warning += " / " + ", ".join(reasons)
     try:
         drawing = (
-            _desktop.draw(trace, step, theme, warning)
+            _desktop.draw(trace, step, theme, warning, width)
             if layout == "desktop"
             else _diagram.draw_compact(
                 snapshot,
