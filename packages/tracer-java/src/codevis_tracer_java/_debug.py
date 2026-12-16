@@ -75,33 +75,35 @@ class Recording:
             event: Class preparation for a submitted binary.
         """
         vm = self._vm
-        cls = event.type_id
+        class_id = event.type_id
         source = self._program.classes[_frames.typename(str(event.payload))]
-        loader = vm.command(2, 2, _wire.integer(cls, vm.ref)).num(vm.obj)
+        loader = vm.command(
+            2, 2, _wire.integer(class_id, vm.type_id_bytes)
+        ).num(vm.object_id_bytes)
         if self._loader is None:
             self._loader = loader
-        if loader != self._loader or cls in self._frames.classes:
+        if loader != self._loader or class_id in self._frames.classes:
             return
-        self._frames.prepare(cls, source)
-        ref = _wire.integer(cls, vm.ref)
-        vm.watch(40, b"\x04" + ref)
+        self._frames.prepare(class_id, source)
+        encoded_type_id = _wire.integer(class_id, vm.type_id_bytes)
+        vm.watch(40, b"\x04" + encoded_type_id)
         if source is self._program.main:
-            vm.watch(41, b"\x04" + ref)
-        methods = vm.command(2, 5, ref)
-        ids = {}
+            vm.watch(41, b"\x04" + encoded_type_id)
+        methods = vm.command(2, 5, encoded_type_id)
+        method_id_by_key = {}
         for _ in range(methods.num(4)):
-            mid = methods.num(vm.method)
+            method_id = methods.num(vm.method_id_bytes)
             key = _frames.text(methods), _frames.text(methods)
             methods.take(4)
-            self._frames.methods[cls, mid] = key
-            ids[key] = mid
-        seen = set()
-        bound = set()
+            self._frames.methods[class_id, method_id] = key
+            method_id_by_key[key] = method_id
+        bound_lines = set()
+        bound_methods = set()
         for key, rows in source.methods.items():
             if not self._chrono and not self._selectors:
                 break
-            for line, off in rows:
-                if line in seen:
+            for line, offset in rows:
+                if line in bound_lines:
                     continue
                 if (
                     self._selectors
@@ -115,49 +117,53 @@ class Recording:
                     )
                 ):
                     continue
-                seen.add(line)
-                bound.add(key)
-                loc = (
+                bound_lines.add(line)
+                bound_methods.add(key)
+                location = (
                     b"\x01"
-                    + ref
-                    + _wire.integer(ids[key], vm.method)
-                    + _wire.integer(off, 8)
+                    + encoded_type_id
+                    + _wire.integer(method_id_by_key[key], vm.method_id_bytes)
+                    + _wire.integer(offset, 8)
                 )
-                vm.watch(2, b"\x07" + loc)
+                vm.watch(2, b"\x07" + location)
         # HotSpot can skip MethodExit for a trivial empty method. Bind its
         # return instruction privately when no user breakpoint covers it.
         entry = ("main", self._program.descriptor)
         if (
             source is self._program.main
             and entry in source.empty
-            and entry not in bound
+            and entry not in bound_methods
         ):
-            self._silent = cls, ids[entry]
+            self._silent = class_id, method_id_by_key[entry]
             vm.watch(
                 2,
                 b"\x07\x01"
-                + ref
-                + _wire.integer(ids[entry], vm.method)
+                + encoded_type_id
+                + _wire.integer(method_id_by_key[entry], vm.method_id_bytes)
                 + _wire.integer(0, 8),
             )
 
-    def _admit(self, tid: int) -> bool:
+    def _admit(self, thread_id: int) -> bool:
         """Checks ancestry of a new thread against the entry group.
 
         Args:
-            tid: New thread ID.
+            thread_id: New thread ID.
 
         Returns:
             Whether the group or an observed submitted frame qualifies it.
         """
-        if tid in self._threads:
+        if thread_id in self._threads:
             return True
         vm = self._vm
-        group = vm.command(11, 5, _wire.integer(tid, vm.obj)).num(vm.obj)
+        group = vm.command(
+            11, 5, _wire.integer(thread_id, vm.object_id_bytes)
+        ).num(vm.object_id_bytes)
         while group:
             if group == self._group:
                 return True
-            group = vm.command(12, 2, _wire.integer(group, vm.obj)).num(vm.obj)
+            group = vm.command(
+                12, 2, _wire.integer(group, vm.object_id_bytes)
+            ).num(vm.object_id_bytes)
         return False
 
     def _snapshot(self, event: _wire.Event) -> None:
@@ -167,11 +173,18 @@ class Recording:
             event: Suspended triggering event.
         """
         vm = self._vm
-        tid = event.thread
+        triggering_thread_id = event.thread
         if event.kind == 41 and self._selectors and not self._chrono:
-            if tid == self._entry_thread and self._opts["timeout_ms"] is None:
-                count = vm.command(11, 7, _wire.integer(tid, vm.obj)).num(4)
-                if len(self._frames.stack(tid, count)) == 1:
+            if (
+                triggering_thread_id == self._entry_thread
+                and self._opts["timeout_ms"] is None
+            ):
+                count = vm.command(
+                    11,
+                    7,
+                    _wire.integer(triggering_thread_id, vm.object_id_bytes),
+                ).num(4)
+                if len(self._frames.stack(triggering_thread_id, count)) == 1:
                     self._wait()
             return
         _frames.check(
@@ -186,28 +199,38 @@ class Recording:
         trigger = ()
         total = 0
         live = 0
-        for thread_id in self._threads if self._multi else (tid,):
-            arg = _wire.integer(thread_id, vm.obj)
-            is_terminated = thread_id == tid and event.kind == 7
+        for thread_id in (
+            self._threads if self._multi else (triggering_thread_id,)
+        ):
+            encoded_thread_id = _wire.integer(thread_id, vm.object_id_bytes)
+            is_terminated = (
+                thread_id == triggering_thread_id and event.kind == 7
+            )
             if self._multi:
                 state = (
                     "TERMINATED"
                     if is_terminated
-                    else _STATES.get(vm.command(11, 4, arg).num(4), "UNKNOWN")
+                    else _STATES.get(
+                        vm.command(11, 4, encoded_thread_id).num(4), "UNKNOWN"
+                    )
                 )
                 details[str(thread_id)] = (
-                    _frames.text(vm.command(11, 1, arg)),
+                    _frames.text(vm.command(11, 1, encoded_thread_id)),
                     state,
                 )
                 is_terminated = state == "TERMINATED"
                 live += int(not is_terminated)
                 _frames.check(self._opts, "max_threads", live, "thread_limit")
-            count = 0 if is_terminated else vm.command(11, 7, arg).num(4)
+            count = (
+                0
+                if is_terminated
+                else vm.command(11, 7, encoded_thread_id).num(4)
+            )
             total += count
             if self._multi:
                 _frames.check(self._opts, "max_frames", total, "frame_limit")
             calls = frames.calls(thread_id, frames.stack(thread_id, count))
-            if thread_id == tid:
+            if thread_id == triggering_thread_id:
                 trigger = calls
             threads.append((str(thread_id), calls))
         if not trigger and event.kind not in (6, 7):
@@ -216,7 +239,8 @@ class Recording:
             cause = (
                 "method_exit",
                 trigger[-1][0],
-                tid == self._entry_thread and len(trigger) == 1,
+                triggering_thread_id == self._entry_thread
+                and len(trigger) == 1,
             )
             if cause[2]:
                 self._wait()
@@ -236,7 +260,7 @@ class Recording:
             _model.UNKNOWN,
             self._visible(),
             cause,
-            str(tid) if self._multi else None,
+            str(triggering_thread_id) if self._multi else None,
             details if self._multi else None,
         )
         # Count internal data only. Output chunks are shared by prefix.
@@ -270,44 +294,51 @@ class Recording:
             event: Current notification.
         """
         vm = self._vm
-        tid = event.thread
+        thread_id = event.thread
         key = event.type_id, event.method
         if event.kind == 2 and key == self._silent:
             return
         if event.kind == 90:
             self.has_started = True
-            self._entry_thread = tid
-            self._threads[tid] = None
+            self._entry_thread = thread_id
+            self._threads[thread_id] = None
             if self._multi:
-                self._group = vm.command(11, 5, _wire.integer(tid, vm.obj)).num(
-                    vm.obj
-                )
+                self._group = vm.command(
+                    11, 5, _wire.integer(thread_id, vm.object_id_bytes)
+                ).num(vm.object_id_bytes)
                 vm.watch(6)
                 vm.watch(7)
             for name in self._program.classes:
                 vm.watch(8, b"\x05" + _wire.string(name))
-            vm.watch(4, b"\x08" + _wire.integer(0, vm.ref) + b"\x00\x01")
+            vm.watch(
+                4, b"\x08" + _wire.integer(0, vm.type_id_bytes) + b"\x00\x01"
+            )
             if self._opts["timeout_ms"] is None:
                 vm.watch(40, b"\x05" + _wire.string("java.lang.Runtime"))
         elif event.kind == 40 and event.type_id in self._frames.classes:
-            self._frames.enter(tid, key)
+            self._frames.enter(thread_id, key)
         elif event.kind == 40:
-            methods = vm.command(2, 5, _wire.integer(event.type_id, vm.ref))
+            methods = vm.command(
+                2, 5, _wire.integer(event.type_id, vm.type_id_bytes)
+            )
             for _ in range(methods.num(4)):
-                mid = methods.num(vm.method)
-                name, sig = _frames.text(methods), _frames.text(methods)
+                method_id = methods.num(vm.method_id_bytes)
+                name, signature = _frames.text(methods), _frames.text(methods)
                 methods.take(4)
-                if mid == event.method and (name, sig) == ("exit", "(I)V"):
+                if method_id == event.method and (name, signature) == (
+                    "exit",
+                    "(I)V",
+                ):
                     self._wait()
         elif event.kind == 8:
             self._prepare(event)
         elif event.kind in (6, 7):
-            if event.kind == 6 and self._admit(tid):
-                self._threads[tid] = None
-            if tid in self._threads:
+            if event.kind == 6 and self._admit(thread_id):
+                self._threads[thread_id] = None
+            if thread_id in self._threads:
                 self._snapshot(event)
                 if event.kind == 7:
-                    del self._threads[tid]
+                    del self._threads[thread_id]
         elif event.kind == 41:
             if self._frames.classes[
                 event.type_id
@@ -315,18 +346,18 @@ class Recording:
                 "main",
                 self._program.descriptor,
             ):
-                self._threads[tid] = None
+                self._threads[thread_id] = None
                 self._snapshot(event)
         else:
             if event.kind == 4:
                 self.exception = _frames.typename(
                     self._frames.reference_type(int(event.payload))[1]
                 )
-                if tid == self._entry_thread:
+                if thread_id == self._entry_thread:
                     self._wait()
                 if event.type_id not in self._frames.classes:
                     return
-            self._threads[tid] = None
+            self._threads[thread_id] = None
             self._snapshot(event)
 
     def run(self, vm: _wire.Connection) -> None:
