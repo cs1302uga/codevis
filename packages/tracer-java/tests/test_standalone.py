@@ -2,6 +2,7 @@
 
 import concurrent.futures
 import contextlib
+import copy
 import os
 import pathlib
 import struct
@@ -2685,6 +2686,155 @@ public class Mixed {
                 for s in capture.steps
             )
         )
+
+    def test_close_during_exit(self) -> None:
+        """Cancels a live guest after entry return and keeps later output."""
+        source = """public class AfterReturn extends Thread {
+    Thread owner = Thread.currentThread();
+    public void run() {
+        try {
+            owner.join();
+            System.out.println("held");
+            Thread.sleep(60000);
+        } catch (InterruptedException e) { throw new AssertionError(e); }
+    }
+    public static void main(String[] args) {
+        System.out.println("entry");
+        new AfterReturn().start();
+    }
+}
+"""
+        waiting = concurrent.futures.Future[_run.Guest]()
+        original_poll = _run.Guest.poll
+
+        def observe(guest: _run.Guest) -> None:
+            """Signals the caller when the worker has joined the entry thread.
+
+            Args:
+                guest: Guest whose output is being drained.
+
+            Raises:
+                _model.StopError: The session closed or a limit was reached.
+            """
+            original_poll(guest)
+            if "held" in "".join(guest.stdout.chunks):
+                waiting.set_result(guest)
+                self.assertTrue(guest.closed.wait(15))
+                original_poll(guest)
+
+        job = java.Job.from_text(
+            source, options=java.TraceOptions(timeout_ms=None)
+        )
+        with (
+            concurrent.futures.ThreadPoolExecutor(1) as pool,
+            java.Session() as session,
+            mock.patch.object(_run.Guest, "poll", observe),
+        ):
+            pending = pool.submit(session.trace, job)
+            guest = waiting.result(timeout=15)
+            self.assertIsNotNone(guest.recording.exit_due_seconds)
+            self.assertIsNone(guest.process.poll())
+            session.close()
+            self.assertIsNotNone(guest.process.returncode)
+            result = pending.result(timeout=15)
+
+        self.assertEqual(result.status, "cancelled")
+        self.assertEqual(result.reason, "cancelled")
+        self.assertEqual(result.guest_outcome, ("unknown", None))
+        self.assertIsNone(result.guest_exit_code)
+        capture = result.capture
+        assert capture is not None
+        self.assertEqual(capture.completeness, "incomplete")
+        self.assertEqual(capture.stop_reason, "cancelled")
+        (entry_return,) = capture.steps
+        entry_id = entry_return.threads[0][1][-1][0]
+        self.assertEqual(entry_return.cause, ("method_exit", entry_id, True))
+        chunks = capture.stdout[0]
+        visible_count = entry_return.visible_chunks[0]
+        self.assertEqual(
+            "".join(chunks[:visible_count]).splitlines(), ["entry"]
+        )
+        self.assertEqual("".join(chunks).splitlines(), ["entry", "held"])
+
+    def test_close_after_finalization(self) -> None:
+        """Waits for workspace cleanup without changing a finalized result."""
+        original_run = _run.Guest.run
+
+        def hold_result(
+            guest: _run.Guest,
+            work: pathlib.Path,
+            jdk_bin: pathlib.Path,
+            context: _model.Context,
+        ) -> _model.Result:
+            """Holds the real guest result until close waits for this job.
+
+            Args:
+                guest: Dedicated guest for the current job.
+                work: Temporary workspace owned by the session.
+                jdk_bin: Selected JDK bin directory.
+                context: Measurements for the submitted job.
+
+            Returns:
+                The original guest result before delivery.
+            """
+            result = original_run(guest, work, jdk_bin, context)
+            finalized.set_result((work, copy.deepcopy(result)))
+            self.assertTrue(allow_cleanup.wait(15))
+            return result
+
+        def release_cleanup(timeout: float | None = None) -> bool:
+            """Lets the tracing thread return while close waits for cleanup.
+
+            Args:
+                timeout: Requested condition wait in seconds, if bounded.
+
+            Returns:
+                Whether a tracing thread notified the condition.
+            """
+            allow_cleanup.set()
+            is_notified = original_wait(timeout if timeout is not None else 15)
+            self.assertTrue(is_notified)
+            return is_notified
+
+        def notify_after_cleanup() -> None:
+            """Checks the workspace before the caller can resume."""
+            try:
+                self.assertFalse(workspace.exists())
+            finally:
+                original_notify_all()
+
+        for argument, expected_status in (
+            ("", "completed"),
+            ("throw", "failed"),
+        ):
+            with (
+                self.subTest(argument=argument),
+                concurrent.futures.ThreadPoolExecutor(1) as pool,
+                java.Session() as session,
+                mock.patch.object(_run.Guest, "run", hold_result),
+            ):
+                finalized = concurrent.futures.Future[
+                    tuple[pathlib.Path, _model.Result]
+                ]()
+                allow_cleanup = threading.Event()
+                job = java.Job.from_text(_EXIT, args=(argument,))
+                pending = pool.submit(session.trace, job)
+                workspace, expected_result = finalized.result(timeout=15)
+                self.assertTrue(workspace.is_dir())
+                self.assertEqual(expected_result.status, expected_status)
+                original_wait = session._condition.wait
+                original_notify_all = session._condition.notify_all
+                with (
+                    mock.patch.object(
+                        session._condition, "wait", release_cleanup
+                    ),
+                    mock.patch.object(
+                        session._condition, "notify_all", notify_after_cleanup
+                    ),
+                ):
+                    session.close()
+                self.assertFalse(workspace.exists())
+                self.assertEqual(pending.result(timeout=15), expected_result)
 
     def test_cancel(self) -> None:
         """Closes a session with a running guest and one queued job."""
