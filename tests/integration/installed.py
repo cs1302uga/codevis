@@ -1,5 +1,6 @@
 """Probes one installed distribution from an isolated Python process."""
 
+import hashlib
 import importlib
 import importlib.metadata
 import importlib.util
@@ -25,19 +26,41 @@ class InstalledWheel(unittest.TestCase):
     """Checks imports, dependency boundaries and CLI ownership."""
 
     def test_project_metadata(self) -> None:
-        """Verifies the contact details and MIT license in each wheel."""
+        """Verifies project contacts, licenses and the bundled parser."""
         distribution = importlib.metadata.distribution(sys.argv[1])
         metadata = distribution.metadata
         contact = "Michael E. Cotterell <mepcotterell@gmail.com>"
         self.assertEqual(metadata["Author-email"], contact)
         self.assertEqual(metadata["Maintainer-email"], contact)
-        self.assertEqual(metadata["License-Expression"], "MIT")
-        self.assertEqual(metadata["License-File"], "LICENSE")
+        is_tracer = sys.argv[1] == _JAVA
+        self.assertEqual(
+            metadata["License-Expression"],
+            "MIT AND Apache-2.0" if is_tracer else "MIT",
+        )
+        self.assertCountEqual(
+            metadata.get_all("License-File") or (),
+            ["LICENSE", "LICENSE-APACHE"] if is_tracer else ["LICENSE"],
+        )
         license_path = pathlib.Path(__file__).resolve().parents[2] / "LICENSE"
         self.assertEqual(
             distribution.read_text("licenses/LICENSE"),
             license_path.read_text(encoding="utf-8"),
         )
+        if is_tracer:
+            license_file = (
+                license_path.parent / "packages/tracer-java/LICENSE-APACHE"
+            )
+            self.assertEqual(
+                distribution.read_text("licenses/LICENSE-APACHE"),
+                license_file.read_text(encoding="utf-8"),
+            )
+            parser = distribution.locate_file(
+                "codevis_tracer_java/javaparser-core-3.28.2.jar"
+            )
+            self.assertEqual(
+                hashlib.sha256(parser.read_bytes()).hexdigest(),
+                "b5499a3b1c40b16c0671fabe478c9aafeab38160c6fde74a6c13f42d86716ecd",
+            )
 
     def test_installation(self) -> None:
         """Checks only the expected libraries and root command are present."""

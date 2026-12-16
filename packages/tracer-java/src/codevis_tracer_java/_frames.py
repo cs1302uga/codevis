@@ -20,6 +20,7 @@ type Field = tuple[int, str, str, bool]
 type Pending = list[tuple[int, int, str]]
 type Method = tuple[int, int]
 type Frame = tuple[int, int, int, int]
+type Local = tuple[int, int, str, str, int, bool | None]
 
 
 def text(r: Reader) -> str:
@@ -99,7 +100,7 @@ class Frames:
         self._statics: dict[int, list[Field]] = {}
         self._instances: dict[int, list[Field]] = {}
         self._layouts: dict[int, list[Field]] = {}
-        self._variables: dict[Method, list[tuple[int, int, str, str, int]]] = {}
+        self._variables: dict[Method, list[Local]] = {}
         self._active: dict[int, list[tuple[Method, str]]] = {}
         self._next = 0
         self.objects: dict[str, tuple] = {}
@@ -323,9 +324,7 @@ class Frames:
                 pending.append((oid, class_id, actual))
         return ("ref", key)
 
-    def _table(
-        self, cls: int, mid: int
-    ) -> list[tuple[int, int, str, str, int]]:
+    def _table(self, cls: int, mid: int) -> list[Local]:
         """Caches local scopes per method, including empty synthetic methods.
 
         Args:
@@ -333,7 +332,7 @@ class Frames:
             mid: Method ID.
 
         Returns:
-            Scope intervals, names, descriptors and local slots.
+            Scope intervals, names, descriptors, slots and final modifiers.
 
         Raises:
             ProtocolError: Debugger error other than absent debug data.
@@ -354,7 +353,12 @@ class Frames:
                 for _ in range(r.num(4)):
                     start = r.num(8)
                     name, sig = text(r), text(r)
-                    rows.append((start, start + r.num(4), name, sig, r.num(4)))
+                    is_final = self.classes[cls].finality(
+                        self.methods[key], name, start
+                    )
+                    rows.append(
+                        (start, start + r.num(4), name, sig, r.num(4), is_final)
+                    )
             self._variables[key] = rows
         return self._variables[key]
 
@@ -379,8 +383,10 @@ class Frames:
             lines = source.methods[name, sig]
             line = next((n for n, at in reversed(lines) if at <= off), None)
             visible = [
-                (var, desc, slot)
-                for start, end, var, desc, slot in self._table(cls, mid)
+                (var, desc, slot, is_final)
+                for start, end, var, desc, slot, is_final in self._table(
+                    cls, mid
+                )
                 if start <= off < end
                 and not (
                     name == "main"
@@ -394,12 +400,24 @@ class Frames:
                 data = integer(thread, vm.obj) + integer(frame, vm.frame)
                 data += integer(len(visible)) + b"".join(
                     integer(slot) + desc[0].encode()
-                    for _, desc, slot in visible
+                    for _, desc, slot, _ in visible
                 )
                 r = vm.command(16, 1, data)
                 r.take(4)
-                for var, desc, _ in visible:
-                    bindings[var] = self._value(r, chr(r.num(1)), desc, pending)
+                for variable, descriptor, _, is_final in visible:
+                    observed = self._value(
+                        r, chr(r.num(1)), descriptor, pending
+                    )
+                    bindings[variable] = (
+                        observed
+                        if variable == "this"
+                        else (
+                            "declared",
+                            self._type_name(descriptor),
+                            is_final,
+                            observed,
+                        )
+                    )
             calls.append((cid, name, bindings, source.file, line))
         self._expand(pending)
         return tuple(calls)

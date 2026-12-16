@@ -50,6 +50,13 @@ preview JAR or other Codevis packages, then check the
 [typed adapter](docs/java-results.md) and both writers against independent
 expectations. Keep private evidence and student inputs out of Git.
 
+The standalone tracer includes the unmodified Maven Central artifact
+`com.github.javaparser:javaparser-core:3.28.2` under
+[Apache-2.0](packages/tracer-java/LICENSE-APACHE). Check its SHA-256
+against the approved pin both before loading it in the isolated worker
+and in the installed wheel test. Keep guest classes off the worker's
+class path. Tracing must work offline.
+
 With a full JDK selected, run the [live tracer tests](docs/standalone-java.md#verification)
 separately from the Java-free import checks. Record the JDK build alongside
 the results. Exercise both Temurin 21 and 25 for compatibility changes.

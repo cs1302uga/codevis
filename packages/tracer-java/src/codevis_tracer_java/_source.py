@@ -209,12 +209,58 @@ class ClassFile:
         file: Debug path relative to its package root.
         methods: Line and bytecode offset pairs by name and descriptor.
         empty: Methods whose only instruction is a void return.
+        modifiers: Source ranges and finality by method, name and parameter
+            flag, or None when analysis was unavailable.
+        is_plain: Source rules out final declarations without parsing.
     """
 
     name: str
     file: str
     methods: dict[tuple[str, str], list[tuple[int, int]]]
     empty: set[tuple[str, str]]
+    modifiers: (
+        dict[tuple[str, str, bool], list[tuple[int, int, bool]]] | None
+    ) = None
+    is_plain: bool = False
+
+    def finality(
+        self, method: tuple[str, str], name: str, start: int
+    ) -> bool | None:
+        """Matches a debugger scope to an unambiguous source declaration.
+
+        Args:
+            method: Method name and descriptor.
+            name: Local or parameter name.
+            start: First bytecode offset where the variable is live.
+
+        Returns:
+            The final modifier, or None when the evidence is inconclusive.
+        """
+        if self.is_plain:
+            return False
+        if self.modifiers is None:
+            return None
+        # Parameters are live on entry. A local becomes live just after
+        # its initializing store, often on the next statement's line.
+        position = max(0, start - 1)
+        line = next(
+            (
+                line
+                for line, offset in reversed(self.methods[method])
+                if offset <= position
+            ),
+            None,
+        )
+        if line is None:
+            return None
+        candidates = {
+            is_final
+            for first, last, is_final in self.modifiers.get(
+                (method[0], name, start == 0), ()
+            )
+            if first <= line <= last
+        }
+        return candidates.pop() if len(candidates) == 1 else None
 
 
 def read_class(path: Path, root: Path) -> ClassFile:

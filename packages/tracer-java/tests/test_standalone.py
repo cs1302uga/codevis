@@ -3,6 +3,7 @@
 import os
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -50,6 +51,20 @@ _EXIT = """public class Exit {
 }
 """
 _ALL = TraceOptions(all_breakpoints=True)
+_SCOPES = r"""public class Scopes {
+    public static void main(final String[] args) {
+        String text = "shared";
+        {
+            f\u0069nal Object view = text;
+            System.out.print(view);
+        }
+        {
+            /* final */ Object view = text;
+            System.out.print(view);
+        }
+    }
+}
+"""
 
 
 class Admission(unittest.TestCase):
@@ -201,8 +216,14 @@ class Live(unittest.TestCase):
         self.assertEqual([f[-1][4] for f in calls], [6, 3, 3, 7, 8, 8])
         self.assertEqual(len({f[0][0] for f in calls}), 1)
         self.assertNotEqual(calls[1][-1][0], calls[2][-1][0])
-        self.assertEqual(calls[2][-1][2]["value"], ("primitive", "int", 6))
-        self.assertEqual(calls[3][-1][2]["sum"], ("primitive", "int", 22))
+        self.assertEqual(
+            calls[2][-1][2]["value"],
+            ("declared", "int", False, ("primitive", "int", 6)),
+        )
+        self.assertEqual(
+            calls[3][-1][2]["sum"],
+            ("declared", "int", False, ("primitive", "int", 22)),
+        )
         self.assertEqual(
             c.steps[-1].cause, ("method_exit", calls[0][0][0], True)
         )
@@ -211,6 +232,130 @@ class Live(unittest.TestCase):
             [""] * 4 + ["22", "22"],
         )
         self.assertEqual(result.guest_exit_code, 0)
+
+    def test_local_declarations(self) -> None:
+        """Matches reused slots to their own declaration in each block."""
+        job = Job.from_text(_SCOPES, options=TraceOptions(breakpoints=(6, 10)))
+        with Session(SessionOptions(max_jvms=1)) as session:
+            single = session.trace(job)
+            (batch,) = session.trace_all([job])
+        for result in (single, batch):
+            self.assertEqual(result.status, "completed", result.diagnostics)
+            assert result.capture
+            first, second = result.capture.steps
+            for step in (first, second):
+                bindings = step.threads[0][1][-1][2]
+                self.assertEqual(
+                    bindings["args"][:3],
+                    ("declared", "java.lang.String[]", True),
+                )
+                text_reference = bindings["text"][3]
+                self.assertEqual(
+                    bindings["view"],
+                    (
+                        "declared",
+                        "java.lang.Object",
+                        step is first,
+                        text_reference,
+                    ),
+                )
+                self.assertEqual(
+                    step.objects[text_reference[1]],
+                    ("string", "java.lang.String", "shared"),
+                )
+
+    def test_ambiguous_local_declarations(self) -> None:
+        """Conflicting modifiers on a shared line cannot identify a slot."""
+        source = """public class Nearby {
+    public static void main(String[] args) {
+        String text = "hi";
+        { final Object v = text; echo(v); } { Object v = text; echo(v); }
+    }
+    static void echo(Object v) {
+        System.out.print(v);
+    }
+}
+"""
+        result = java.trace(
+            source,
+            options=TraceOptions(breakpoints=(7,), accumulate_breakpoints=True),
+        )
+        self.assertEqual(result.status, "completed", result.diagnostics)
+        assert result.capture
+        self.assertEqual(len(result.capture.steps), 2)
+        for step in result.capture.steps:
+            caller, callee = step.threads[0][1]
+            reference = caller[2]["text"][3]
+            self.assertEqual(
+                caller[2]["v"],
+                ("declared", "java.lang.Object", None, reference),
+            )
+            self.assertEqual(
+                callee[2]["v"],
+                ("declared", "java.lang.Object", False, reference),
+            )
+
+    def test_catch_parameters(self) -> None:
+        """Recognizes explicit final and implicitly final multi-catch."""
+        source = """public class Handled {
+    public static void main(String[] args) {
+        try {
+            throw new IllegalArgumentException();
+        } catch (final RuntimeException problem) {
+            System.out.print(problem);
+        }
+        try {
+            throw new IllegalArgumentException();
+        } catch (IllegalArgumentException | IllegalStateException problem) {
+            System.out.print(problem);
+        }
+    }
+}
+"""
+        result = java.trace(source, options=TraceOptions(breakpoints=(6, 11)))
+        self.assertEqual(result.status, "completed", result.diagnostics)
+        assert result.capture
+        self.assertEqual(len(result.capture.steps), 2)
+        for step in result.capture.steps:
+            bindings = step.threads[0][1][-1][2]
+            self.assertIs(bindings["problem"][2], True)
+
+    def test_local_declaration_timeout(self) -> None:
+        """A missing modifier leaves the declared type and alias intact."""
+        result = java.trace(
+            _SCOPES,
+            options=TraceOptions(breakpoints=(6,), analysis_timeout_ms=1),
+        )
+        self.assertEqual(result.status, "completed", result.diagnostics)
+        self.assertEqual(result.label_quality, "timeout")
+        self.assertTrue(result.diagnostics)
+        assert result.capture
+        self.assertEqual("".join(result.capture.stdout[0]), "sharedshared")
+        (step,) = result.capture.steps
+        bindings = step.threads[0][1][-1][2]
+        self.assertEqual(
+            bindings["view"],
+            ("declared", "java.lang.Object", None, bindings["text"][3]),
+        )
+
+    def test_missing_worker(self) -> None:
+        """Losing the parser leaves normal execution and type evidence."""
+        with mock.patch.object(sys, "executable", "missing-worker-python"):
+            result = java.trace(
+                _SCOPES,
+                options=TraceOptions(breakpoints=(6,), type_style="simple"),
+            )
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.guest_exit_code, 0)
+        self.assertEqual(result.label_quality, "unavailable")
+        self.assertTrue(result.diagnostics)
+        assert result.capture
+        (step,) = result.capture.steps
+        bindings = step.threads[0][1][-1][2]
+        self.assertEqual(
+            bindings["view"],
+            ("declared", "Object", None, bindings["text"][3]),
+        )
 
     def test_caught(self) -> None:
         """A caught throw ends a call even when its caller has no line hit."""
@@ -265,10 +410,10 @@ class Live(unittest.TestCase):
         assert result.capture
         initial, linked, changed = result.capture.steps
         bindings = initial.threads[0][1][-1][2]
-        first = bindings["first"]
-        twin = bindings["twin"]
+        first = bindings["first"][3]
+        twin = bindings["twin"][3]
         self.assertNotEqual(first, twin)
-        self.assertEqual(first, bindings["alias"])
+        self.assertEqual(first, bindings["alias"][3])
         self.assertEqual(
             initial.statics["Node.saved"],
             ("declared", "Node", False, ("null", "Node")),
@@ -346,7 +491,7 @@ class Parent {
         self.assertEqual(
             list(step.statics), ["sample.Child.last", "sample.Parent.first"]
         )
-        child_id = step.threads[0][1][-1][2]["child"][1]
+        child_id = step.threads[0][1][-1][2]["child"][3][1]
         kind, name, fields = step.objects[child_id]
         self.assertEqual((kind, name), ("fields", "Child"))
         self.assertEqual(list(fields), ["mark", "sample.Parent.mark", "shared"])
@@ -371,10 +516,10 @@ public class Gap {
         self.assertEqual(result.status, "completed", result.diagnostics)
         assert result.capture
         before, gap, after = result.capture.steps
-        node = before.threads[0][1][-1][2]["node"]
+        node = before.threads[0][1][-1][2]["node"][3]
         self.assertEqual(before.objects[node[1]], ("fields", "Gap", {}))
         self.assertNotIn(node[1], gap.objects)
-        self.assertEqual(after.threads[0][1][-1][2]["node"], node)
+        self.assertEqual(after.threads[0][1][-1][2]["node"][3], node)
         self.assertEqual(after.objects[node[1]], before.objects[node[1]])
 
     def test_initializer(self) -> None:
@@ -485,13 +630,13 @@ public class Gap {
         assert deep.capture
         (step,) = deep.capture.steps
         bindings = step.threads[0][1][-1][2]
-        ref = bindings["x"]
+        ref = bindings["x"][3]
         seen_ids = {ref[1]}
         for _ in range(1500):
             (ref,) = step.objects[ref[1]][2]
             seen_ids.add(ref[1])
         self.assertEqual(len(seen_ids), 1501)
-        self.assertEqual(ref, bindings["base"])
+        self.assertEqual(ref, bindings["base"][3])
         self.assertEqual(step.objects[ref[1]][2], (ref,))
 
     def test_nested(self) -> None:

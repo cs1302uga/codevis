@@ -29,6 +29,8 @@
           - "uv.lock"
           - "pyproject.toml"
           - "packages/*/pyproject.toml"
+          - "packages/tracer-java/LICENSE-APACHE"
+          - "packages/tracer-java/src/codevis_tracer_java/javaparser-core-*.jar"
           - "packages/core/tests/benchmark_java.py"
           - "tests/test_release.py"
           - "tests/test_workspace.py"
