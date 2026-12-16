@@ -656,6 +656,146 @@ final class Extra {}
                 session.trace_all(jobs)
             self.assertIsNotNone(worker._process.returncode)
 
+    def test_lambda_methods(self) -> None:
+        """Separates expression text from observed method reference fields."""
+        source = """import java.util.function.*;
+public class Actions {
+    public static void main(String[] args) {
+        String title = new String("piano");
+        IntSupplier bound = title::length;
+        IntSupplier count = () -> title.length();
+        Object copy = count;
+        ToIntFunction<String> length = String::length;
+        int bonus = 7;
+        IntUnaryOperator score = points -> points + bonus;
+        System.out.print(bound.getAsInt() + count.getAsInt());
+        System.out.print(score.applyAsInt(length.applyAsInt(title)));
+    }
+}
+"""
+        job = java.Job.from_text(
+            source,
+            options=java.TraceOptions(breakpoints=(11, 12), max_elements=10),
+        )
+        with java.Session(java.SessionOptions(max_jvms=2)) as session:
+            cold = session.trace(job)
+            (worker,) = session._idle_workers
+            (reused,) = session.trace_all([job])
+            self.assertEqual(worker.completed, 2)
+            # A frame, eight locals and one bound receiver cost ten.
+            limited = session.trace(
+                java.Job.from_text(
+                    source,
+                    options=java.TraceOptions(
+                        breakpoints=(5, 11), max_elements=9
+                    ),
+                )
+            )
+        self.assertEqual(limited.reason, "element_limit")
+        assert limited.capture
+        (retained,) = limited.capture.steps
+        self.assertEqual(retained.threads[0][1][-1][4], 5)
+        with (
+            java.Session() as session,
+            mock.patch.object(sys, "executable", "missing-worker-python"),
+        ):
+            fallback = session.trace(job)
+        for result in (cold, reused, fallback):
+            self.assertEqual(result.status, "completed", result.diagnostics)
+            self.assertEqual(
+                result.label_quality,
+                "unavailable" if result is fallback else "resolved",
+            )
+            assert result.capture
+            self.assertEqual("".join(result.capture.stdout[0]), "1012")
+            first, second = result.capture.steps
+            self.assertEqual(
+                [step.threads[0][1][-1][4] for step in (first, second)],
+                [11, 12],
+            )
+            locals_by_name = first.threads[0][1][-1][2]
+            self.assertEqual(locals_by_name, second.threads[0][1][-1][2])
+            self.assertEqual(first.objects, second.objects)
+            references = [
+                locals_by_name[name][3]
+                for name in ("title", "bound", "count", "length", "score")
+            ]
+            self.assertTrue(all(tag == "ref" for tag, _ in references))
+            self.assertEqual(len(set(references)), 5)
+            title, bound, count, length, score = references
+            self.assertEqual(locals_by_name["copy"][3], count)
+            self.assertEqual(
+                first.objects[title[1]], ("string", "java.lang.String", "piano")
+            )
+            self.assertEqual(first.objects[bound[1]][0], "fields")
+            self.assertEqual(
+                first.objects[bound[1]][2],
+                {"arg$1": ("declared", "java.lang.String", True, title)},
+            )
+            self.assertEqual(first.objects[length[1]][0], "fields")
+            self.assertEqual(first.objects[length[1]][2], {})
+            for reference, expected in (
+                (count, "int getAsInt() { return title.length(); }"),
+                (
+                    score,
+                    "int applyAsInt(int points) { return points + bonus; }",
+                ),
+            ):
+                record = first.objects[reference[1]]
+                if result is fallback:
+                    self.assertEqual(record, ("unavailable", "lambda"))
+                else:
+                    self.assertEqual(record[:2], ("lambda", "lambda"))
+                    self.assertEqual(" ".join(record[2].split()), expected)
+                    self.assertIsNone(record[3])
+
+    def test_lambda_ambiguity(self) -> None:
+        """Rejects a shared line and keeps a real lambda$ method's receiver."""
+        source = """import java.util.function.IntUnaryOperator;
+public class Choices {
+    static int sum(int... numbers) { return numbers[0]; }
+    int lambda$adjust(int n) { return n - 2; }
+    public static void main(String[] args) {
+        Choices owner = new Choices();
+        IntUnaryOperator first = Choices::sum, second = n -> n + 1;
+        IntUnaryOperator adjust = owner::lambda$adjust;
+        IntUnaryOperator last = n -> n * 3;
+        System.out.print(first.applyAsInt(8) + second.applyAsInt(2));
+        System.out.print(adjust.applyAsInt(8) + last.applyAsInt(2));
+    }
+}
+"""
+        result = java.trace(
+            source,
+            options=java.TraceOptions(breakpoints=(10,), type_style="simple"),
+        )
+        self.assertEqual(result.status, "completed", result.diagnostics)
+        self.assertEqual(result.label_quality, "resolved")
+        assert result.capture
+        self.assertEqual("".join(result.capture.stdout[0]), "1112")
+        (step,) = result.capture.steps
+        locals_by_name = step.threads[0][1][-1][2]
+        for name in ("first", "second"):
+            self.assertEqual(
+                step.objects[locals_by_name[name][3][1]],
+                ("unavailable", "lambda"),
+            )
+        receiver = locals_by_name["owner"][3]
+        self.assertEqual(
+            step.objects[locals_by_name["adjust"][3][1]],
+            (
+                "fields",
+                "IntUnaryOperatorλ",
+                {"arg$1": ("declared", "Choices", True, receiver)},
+            ),
+        )
+        method = step.objects[locals_by_name["last"][3][1]]
+        self.assertEqual(method[0], "lambda")
+        self.assertEqual(
+            " ".join(method[2].split()),
+            "int applyAsInt(int n) { return n * 3; }",
+        )
+
     def test_generic_declarations(self) -> None:
         """Signatures survive aliases, worker reuse and missing analysis."""
         source = """import java.util.*;

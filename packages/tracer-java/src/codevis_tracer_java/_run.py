@@ -290,7 +290,7 @@ def analyze_locals(
     acquire: Callable[[], contextlib.AbstractContextManager[DeclarationWorker]],
     checkpoint: Callable[[], None],
 ) -> str | None:
-    """Attaches source modifiers while the compiler's JVM slot is free.
+    """Attaches modifiers and expressions while the compiler slot is free.
 
     Args:
         submission: Frozen inputs and job settings.
@@ -316,7 +316,11 @@ def analyze_locals(
     for compiled in program.classes.values():
         path = compiled.source_path
         compiled.is_plain = path not in modifier_paths
-        if not compiled.is_plain or compiled.has_generic_locals:
+        if (
+            not compiled.is_plain
+            or compiled.has_generic_locals
+            or compiled.lambda_methods
+        ):
             sources[path] = submission.sources[path]
     if not sources:
         return None
@@ -332,18 +336,23 @@ def analyze_locals(
     except OSError, ValueError:
         return "unavailable"
     quality = "resolved"
-    for path, rows in declarations.items():
-        if rows is None:
+    for path, analysis in declarations.items():
+        if analysis is None:
             quality = "unsupported"
             continue
+        modifier_rows, expressions = analysis
+        expression_by_line = {
+            line: (names, body) for line, names, body in expressions
+        }
         modifiers_by_binding = {}
-        for method, name, is_parameter, first, last, is_final in rows:
+        for method, name, is_parameter, first, last, is_final in modifier_rows:
             modifiers_by_binding.setdefault(
                 (method, name, is_parameter), []
             ).append((first, last, is_final))
         for compiled in program.classes.values():
             if compiled.source_path == path:
                 compiled.modifiers = modifiers_by_binding
+                compiled.expression_by_line = expression_by_line
     return quality
 
 

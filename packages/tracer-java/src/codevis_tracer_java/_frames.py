@@ -1,11 +1,13 @@
 """Read submitted Java frames while every guest thread is suspended."""
 
 import itertools
+import re
 from typing import Any
 
 from codevis_tracer_java import _model, _source, _wire
 
 _ELEMENT_BYTES = 64
+_LAMBDA_MARKER = "$$Lambda.0x"
 _LINKED_MAP = "Ljava/util/LinkedHashMap;"
 _LINKED_SET = "Ljava/util/LinkedHashSet;"
 _ENTRY = "Ljava/util/LinkedHashMap$Entry;"
@@ -200,6 +202,12 @@ class Frames:
         self._options = options
         self.classes: dict[int, _source.ClassFile] = {}
         self.methods: dict[Method, tuple[str, str]] = {}
+        self._loader_id: int | None = None
+        self._can_read_pool: bool | None = None
+        self._host_by_name: dict[str, _source.ClassFile] = {}
+        self._functional_by_class: dict[
+            int, tuple[str, str | None, list[Field] | None]
+        ] = {}
         self._statics: dict[int, list[Field]] = {}
         self._instances: dict[int, list[Field]] = {}
         self._layouts: dict[int, list[Field]] = {}
@@ -285,6 +293,35 @@ class Frames:
                 frames.append((frame, class_id, method_id, offset))
         return frames[::-1]
 
+    def declared_methods(
+        self, type_id: int, *, is_public_only: bool = False
+    ) -> dict[int, tuple[str, str]]:
+        """Reads method names and signatures for one prepared type.
+
+        Args:
+            type_id: Runtime type ID.
+            is_public_only: Select public instance methods of a generated proxy.
+
+        Returns:
+            Name and descriptor pairs keyed by method ID.
+
+        Raises:
+            ProtocolError: The VM rejected the method query.
+        """
+        vm = self._vm
+        reply = vm.command(2, 5, _wire.integer(type_id, vm.type_id_bytes))
+        method_by_id = {}
+        for _ in range(reply.num(4)):
+            method_id = reply.num(vm.method_id_bytes)
+            name, descriptor = text(reply), text(reply)
+            flags = reply.num(4)
+            if is_public_only and (
+                not flags & 0x0001 or flags & 0x0008 or name.startswith("<")
+            ):
+                continue
+            method_by_id[method_id] = name, descriptor
+        return method_by_id
+
     def _declared_fields(
         self, class_id: int
     ) -> list[tuple[int, str, str, str, int]]:
@@ -309,13 +346,18 @@ class Frames:
             for _ in range(reply.num(4))
         ]
 
-    def prepare(self, class_id: int, source: _source.ClassFile) -> None:
+    def prepare(
+        self, class_id: int, source: _source.ClassFile, loader_id: int
+    ) -> None:
         """Records the submitted class and its fields in declaration order.
 
         Args:
             class_id: Prepared reference type in the submitted loader.
             source: Compiled class metadata.
+            loader_id: Loader shared by submitted classes.
         """
+        self._loader_id = loader_id
+        self._host_by_name[source.name] = source
         self.classes[class_id] = source
         self._statics[class_id] = []
         self._instances[class_id] = []
@@ -506,6 +548,7 @@ class Frames:
             elif (
                 actual.startswith("[")
                 or class_id in self.classes
+                or _LAMBDA_MARKER in actual
                 or (
                     self._options["inspection"] == "TRUSTED"
                     and (
@@ -996,6 +1039,94 @@ class Frames:
             tuple(itertools.batched(slots, 2, strict=True)),
         )
 
+    def _functional_layout(
+        self, class_id: int, host: _source.ClassFile
+    ) -> tuple[str, str | None, list[Field] | None]:
+        """Matches a hidden class to a submitted implementation or its fields.
+
+        Args:
+            class_id: Generated runtime class ID.
+            host: Submitted class named by the proxy.
+
+        Returns:
+            Display type, optional method text and observed field layout.
+            A missing layout leaves captures unreported.
+
+        Raises:
+            ProtocolError: A debugger metadata query failed.
+        """
+        vm = self._vm
+        request = _wire.integer(class_id, vm.type_id_bytes)
+        unknown = ("lambda", None, None)
+        loader_id = vm.command(2, 2, request).num(vm.object_id_bytes)
+        if loader_id != self._loader_id:
+            return unknown
+        if self._can_read_pool is None:
+            # canGetConstantPool is the twentieth CapabilitiesNew flag.
+            self._can_read_pool = bool(vm.command(1, 17).take(20)[19])
+        if not self._can_read_pool:
+            return unknown
+        pool_reply = vm.command(2, 18, request)
+        constant_count = pool_reply.num(4)
+        pool_size_bytes = pool_reply.num(4)
+        try:
+            _, _, targets = _source.constant_pool(
+                _source.Reader(pool_reply.take(pool_size_bytes)), constant_count
+            )
+        except ValueError, KeyError:
+            return unknown
+        # User methods can also have names starting with lambda$.
+        implementations = [
+            (method, descriptor)
+            for owner, method, descriptor in targets
+            if owner.replace("/", ".") == host.name
+            and (method, descriptor) in host.lambda_methods
+        ]
+        if implementations:
+            if len(implementations) != 1:
+                return unknown
+            (implementation,) = implementations
+            lines = {line for line, _ in host.methods[implementation]}
+            if len(lines) != 1:
+                return unknown
+            expression = host.expression_by_line.get(lines.pop())
+            if expression is None:
+                return unknown
+            names, body = expression
+            method_by_id = self.declared_methods(class_id, is_public_only=True)
+            if len(method_by_id) != 1:
+                return unknown
+            ((name, signature),) = method_by_id.values()
+            # Only primitive signatures give the complete source types here.
+            match = re.fullmatch(r"\(([ZBCSIJFD]*)\)([ZBCSIJFD])", signature)
+            # Captures precede the SAM parameters in the helper descriptor.
+            if (
+                not match
+                or len(names) != len(match[1])
+                or not implementation[1].endswith(signature[1:])
+            ):
+                return unknown
+            parameters = ", ".join(
+                f"{typename(tag)} {parameter}"
+                for tag, parameter in zip(match[1], names, strict=True)
+            )
+            header = f"{typename(match[2])} {name}({parameters})"
+            return "lambda", f"{header} {{\n    return {body};\n}}", None
+
+        interfaces = vm.command(2, 10, request)
+        if not interfaces.num(4):
+            return unknown
+        interface_id = interfaces.take(vm.type_id_bytes)
+        label = self._type_name(text(vm.command(2, 1, interface_id))) + "λ"
+        fields = [
+            (field_id, name, self._type_name(descriptor), bool(flags & 0x0010))
+            for field_id, name, descriptor, _, flags in self._declared_fields(
+                class_id
+            )
+            if not flags & 0x0008
+        ]
+        return label, None, fields
+
     def _expand(self, pending: Pending) -> None:
         """Follows object and array edges once per ID without recursion.
 
@@ -1021,6 +1152,27 @@ class Frames:
                     self._type_name(descriptor),
                     fields,
                 )
+                continue
+            if _LAMBDA_MARKER in descriptor and not descriptor.startswith("["):
+                owner = descriptor[1:].rsplit(_LAMBDA_MARKER, 1)[0]
+                host = self._host_by_name.get(owner.replace("/", "."))
+                if host is None:
+                    continue
+                if class_id not in self._functional_by_class:
+                    self._functional_by_class[class_id] = (
+                        self._functional_layout(class_id, host)
+                    )
+                label, method, layout = self._functional_by_class[class_id]
+                if method is not None:
+                    record = ("lambda", label, method, None)
+                elif layout is None:
+                    record = ("unavailable", label)
+                else:
+                    fields = self._bindings(
+                        object_id, layout, pending, is_static=False
+                    )
+                    record = ("fields", label, fields)
+                self.objects[str(object_id)] = record
                 continue
             if descriptor in (_LINKED_SET, _LINKED_MAP):
                 self.objects[str(object_id)] = self._collection(
