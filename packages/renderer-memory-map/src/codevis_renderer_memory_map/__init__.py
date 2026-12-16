@@ -4,7 +4,7 @@ import base64
 import dataclasses
 import pathlib
 from typing import Literal
-from xml.sax.saxutils import escape
+from xml.sax import saxutils
 
 import codevis_core as core
 import resvg_py
@@ -25,12 +25,14 @@ class MemoryMap:
     @property
     def svg(self) -> str:
         """Standalone SVG with the packaged font embedded for offline use."""
-        data = base64.b64encode(_diagram.FONT.read_bytes()).decode("ascii")
+        font_base64 = base64.b64encode(_diagram.FONT.read_bytes()).decode(
+            "ascii"
+        )
         notice = _diagram.FONT.with_name("LICENSE-OFL.txt")
         style = (
-            f"<metadata>{escape(notice.read_text(encoding='utf-8'))}</metadata>"
+            f"<metadata>{saxutils.escape(notice.read_text(encoding='utf-8'))}</metadata>"
             "<style>@font-face{font-family:Recursive;"
-            f"src:url(data:font/ttf;base64,{data})}}</style>"
+            f"src:url(data:font/ttf;base64,{font_base64})}}</style>"
         )
         return self._drawing.replace("</svg>", style + "</svg>")
 
@@ -70,13 +72,13 @@ class MemoryMap:
         target = pathlib.Path(path)
         match target.suffix.lower():
             case ".svg":
-                data = self.svg.encode()
+                image_bytes = self.svg.encode()
             case ".png":
-                data = self.to_png()
+                image_bytes = self.to_png()
             case _:
                 raise ValueError("Choose a .svg or .png destination")
         with target.open("xb") as stream:
-            stream.write(data)
+            stream.write(image_bytes)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
