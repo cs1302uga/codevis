@@ -5,6 +5,7 @@ from typing import Any
 
 from codevis_tracer_java import _model, _source, _wire
 
+_ELEMENT_BYTES = 64
 _LINKED_MAP = "Ljava/util/LinkedHashMap;"
 _LINKED_SET = "Ljava/util/LinkedHashSet;"
 _ENTRY = "Ljava/util/LinkedHashMap$Entry;"
@@ -124,7 +125,7 @@ class Frames:
     @property
     def minimum_bytes(self) -> int:
         """Minimum accounted bytes before encoding the completed step."""
-        return 256 + 128 * len(self.objects) + 64 * self.elements
+        return 256 + 128 * len(self.objects) + _ELEMENT_BYTES * self.elements
 
     def identify(self, thread: int, stack: list[Frame]) -> list[str]:
         """Keeps a stable prefix and allocates new IDs for new invocations.
@@ -297,20 +298,39 @@ class Frames:
             return name.rsplit(".", 1)[-1]
         return name
 
+    def _check_elements(self, count: int) -> None:
+        """Checks the proposed cost before reading any element payloads.
+
+        Args:
+            count: Additional elements.
+
+        Raises:
+            StopError: The elements would exceed either snapshot budget.
+        """
+        check(
+            self._options,
+            "max_elements",
+            self.elements + count,
+            "element_limit",
+        )
+        check(
+            self._options,
+            "max_snapshot_bytes",
+            self.minimum_bytes + _ELEMENT_BYTES * count,
+            "snapshot_byte_limit",
+        )
+
     def _charge(self, count: int) -> None:
         """Reserves elements before fetching their payloads.
 
         Args:
             count: Additional elements.
+
+        Raises:
+            StopError: The elements would exceed either snapshot budget.
         """
+        self._check_elements(count)
         self.elements += count
-        check(self._options, "max_elements", self.elements, "element_limit")
-        check(
-            self._options,
-            "max_snapshot_bytes",
-            self.minimum_bytes,
-            "snapshot_byte_limit",
-        )
 
     def _value(
         self, reader: _source.Reader, tag: str, signature: str, pending: Pending
@@ -647,7 +667,8 @@ class Frames:
 
         Returns:
             A typed collection, or unavailable for an unknown layout or
-            inconsistent chain. The walk reserves its slot budget in advance.
+            inconsistent chain. Only a validated chain counts toward the
+            retained snapshot.
 
         Raises:
             StopError: The snapshot would exceed a capture limit.
@@ -687,8 +708,8 @@ class Frames:
             return unavailable
         if not entry_count:
             return ("set" if is_set else "map", type_name, ())
-        # Reserve the full inspection cost before walking any nodes.
-        self._charge(entry_count if is_set else 2 * entry_count)
+        slot_count = entry_count if is_set else 2 * entry_count
+        self._check_elements(slot_count)
 
         node_class_id, _ = self.reference_type(node_id)
         node_field_by_signature = self._platform_fields(node_class_id)
@@ -721,6 +742,7 @@ class Frames:
                 member_ids.append(reply.num(object_id_bytes))
         if node_id:
             return unavailable
+        self.elements += slot_count
         slots = (
             self._reference(member_id, _OBJECT, pending)
             for member_id in member_ids

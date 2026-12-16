@@ -61,6 +61,44 @@ _SCOPES = r"""public class Scopes {
 class Admission(unittest.TestCase):
     """Checks validation and control flow without starting a JVM."""
 
+    def test_incomplete_map(self) -> None:
+        """An inconsistent entry chain retains no members or slot charges."""
+        connection = mock.Mock(
+            spec=_wire.Connection, object_id_bytes=4, field_id_bytes=4
+        )
+        options = java.SessionOptions(max_elements=5).resolve(None)
+        frames = _frames.Frames(connection, options)
+        frames.elements = 1
+        frames._platform_layouts[1] = {
+            ("head", _frames._ENTRY): 1,
+            ("size", "I"): 2,
+        }
+        frames._platform_layouts[2] = {
+            ("after", _frames._ENTRY): 3,
+            ("key", _frames._OBJECT): 4,
+            ("value", _frames._OBJECT): 5,
+        }
+        # The map reports two entries, but the first node has no successor.
+        connection.command.side_effect = [
+            _source.Reader(struct.pack(">IcIcI", 2, b"L", 10, b"I", 2)),
+            _source.Reader(
+                struct.pack(">IcIcIcI", 3, b"L", 0, b"s", 11, b"L", 12)
+            ),
+        ]
+        previous_bytes = frames.minimum_bytes
+        pending = []
+        with mock.patch.object(
+            frames, "reference_type", return_value=(2, _frames._ENTRY)
+        ):
+            record = frames._collection(9, 1, _frames._LINKED_MAP, pending)
+        self.assertEqual(record, ("unavailable", "java.util.LinkedHashMap"))
+        self.assertEqual(pending, [])
+        self.assertEqual(frames.objects, {})
+        self.assertEqual(frames.elements, 1)
+        self.assertEqual(frames.minimum_bytes, previous_bytes)
+        frames._charge(4)
+        self.assertEqual(frames.elements, 5)
+
     def test_inheritance(self) -> None:
         """Keeps omission, explicit disabling and defaults distinct."""
         builtins = java.SessionOptions().resolve(None)
