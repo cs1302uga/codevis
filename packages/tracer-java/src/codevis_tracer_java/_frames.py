@@ -119,16 +119,23 @@ class Frames:
         del active[len(stack) :]
         return [cid for _, cid in active]
 
-    def leave(self, thread: int, key: Method) -> None:
-        """Retires an invocation even when its exit produces no observation.
+    def enter(self, thread: int, key: Method) -> None:
+        """Discards stale invocations at or below the new call's depth.
+
+        A caught exception can unwind frames without method exit events.
+        Only a re-entry into a previously observed method can look like
+        the same invocation at the next sparse stop.
 
         Args:
-            thread: Thread leaving the method.
-            key: Exiting class and method IDs.
+            thread: VM thread ID.
+            key: Entering class and method IDs.
         """
         active = self._active.get(thread, [])
-        if active and active[-1][0] == key:
-            active.pop()
+        if any(method == key for method, _ in active):
+            vm = self._vm
+            count = vm.command(11, 7, integer(thread, vm.obj)).num(4)
+            stack = self.stack(thread, count)
+            del active[len(stack) - 1 :]
 
     def stack(self, thread: int, count: int) -> list[Frame]:
         """Filters library frames after the caller has counted them.

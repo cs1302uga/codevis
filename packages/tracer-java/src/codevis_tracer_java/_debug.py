@@ -87,7 +87,9 @@ class Recording:
             return
         self._frames.classes[cls] = source
         ref = integer(cls, vm.ref)
-        vm.watch(41, b"\x04" + ref)
+        vm.watch(40, b"\x04" + ref)
+        if source is self._program.main:
+            vm.watch(41, b"\x04" + ref)
         methods = vm.command(2, 5, ref)
         ids = {}
         for _ in range(methods.num(4)):
@@ -283,6 +285,8 @@ class Recording:
             vm.watch(4, b"\x08" + integer(0, vm.ref) + b"\x00\x01")
             if self._opts["timeout_ms"] is None:
                 vm.watch(40, b"\x05" + string("java.lang.Runtime"))
+        elif event.kind == 40 and event.type_id in self._frames.classes:
+            self._frames.enter(tid, key)
         elif event.kind == 40:
             methods = vm.command(2, 5, integer(event.type_id, vm.ref))
             for _ in range(methods.num(4)):
@@ -309,7 +313,6 @@ class Recording:
             ):
                 self._threads[tid] = None
                 self._snapshot(event)
-            self._frames.leave(tid, key)
         else:
             if event.kind == 4:
                 self.exception = typename(
@@ -331,7 +334,8 @@ class Recording:
         self._vm = vm
         self._frames = Frames(vm, self._opts)
         while True:
-            for event in vm.events():
+            # A breakpoint can share a notification with method entry.
+            for event in sorted(vm.events(), key=lambda e: e.kind != 40):
                 if event.kind == 99:
                     return
                 self._event(event)
