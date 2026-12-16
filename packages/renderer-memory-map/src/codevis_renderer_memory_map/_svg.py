@@ -8,16 +8,16 @@ class Arrow(NamedTuple):
     """A connection from a value dot to an object edge.
 
     Attributes:
-        x: Source x.
-        y: Source y.
+        source_x: Source x.
+        source_y: Source y.
         bends: Intermediate orthogonal segments.
         end_x: Arrowhead x.
         end_y: Arrowhead y.
         side: Target side, left, right or top.
     """
 
-    x: int
-    y: int
+    source_x: int
+    source_y: int
     bends: str
     end_x: int
     end_y: int
@@ -27,7 +27,7 @@ class Arrow(NamedTuple):
     def path(self) -> str:
         """Absolute path through the bends to the arrowhead."""
         end = f"V{self.end_y}" if self.side == "top" else f"H{self.end_x}"
-        return f"M{self.x} {self.y} {self.bends} {end}"
+        return f"M{self.source_x} {self.source_y} {self.bends} {end}"
 
 
 class Canvas:
@@ -50,14 +50,19 @@ class Canvas:
     """
 
     def __init__(
-        self, width: int, height: int, dark: bool, title: str, description: str
+        self,
+        width: int,
+        height: int,
+        is_dark: bool,
+        title: str,
+        description: str,
     ) -> None:
         """Creates an image with a native accessible name and description.
 
         Args:
             width: Intrinsic pixel width.
             height: Intrinsic pixel height.
-            dark: Whether to use the dark palette.
+            is_dark: Whether to use the dark palette.
             title: Concise snapshot name including any warning.
             description: State grouped by region in reading order.
         """
@@ -71,8 +76,8 @@ class Canvas:
         )
         ET.SubElement(self.root, "title").text = title
         ET.SubElement(self.root, "desc").text = description
-        self.wait_edge = "#768497" if dark else "#8793a4"
-        if dark:
+        self.wait_edge = "#768497" if is_dark else "#8793a4"
+        if is_dark:
             self.paper, self.ink, self.muted = "#131416", "#dfe4eb", "#c9cdd3"
             self.edge, self.frame, self.card = "#94a3b8", "#1c2736", "#252b34"
             self.cell, self.blue = "#233754", "#71b5ff"
@@ -94,10 +99,10 @@ class Canvas:
 
     def rect(
         self,
-        x: int,
-        y: int,
-        w: int,
-        h: int,
+        left_px: int,
+        top_px: int,
+        width_px: int,
+        height_px: int,
         fill: str,
         stroke: str = "none",
         radius: int = 0,
@@ -105,10 +110,10 @@ class Canvas:
         """Paints a card, heading strip or value box.
 
         Args:
-            x: Left edge.
-            y: Top edge.
-            w: Width.
-            h: Height.
+            left_px: Left edge.
+            top_px: Top edge.
+            width_px: Width.
+            height_px: Height.
             fill: Background color.
             stroke: Optional outline color.
             radius: Corner radius.
@@ -116,10 +121,10 @@ class Canvas:
         ET.SubElement(
             self.root,
             "rect",
-            x=str(x),
-            y=str(y),
-            width=str(w),
-            height=str(h),
+            x=str(left_px),
+            y=str(top_px),
+            width=str(width_px),
+            height=str(height_px),
             rx=str(radius),
             fill=fill,
             stroke=stroke,
@@ -127,72 +132,83 @@ class Canvas:
 
     def text(
         self,
-        x: int,
-        y: int,
-        value: str,
+        anchor_x: int,
+        baseline_y: int,
+        label: str,
         size: int = 14,
         *,
         color: str = "",
-        bold: bool = False,
-        center: bool = False,
-        end: bool = False,
+        is_bold: bool = False,
+        is_centered: bool = False,
+        is_end_aligned: bool = False,
     ) -> None:
         """Writes one measured line of text.
 
         Args:
-            x: Left edge or center.
-            y: Baseline.
-            value: Single-line text.
+            anchor_x: Left edge or center.
+            baseline_y: Baseline.
+            label: Single-line text.
             size: Font size in pixels.
             color: Optional text color.
-            bold: Increase weight for identifiers and headings.
-            center: Center the label at x.
-            end: Right-align the text.
+            is_bold: Increase weight for identifiers and headings.
+            is_centered: Center the label at x.
+            is_end_aligned: Right-align the text.
         """
         ink = color or self.ink
         ET.SubElement(
             self.root,
             "text",
-            x=str(x),
-            y=str(y),
+            x=str(anchor_x),
+            y=str(baseline_y),
             fill=ink,
             stroke=ink,
             **{
                 "font-family": "Recursive",
                 "font-size": str(size),
                 "font-weight": "300",
-                "stroke-width": "0.65" if bold else "0.3",
+                "stroke-width": "0.65" if is_bold else "0.3",
                 "text-anchor": "middle"
-                if center
+                if is_centered
                 else "end"
-                if end
+                if is_end_aligned
                 else "start",
                 "xml:space": "preserve",
             },
-        ).text = value
+        ).text = label
 
     def path(
-        self, d: str, color: str, width: float = 1, *, solid: bool = False
+        self,
+        path_data: str,
+        color: str,
+        width: float = 1,
+        *,
+        is_solid: bool = False,
     ) -> None:
         """Draws one path without references to document-global identifiers.
 
         Args:
-            d: SVG path data.
+            path_data: SVG path data.
             color: Line or fill color.
             width: Line width in pixels.
-            solid: Fill an arrow tip instead of stroking the path.
+            is_solid: Fill an arrow tip instead of stroking the path.
         """
         ET.SubElement(
             self.root,
             "path",
-            d=d,
-            stroke="none" if solid else color,
-            fill=color if solid else "none",
+            d=path_data,
+            stroke="none" if is_solid else color,
+            fill=color if is_solid else "none",
             **{"stroke-width": str(width), "stroke-linejoin": "round"},
         )
 
     def divider(
-        self, axis: int, start: int, end: int, gaps: set[int], *, vertical: bool
+        self,
+        axis: int,
+        start: int,
+        end: int,
+        gaps: set[int],
+        *,
+        is_vertical: bool,
     ) -> None:
         """Draws only whole dashes outside the reserved arrow corridors.
 
@@ -201,45 +217,51 @@ class Canvas:
             start: First dash position.
             end: End of the region.
             gaps: Coordinates of reserved crossings.
-            vertical: Whether the objects appear to the right.
+            is_vertical: Whether the objects appear to the right.
         """
-        pad = 6 if vertical else 10
+        pad = 6 if is_vertical else 10
         parts = []
-        for p in range(start, end - 4, 10):
-            if any(p < q + pad and p + 5 > q - pad for q in gaps):
+        for dash_start in range(start, end - 4, 10):
+            if any(
+                dash_start < q + pad and dash_start + 5 > q - pad for q in gaps
+            ):
                 continue
-            parts.append(f"M{axis} {p}v5" if vertical else f"M{p} {axis}h5")
+            parts.append(
+                f"M{axis} {dash_start}v5"
+                if is_vertical
+                else f"M{dash_start} {axis}h5"
+            )
         if parts:
             self.path(" ".join(parts), self.edge, 1.5)
 
-    def arrows(self, paths: dict[str, list[Arrow]], *, wide: bool) -> None:
+    def arrows(self, paths: dict[str, list[Arrow]], *, is_wide: bool) -> None:
         """Draws bridges between unrelated routes and one dot per source.
 
         Args:
             paths: Orthogonal arrows grouped by destination.
-            wide: Leave extra clearance where collection routes cross.
+            is_wide: Leave extra clearance where collection routes cross.
         """
         tips = {"left": "l-8 -4v8Z", "right": "l8 -4v8Z", "top": "l-4 -8h8Z"}
         for group in paths.values():
             for arrow in group:
-                self.path(arrow.path, self.paper, 7 if wide else 5)
+                self.path(arrow.path, self.paper, 7 if is_wide else 5)
             for arrow in group:
                 self.path(arrow.path, self.blue, 1.8)
-            for x, y, side in dict.fromkeys(
+            for tip_x, tip_y, side in dict.fromkeys(
                 (a.end_x, a.end_y, a.side) for a in group
             ):
                 self.path(
-                    f"M{x} {y} {tips[side]}",
+                    f"M{tip_x} {tip_y} {tips[side]}",
                     self.blue,
-                    solid=True,
+                    is_solid=True,
                 )
         for group in paths.values():
             for arrow in group:
                 ET.SubElement(
                     self.root,
                     "circle",
-                    cx=str(arrow.x),
-                    cy=str(arrow.y),
+                    cx=str(arrow.source_x),
+                    cy=str(arrow.source_y),
                     r="3.4",
                     fill=self.blue,
                 )
