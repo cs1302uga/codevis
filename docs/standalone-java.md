@@ -248,8 +248,15 @@ Use `Job.from_file(path)` for one UTF-8 file or
 `Job.from_files((first, second), main_class="Demo")` for a group.
 `Session.trace_all(jobs)` prepares every job before launching
 compilers. Results follow submission order. Each execution gets a fresh
-guest. Closing a session cancels outstanding work and waits for owned
-processes to exit.
+guest. Closing a session cancels unfinished work and waits for the
+session to reap its processes and remove active job workspaces.
+
+If `main` has returned but another thread keeps the guest alive, closing
+the session can still cancel that job. The capture keeps committed
+steps and later output. Each step shows only the output visible at that
+stop. If the tracer has already finalized the outcome and capture,
+closing during cleanup preserves the complete result, including a
+failure.
 
 Select a JDK with `SessionOptions(jdk_home=path)`, `JAVA_HOME` or the
 launcher on `PATH`, in that order. Pass the options when creating a
