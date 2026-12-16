@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from collections.abc import Callable
 from typing import Any
 from unittest import mock
 
@@ -432,6 +433,217 @@ class Live(unittest.TestCase):
                 None if is_fallback else True,
             )
             self.assertEqual("".join(result.capture.stdout[0]), "sharedshared")
+
+    def test_worker_deadlines(self) -> None:
+        """Trace expiry wins ties. Only worker expiry permits fallback."""
+        for is_reused in (False, True):
+            for trace_ms in (125, 250, 1000, None):
+                with self.subTest(reused=is_reused, trace_ms=trace_ms):
+                    self._check_worker_deadline(is_reused, trace_ms)
+
+    def _check_worker_deadline(
+        self, is_reused: bool, trace_ms: int | None
+    ) -> None:
+        """Run a real parser and guest against a controlled tracing clock.
+
+        Args:
+            is_reused: Warm the parser before timing the request.
+            trace_ms: Trace limit in milliseconds, or None to disable it.
+        """
+        source = """// --- Prints.java ---
+public class Prints {
+    public static void main(final String[] args) {
+        System.out.print(17);
+        System.out.print(23);
+        System.out.print(41);
+    }
+}
+// --- Extra.java ---
+final class Extra {}
+"""
+        job = java.Job.from_text(
+            source,
+            options=java.TraceOptions(
+                breakpoints=(3, 4, 5),
+                analysis_timeout_ms=250,
+                timeout_ms=trace_ms,
+            ),
+        )
+        settings = java.SessionOptions(max_jvms=2)
+        clock = mock.Mock(wraps=time)
+        clock.monotonic.return_value = 0.0
+        worker_type = _run.DeclarationWorker
+        analyze = worker_type.analyze
+        visible = _run.Guest.visible
+        workers = []
+        is_analysis_stop = trace_ms in (125, 250)
+
+        def startup(*args: Any) -> _run.DeclarationWorker:
+            """Charge 125 ms of the 250 ms allowance for cold startup.
+
+            Args:
+                *args: JDK and worker heap settings.
+
+            Returns:
+                A real parser process.
+            """
+            worker = worker_type(*args)
+            clock.monotonic.return_value += 0.125
+            return worker
+
+        def timed_analysis(
+            worker: _run.DeclarationWorker,
+            sources: dict[str, str],
+            due_seconds: float,
+            checkpoint: Callable[[], None],
+        ) -> dict[str, list | None]:
+            """Deliver the reply at the first deadline before polling.
+
+            Args:
+                worker: Exclusive parser for this job.
+                sources: Source text by file name.
+                due_seconds: Absolute worker deadline.
+                checkpoint: Tracing deadline check.
+
+            Returns:
+                Parsed declarations if accepted.
+
+            Raises:
+                StopError: Tracing expired.
+                TimeoutError: Only analysis expired.
+            """
+            workers.append(worker)
+            submit = worker._exchange_thread.submit
+
+            def finish(*args: Any) -> concurrent.futures.Future:
+                """Advance time on the polling thread to avoid a reply race.
+
+                Args:
+                    *args: Exchange callable and request bytes.
+
+                Returns:
+                    The completed exchange.
+                """
+                reply = submit(*args)
+                try:
+                    reply.result(timeout=15)
+                except TimeoutError:
+                    self.fail("Parser did not respond within 15 real seconds")
+                clock.monotonic.return_value += analysis_seconds
+                return reply
+
+            with mock.patch.object(worker._exchange_thread, "submit", finish):
+                try:
+                    return analyze(worker, sources, due_seconds, checkpoint)
+                except TimeoutError:
+                    # A later checkpoint could hide a worker-first tie.
+                    if is_analysis_stop:
+                        self.fail("Worker fallback preceded trace expiry")
+                    raise
+
+        def expire(guest: _run.Guest) -> tuple[int, int]:
+            """Reach the original tracing deadline at the third print.
+
+            Args:
+                guest: Suspended guest.
+
+            Returns:
+                Visible stdout and stderr chunk counts.
+            """
+            if guest.recording.captured == 2:
+                clock.monotonic.return_value = start_seconds + 1
+            return visible(guest)
+
+        with (
+            java.Session(settings) as session,
+            mock.patch.object(java, "time", clock),
+            mock.patch.object(_run, "time", clock),
+            mock.patch.object(worker_type, "analyze", timed_analysis),
+            mock.patch.object(_run, "DeclarationWorker", startup),
+        ):
+            if is_reused:
+                analysis_seconds = 0.0625
+                warm_job = java.Job.from_text(
+                    source,
+                    options=java.TraceOptions(
+                        breakpoints=(3,), analysis_timeout_ms=250
+                    ),
+                )
+                warm = session.trace(warm_job)
+                self.assertEqual(warm.label_quality, "resolved")
+                assert warm.capture
+                self.assertIs(
+                    warm.capture.steps[0].threads[0][1][-1][2]["args"][2], True
+                )
+                # The next request gets a fresh budget even after a long idle.
+                clock.monotonic.return_value = 10.0
+                analysis_seconds = 0.125
+                self.assertEqual(
+                    session.trace(warm_job).label_quality, "resolved"
+                )
+                self.assertIs(workers[0], workers[1])
+            start_seconds = clock.monotonic.return_value
+            first_deadline_seconds = 0.125 if trace_ms == 125 else 0.25
+            startup_seconds = 0.0 if is_reused else 0.125
+            analysis_seconds = first_deadline_seconds - startup_seconds
+            with (
+                mock.patch.object(_run.Guest, "visible", expire),
+                mock.patch.object(
+                    _run, "Guest", wraps=_run.Guest
+                ) as guest_type,
+            ):
+                if is_reused:
+                    (result,) = session.trace_all([job])
+                else:
+                    result = session.trace(job)
+            self.assertEqual(len(workers), 3 if is_reused else 1)
+            self.assertIs(workers[0], workers[-1])
+            worker = workers[-1]
+            self.assertEqual(worker.completed, 2 if is_reused else 0)
+            self.assertIsNotNone(worker._process.returncode)
+            self.assertFalse(session._idle_workers)
+        if is_analysis_stop:
+            guest_type.assert_not_called()
+            self.assertEqual(
+                (result.status, result.phase, result.reason),
+                ("stopped", "trace", "source_analysis_timeout"),
+            )
+            self.assertIsNone(result.capture)
+            self.assertIsNone(result.guest_outcome)
+            self.assertIsNone(result.guest_exit_code)
+            self.assertIn("2 compilation units", " ".join(result.diagnostics))
+            self.assertEqual(result.context.counters["elapsedMillis"], trace_ms)
+            return
+        self.assertEqual(result.label_quality, "timeout")
+        self.assertIn("analysis reported timeout", " ".join(result.diagnostics))
+        self.assertEqual(result.phase, "trace")
+        self.assertEqual(result.context.counters["elapsedMillis"], 1000)
+        assert result.capture
+        frames = [step.threads[0][1][-1] for step in result.capture.steps]
+        for frame in frames:
+            self.assertIsNone(frame[2]["args"][2])
+        lines = [frame[4] for frame in frames]
+        stdout = "".join(result.capture.stdout[0])
+        if trace_ms is None:
+            self.assertEqual(
+                (result.status, result.reason), ("completed", None)
+            )
+            self.assertEqual(result.guest_exit_code, 0)
+            self.assertEqual(result.guest_outcome, ("success", None))
+            self.assertEqual(result.capture.completeness, "complete")
+            self.assertIsNone(result.capture.stop_reason)
+            self.assertEqual(lines, [3, 4, 5])
+            self.assertEqual(stdout, "172341")
+        else:
+            self.assertEqual(
+                (result.status, result.reason), ("stopped", "timeout")
+            )
+            self.assertIsNone(result.guest_exit_code)
+            self.assertEqual(result.guest_outcome, ("unknown", None))
+            self.assertEqual(result.capture.completeness, "incomplete")
+            self.assertEqual(result.capture.stop_reason, "deadline")
+            self.assertEqual(lines, [3, 4])
+            self.assertEqual(stdout, "1723")
 
     def test_worker_batch_interrupt(self) -> None:
         """A batch interrupted during preparation releases idle workers."""
