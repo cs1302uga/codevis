@@ -31,9 +31,28 @@ close and require a hit.
 For [JVM limits](docs/preview.md#share-a-jvm-budget), overlap discovery
 with a single call and a mixed batch. Check one-slot progress with the
 independent test adapter. Verify the preview refuses fresh work at one
-slot and serves hits. Repeat the contention test with the returned tracer
+slot and serves hits. Repeat the contention test with the standalone tracer
 before accepting its process limits.
 Never commit the JAR, private inputs, cache entries or captured data.
+
+## Java tracer development
+
+Develop and fix the Python tracer in [packages/tracer-java](packages/tracer-java/)
+through the usual pull request process. Contributors may inspect, compare
+and adapt the original `cs1302-tracer` Java source. Record the upstream
+revision for adapted work and retain applicable license and attribution
+notices. The former clean-room process is retired. Research, implementation
+and integration can share a checkout and a contributor.
+
+Use `cs1302-tracer` v5.0.1 as the compatibility baseline. Cover intended
+differences with regression tests. Test the installed tracer without the
+preview JAR or other Codevis packages, then check the
+[typed adapter](docs/java-results.md) and both writers against independent
+expectations. Keep private evidence and student inputs out of Git.
+
+With a full JDK selected, run the [live tracer tests](docs/standalone-java.md#verification)
+separately from the Java-free import checks. Record the JDK build alongside
+the results. Exercise both Temurin 21 and 25 for compatibility changes.
 
 ## Local setup
 

@@ -10,7 +10,8 @@
       - any-glob-to-any-file:
           - "tests/**"
           - "legacy/cs1302-pycodevis/tests/fixtures/modern_*.json"
-          - "packages/*/tests/**"  # Includes core and renderer wheel tests.
+          - "packages/*/tests/**"  # Includes standalone tracer tests.
+          - "docs/standalone-java.md"  # Includes the live JDK test procedure.
           - "**/test_*.py"
 "area: ci":
   - changed-files:
@@ -39,7 +40,12 @@
           - "tests/test_frozen.py"
 "area: agents":
   - changed-files:
-      - any-glob-to-any-file: [".agents/**", "AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md"]
+      - any-glob-to-any-file:
+          - ".agents/**"
+          - "AGENTS.md"
+          - "CLAUDE.md"
+          - ".github/copilot-instructions.md"
+          - "CONTRIBUTING.md"  # Shared contributor and agent workflow.
 "area: src":
   - changed-files:
       - any-glob-to-any-file: ["src/**", "packages/*/src/**", "pyproject.toml", "packages/*/pyproject.toml", "uv.lock"]
