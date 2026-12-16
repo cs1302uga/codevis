@@ -327,7 +327,7 @@ def trace(
         RuntimeError: A tracer with global cancellation is already busy.
         KeyboardInterrupt: Interrupted while tracing, after cleanup.
     """
-    from codevis._session import Session
+    from codevis._session import Session  # noqa: PLC0415 - import cycle
 
     job = _as_job(source, stdin, args, options)
     with Session(tracer=tracer, cache=cache, cache_dir=cache_dir) as session:
@@ -444,7 +444,7 @@ def breakpoints(
         RuntimeError: A tracer with global cancellation is already busy.
         KeyboardInterrupt: The caller interrupted discovery.
     """
-    from codevis._session import Session
+    from codevis._session import Session  # noqa: PLC0415 - import cycle
 
     job = _as_job(source, stdin, args, options)
     if tracer is not None and not callable(tracer):

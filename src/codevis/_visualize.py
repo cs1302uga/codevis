@@ -210,7 +210,7 @@ def visualize(
         RuntimeError: A tracer with global cancellation is already busy.
         KeyboardInterrupt: Interrupted during tracing or drawing.
     """
-    from codevis._session import Session
+    from codevis._session import Session  # noqa: PLC0415 - import cycle
 
     job = _jobs._as_job(source, stdin, args, options)
     with Session(
