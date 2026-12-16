@@ -90,26 +90,30 @@ def _comments(path: pathlib.Path, text: str) -> list[tuple[int, str]]:
 
 
 def check(
-    text: str, source: str, *, subject: bool = False, attribution: bool = False
+    text: str,
+    source: str,
+    *,
+    is_subject: bool = False,
+    should_check_attribution: bool = False,
 ) -> list[str]:
     """Checks a message against the selected contributor rules.
 
     Args:
         text: Message, title or comment to inspect.
         source: Label identifying the input in diagnostics.
-        subject: Require a Conventional Commit header on the first line.
-        attribution: Scan all lines for prohibited credits and badges.
+        is_subject: Require a Conventional Commit header on the first line.
+        should_check_attribution: Check for prohibited credits and badges.
 
     Returns:
         A diagnostic for each failed rule, or an empty list on success.
     """
     errors = []
-    if subject and not HEADER.fullmatch(text.partition("\n")[0]):
+    if is_subject and not HEADER.fullmatch(text.partition("\n")[0]):
         errors.append(
             f"{source}: expected type(scope)!: description "
             "(scope and ! optional)"
         )
-    if attribution and ATTRIBUTION.search(text):
+    if should_check_attribution and ATTRIBUTION.search(text):
         errors.append(
             f"{source}: remove generated footers, AI credits or badges"
         )
@@ -129,9 +133,11 @@ def check_pr(pr: dict) -> list[str]:
     Raises:
         subprocess.CalledProcessError: Git cannot read the commit range.
     """
-    errors = check(pr["title"], "PR title", subject=True, attribution=True)
+    errors = check(
+        pr["title"], "PR title", is_subject=True, should_check_attribution=True
+    )
     body = pr.get("body") or ""
-    errors += check(body, "PR body", attribution=True)
+    errors += check(body, "PR body", should_check_attribution=True)
     branch = pr["head"]["ref"]
     source = pr["head"].get("repo")
     author = pr.get("user") or {}
@@ -167,7 +173,10 @@ def check_pr(pr: dict) -> list[str]:
         errors.append("Could not verify the complete PR commit range")
     for index, message in enumerate(messages[:-1], start=1):
         errors += check(
-            message, f"commit {index}", subject=True, attribution=True
+            message,
+            f"commit {index}",
+            is_subject=True,
+            should_check_attribution=True,
         )
     return errors
 
@@ -202,7 +211,9 @@ def main() -> None:
             if args.mode == "comments":
                 for line_number, comment in _comments(path, text):
                     errors += check(
-                        comment, f"{path}:{line_number}", attribution=True
+                        comment,
+                        f"{path}:{line_number}",
+                        should_check_attribution=True,
                     )
             else:
                 lines = []
@@ -215,8 +226,8 @@ def main() -> None:
                 errors += check(
                     message,
                     str(path),
-                    subject=args.mode == "subject",
-                    attribution=args.mode == "attribution",
+                    is_subject=args.mode == "subject",
+                    should_check_attribution=args.mode == "attribution",
                 )
     if errors:
         raise SystemExit("\n".join(errors))
