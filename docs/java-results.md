@@ -96,6 +96,36 @@ across those representations. Zero is valid and separate jobs may reuse
 numbers. This compatibility exception leaves existing imports unchanged.
 Core rejects a reused invocation ID within a job.
 
+### Snapshot causes
+
+Supply a `cause` tuple on each step to explain why the producer took
+that snapshot. Read it back from `trace.snapshot(n).cause`. An older
+producer can omit the attribute. Core then uses `("unknown",)`.
+
+| Tuple | Observation |
+| --- | --- |
+| `("line_step",)` | Execution stopped at a source line. |
+| `("method_exit", call_id, is_entry_invocation)` | Normal return. |
+| `("exception",)` | The producer observed an exception. |
+| `("thread_start",)` | A thread started. |
+| `("thread_death",)` | A thread ended. |
+| `("unknown",)` | The cause was unavailable. |
+
+At a return, the invocation ID identifies the top frame of its thread.
+The frame is still visible in that snapshot and cannot recur later.
+Only the designated entry invocation carries a true entry flag. If
+`main` calls itself, the inner call might return with
+`("method_exit", "1", False)` before the outer call throws. Other
+threads can continue after the entry call returns. Use the guest
+outcome to determine how the program ended.
+
+Keep each cause with its original observation. A repeated line or
+disappearing frame alone cannot establish a return. Historical modern
+imports leave the cause unknown. See the
+[native encoding](native-traces.md#java-snapshot-causes).
+
+### Bindings and slots
+
 Preserve the order of local names, qualified `statics` and object fields.
 Each name can map directly to a slot.
 

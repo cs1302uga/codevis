@@ -18,6 +18,7 @@ from codevis_core import _json, capture, java, python, snapshots
 
 _FORMAT = "codevis.trace"
 _LAMBDA = "java.lambda"
+_STEP_CAUSE = "java.step_cause"
 _EXIT_CODE = "guest.exit_code"
 _NONZERO_EXIT = "guest.nonzero_exit"
 type _Record = dict[str, Any]
@@ -169,12 +170,15 @@ def _state(state: snapshots.ObjectState, language: str) -> _Record:
     return record
 
 
-def _step(step: snapshots.Snapshot, language: str) -> _Record:
+def _step(
+    step: snapshots.Snapshot, language: str, *, include_cause: bool
+) -> _Record:
     """Encodes one self-contained snapshot with separate stream boundaries.
 
     Args:
         step: One committed observation.
         language: Language of the recording.
+        include_cause: Whether every step must carry its cause.
 
     Returns:
         A record whose references use the original IDs.
@@ -197,7 +201,7 @@ def _step(step: snapshots.Snapshot, language: str) -> _Record:
                 entry["line"] = frame.line
             frames.append(entry)
         threads.append({"id": thread.id, "frames": frames})
-    return {
+    record: _Record = {
         "input": _cursor(step.input),
         "visible_chunks": {
             "stdout": step.stdout_chunks,
@@ -209,6 +213,14 @@ def _step(step: snapshots.Snapshot, language: str) -> _Record:
             key: _state(state, language) for key, state in step.objects.items()
         },
     }
+    if include_cause:
+        cause = step.cause
+        record["cause"] = {"kind": cause[0]}
+        if cause[0] == "method_exit":
+            record["cause"].update(
+                call_id=cause[1], is_entry_invocation=cause[2]
+            )
+    return record
 
 
 def _features(trace: snapshots.Trace, guest: _Record) -> list[str]:
@@ -228,6 +240,8 @@ def _features(trace: snapshots.Trace, guest: _Record) -> list[str]:
         for state in step.objects.values()
     ):
         required.append(_LAMBDA)
+    if any(step.cause != ("unknown",) for step in trace.steps):
+        required.append(_STEP_CAUSE)
     if "exit_code" in guest:
         required.append(_EXIT_CODE)
     if guest["kind"] == "nonzero_exit":
@@ -260,17 +274,21 @@ def _encode(trace: snapshots.Trace) -> bytes:
     }
     if trace.stop_reason is not None:
         facts["stop_reason"] = trace.stop_reason
+    features = _features(trace, guest)
     document = {
         "format": _FORMAT,
         "version": {"major": 1, "minor": 0},
-        "required_features": _features(trace, guest),
+        "required_features": features,
         "language": trace.language,
         "provenance": dict(trace.provenance),
         "streams": {
             "stdout": dataclasses.asdict(trace.stdout),
             "stderr": dataclasses.asdict(trace.stderr),
         },
-        "steps": [_step(step, trace.language) for step in trace.steps],
+        "steps": [
+            _step(step, trace.language, include_cause=_STEP_CAUSE in features)
+            for step in trace.steps
+        ],
         "capture": facts,
         "guest_outcome": guest,
     }
@@ -552,11 +570,12 @@ class _Reader:
             name, contents, declarations=declarations, lambda_method=method
         )
 
-    def _step(self, raw: Any) -> snapshots.Snapshot:
+    def _step(self, raw: Any, *, require_cause: bool) -> snapshots.Snapshot:
         """Builds one snapshot without consulting another step.
 
         Args:
             raw: A step from the ordered steps array.
+            require_cause: Whether the recording declares snapshot causes.
 
         Returns:
             An independently validated snapshot.
@@ -564,9 +583,23 @@ class _Reader:
         Raises:
             ValueError: A step is malformed or contains a dangling reference.
         """
-        item = self._record(
-            raw, "input visible_chunks threads objects", "statics"
-        )
+        required = "input visible_chunks threads objects"
+        if require_cause:
+            required += " cause"
+        item = self._record(raw, required, "statics")
+        cause: java.Cause = ("unknown",)
+        if require_cause:
+            event = _json.record(item["cause"])
+            if event.get("kind") == "method_exit":
+                self._record(event, "kind call_id is_entry_invocation")
+                cause = (
+                    "method_exit",
+                    event["call_id"],
+                    event["is_entry_invocation"],
+                )
+            else:
+                self._record(event, "kind")
+                cause = (event["kind"],)
         counts = self._record(item["visible_chunks"], "stdout stderr")
         threads = []
         for thread in _json.array(item["threads"]):
@@ -598,6 +631,7 @@ class _Reader:
             input=self._cursor(item["input"]),
             stdout_chunks=counts["stdout"],
             stderr_chunks=counts["stderr"],
+            cause=cause,
         )
 
     def _stream(self, raw: Any) -> capture.OutputStream:
@@ -646,7 +680,10 @@ class _Reader:
         features = _json.array(doc.get("required_features"))
         if any(not isinstance(f, str) or not f for f in features):
             raise ValueError("Invalid required feature")
-        if any(f not in (_LAMBDA, _EXIT_CODE, _NONZERO_EXIT) for f in features):
+        if any(
+            f not in (_LAMBDA, _STEP_CAUSE, _EXIT_CODE, _NONZERO_EXIT)
+            for f in features
+        ):
             raise UnsupportedTraceError(
                 f"Unsupported required features {features}"
             )
@@ -664,7 +701,10 @@ class _Reader:
         self._take_extensions(provenance)
         trace = snapshots.Trace(
             doc["language"],
-            tuple(self._step(step) for step in _json.array(doc["steps"])),
+            tuple(
+                self._step(step, require_cause=_STEP_CAUSE in features)
+                for step in _json.array(doc["steps"])
+            ),
             stdout=self._stream(streams["stdout"]),
             stderr=self._stream(streams["stderr"]),
             final_input=self._cursor(facts["final_input"]),

@@ -62,6 +62,27 @@ exactly 8 and 16 hexadecimal digits respectively, preserving signed zero
 and NaN payloads. Python names refer to integer objects by ID. Java null
 and Python None each have their own tagged record.
 
+## Java snapshot causes
+
+If any Java step has a known [cause](java-results.md#snapshot-causes),
+`required_features` includes `java.step_cause` once and every step
+has a `cause` object. Readers without support reject the file.
+An unknown cause in a mixed recording must appear explicitly as
+`{"kind":"unknown"}`. A missing field is an error.
+
+The `kind` is the first item of the cause tuple. Only a normal return
+has additional fields. For example, this step records the return of
+the entry invocation.
+
+```json
+{"kind":"method_exit","call_id":"0","is_entry_invocation":true}
+```
+
+Keep `call_id` consistent with the frame ID when editing. Empty traces
+and traces with no known causes omit the feature and every cause field.
+This also applies after removing the last known cause. Earlier files
+retain their original interpretation and encoding.
+
 ## Reconstructed methods
 
 Include `"java.lambda"` once in `required_features` if any snapshot

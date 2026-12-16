@@ -27,6 +27,7 @@ class Step(NamedTuple):
         statics: Class-qualified static fields.
         input: Input observation when the step committed.
         visible_chunks: Number of visible chunks on each output stream.
+        cause: Observed reason for this snapshot, including any return ID.
     """
 
     objects: Heap
@@ -34,6 +35,7 @@ class Step(NamedTuple):
     threads: tuple = ()
     input: Cursor = ("unknown", None, None)
     visible_chunks: tuple[int, int] = (0, 0)
+    cause: tuple = ("unknown",)
 
 
 @dataclasses.dataclass(frozen=True)
