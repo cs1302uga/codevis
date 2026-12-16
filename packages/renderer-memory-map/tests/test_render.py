@@ -66,27 +66,27 @@ def assignment_example() -> core.Trace:
     """
     first = core.Reference("12")
     steps = []
-    for value, b in (
+    for number, second_ref in (
         (21, first),
         (42, first),
         (42, java.Null("int[]")),
         (42, core.Reference("34")),
     ):
-        frame = core.Frame("1", "main", {"a": first, "b": b})
-        array = core.ObjectState("int[]", (java.Primitive("int", value),))
+        frame = core.Frame("1", "main", {"a": first, "b": second_ref})
+        array = core.ObjectState("int[]", (java.Primitive("int", number),))
         heap = {"12": array}
-        if b == core.Reference("34"):
+        if second_ref == core.Reference("34"):
             heap["34"] = array
         steps.append(core.Snapshot((core.Thread("t", (frame,)),), heap))
     return core.Trace("java", tuple(steps))
 
 
-def boxes(*, shared: bool = True, missing: bool = False) -> core.Trace:
+def boxes(*, is_shared: bool = True, is_missing: bool = False) -> core.Trace:
     """Builds matched inputs with the same equal but distinct heap objects.
 
     Args:
-        shared: Whether b aliases a instead of c.
-        missing: Whether next is unobserved instead of Java null.
+        is_shared: Whether b aliases a instead of c.
+        is_missing: Whether next is unobserved instead of Java null.
 
     Returns:
         A complete single-step Java capture.
@@ -96,9 +96,9 @@ def boxes(*, shared: bool = True, missing: bool = False) -> core.Trace:
         "main",
         {
             "a": core.Reference("12"),
-            "b": core.Reference("12" if shared else "34"),
+            "b": core.Reference("12" if is_shared else "34"),
             "c": core.Reference("34"),
-            "next": core.Unavailable() if missing else java.Null("Box"),
+            "next": core.Unavailable() if is_missing else java.Null("Box"),
         },
         "Boxes.java",
         8,
@@ -123,7 +123,7 @@ def two_steps() -> core.Trace:
         A successful recording for comparison with interrupted copies.
     """
     first = boxes()
-    second = boxes(shared=False).snapshot(1)
+    second = boxes(is_shared=False).snapshot(1)
     return dataclasses.replace(first, steps=(*first.steps, second))
 
 
@@ -170,16 +170,16 @@ def shopping_list() -> core.Trace:
         A synthetic single-frame recording with a null tail.
     """
     heap = {}
-    for node, item, name, following in (
+    for node, string_id, name, following in (
         ("2", "1", "Cheese", "3"),
         ("3", "4", "Bread", "5"),
         ("5", "6", "Milk", None),
     ):
         link = core.Reference(following) if following else java.Null("Node")
-        heap[item] = core.ObjectState("String", java.String(name))
+        heap[string_id] = core.ObjectState("String", java.String(name))
         heap[node] = core.ObjectState(
             "Node",
-            {"item": core.Reference(item), "next": link},
+            {"item": core.Reference(string_id), "next": link},
             declarations={
                 "item": java.Declaration("String"),
                 "next": java.Declaration("Node"),
@@ -247,24 +247,24 @@ def _normalize(svg: str) -> str:
     ids = [node for node in root.iter() if "id" in node.attrib]
     names = {node.attrib["id"]: f"id{i}" for i, node in enumerate(ids)}
     for node in root.iter():
-        for key, value in node.items():
+        for key, attribute_text in node.items():
             if key == "id":
-                node.set(key, names[value])
-            elif value.startswith("url(#"):
-                node.set(key, f"url(#{names[value[5:-1]]})")
+                node.set(key, names[attribute_text])
+            elif attribute_text.startswith("url(#"):
+                node.set(key, f"url(#{names[attribute_text[5:-1]]})")
     return ElementTree.canonicalize(ElementTree.tostring(root, "unicode"))
 
 
-def _pixels(data: bytes) -> tuple[tuple[int, int], bytes]:
+def _pixels(png_bytes: bytes) -> tuple[tuple[int, int], bytes]:
     """Decodes PNG content independently of ancillary chunks or compression.
 
     Args:
-        data: Exported PNG.
+        png_bytes: Exported PNG.
 
     Returns:
         Image dimensions and the decoded RGBA pixels.
     """
-    with Image.open(io.BytesIO(data)) as image:
+    with Image.open(io.BytesIO(png_bytes)) as image:
         return image.size, image.convert("RGBA").tobytes()
 
 
@@ -323,7 +323,7 @@ class MemoryMapTest(unittest.TestCase):
                 (True, True),
             ):
                 with self.subTest(theme=theme, shared=shared, missing=missing):
-                    trace = boxes(shared=shared, missing=missing)
+                    trace = boxes(is_shared=shared, is_missing=missing)
                     path = self.folder / f"{theme}-{shared}-{missing}.json"
                     native.save(trace, path)
                     original = self._image(trace, theme)
@@ -339,35 +339,37 @@ class MemoryMapTest(unittest.TestCase):
                 self.assertTrue(svg != outputs[0][0])
                 self.assertTrue(pixels != outputs[0][1])
 
-    def _check_bindings(self, svg: str, shared: bool, missing: bool) -> None:
+    def _check_bindings(
+        self, svg: str, is_shared: bool, is_missing: bool
+    ) -> None:
         """Checks visible values and which objects the arrows reach.
 
         Args:
             svg: Normalized drawing.
-            shared: Whether the first two arrows should meet.
-            missing: Whether next should say unavailable.
+            is_shared: Whether the first two arrows should meet.
+            is_missing: Whether next should say unavailable.
         """
         root = ElementTree.fromstring(svg)
         labels = [node.text for node in root.iterfind(".//{*}text")]
         self.assertEqual(labels.count("Box@12"), 1)
         self.assertEqual(labels.count("Box@34"), 1)
         self.assertEqual(labels.count("21"), 2)
-        self.assertIn("unavailable" if missing else "null", labels)
-        self.assertNotIn("null" if missing else "unavailable", labels)
-        self.assertEqual(labels.count("@12"), 2 if shared else 1)
-        self.assertEqual(labels.count("@34"), 1 if shared else 2)
+        self.assertIn("unavailable" if is_missing else "null", labels)
+        self.assertNotIn("null" if is_missing else "unavailable", labels)
+        self.assertEqual(labels.count("@12"), 2 if is_shared else 1)
+        self.assertEqual(labels.count("@34"), 1 if is_shared else 2)
         arrows = root.findall(".//{*}path[@stroke-width='1.8']")
         self.assertEqual(len(arrows), 3)
         # Resolve each tip against the visible card below its caption.
         targets = {}
         for node in root.iterfind(".//{*}text"):
             if node.text in ("Box@12", "Box@34"):
-                x, y = int(node.attrib["x"]), int(node.attrib["y"])
+                label_x, label_y = int(node.attrib["x"]), int(node.attrib["y"])
                 for rect in root.iterfind(".//{*}rect"):
                     left, top = int(rect.attrib["x"]), int(rect.attrib["y"])
                     if (
-                        left < x < left + int(rect.attrib["width"])
-                        and top == y + 7
+                        left < label_x < left + int(rect.attrib["width"])
+                        and top == label_y + 7
                         and rect.get("rx") == "4"
                         and left > 0
                     ):
@@ -384,7 +386,7 @@ class MemoryMapTest(unittest.TestCase):
                     endpoints[coords[1]] = label
         self.assertEqual(
             [endpoints[y] for y in sorted(endpoints)],
-            ["Box@12", "Box@12" if shared else "Box@34", "Box@34"],
+            ["Box@12", "Box@12" if is_shared else "Box@34", "Box@34"],
         )
 
     def test_reading_example(self) -> None:
@@ -588,18 +590,24 @@ class MemoryMapTest(unittest.TestCase):
         }
         cells, cards = [], []
         for rect in root.findall("{*}rect"):
-            x, y, w, h = (
+            point_x, point_y, width, height = (
                 int(rect.attrib[k]) for k in ("x", "y", "width", "height")
             )
             if rect.get("rx") == "3":
-                cells.append((x, y, x + w, y + h))
+                cells.append(
+                    (point_x, point_y, point_x + width, point_y + height)
+                )
             elif rect.get("rx") == "4":
-                cards.append((x, y, x + w, y + h))
+                cards.append(
+                    (point_x, point_y, point_x + width, point_y + height)
+                )
 
         origins = {}
         for row in (*expected, *plain):
-            x, y = labels[row]
-            cell = min(c for c in cells if c[0] > x and c[1] < y < c[3])
+            point_x, point_y = labels[row]
+            cell = min(
+                c for c in cells if c[0] > point_x and c[1] < point_y < c[3]
+            )
             origins[cell] = row
             left, top, right, bottom = cell
             contents = [
@@ -632,11 +640,13 @@ class MemoryMapTest(unittest.TestCase):
         actual = {}
         for arrow in root.findall("{*}path[@stroke-width='1.8']"):
             start, top_y, *turns = arrow.attrib["d"].split()
-            x, y = int(start[1:]), int(top_y)
-            self.assertIn((x, y), dots)
-            dots.remove((x, y))
+            point_x, point_y = int(start[1:]), int(top_y)
+            self.assertIn((point_x, point_y), dots)
+            dots.remove((point_x, point_y))
             (source,) = [
-                c for c in origins if c[0] < x < c[2] and c[1] < y < c[3]
+                c
+                for c in origins
+                if c[0] < point_x < c[2] and c[1] < point_y < c[3]
             ]
             row = origins[source]
             self.assertNotIn(row, actual)
@@ -644,25 +654,27 @@ class MemoryMapTest(unittest.TestCase):
             for turn in turns:
                 self.assertIn(turn[0], "HV")
                 end = int(turn[1:])
-                u, v = (end, y) if turn[0] == "H" else (x, end)
+                next_x, next_y = (
+                    (end, point_y) if turn[0] == "H" else (point_x, end)
+                )
                 for cell in cells:
                     if cell == source:
                         continue
                     left, top, right, bottom = cell
                     self.assertTrue(
-                        max(x, u) < left
-                        or min(x, u) > right
-                        or max(y, v) < top
-                        or min(y, v) > bottom,
+                        max(point_x, next_x) < left
+                        or min(point_x, next_x) > right
+                        or max(point_y, next_y) < top
+                        or min(point_y, next_y) > bottom,
                         (row, turn, cell),
                     )
-                x, y = u, v
+                point_x, point_y = next_x, next_y
 
             (actual[row],) = [
                 name
                 for name, (left, top, right, bottom) in targets.items()
-                if (x in (left, right) and top <= y <= bottom)
-                or (y in (top, bottom) and left <= x <= right)
+                if (point_x in (left, right) and top <= point_y <= bottom)
+                or (point_y in (top, bottom) and left <= point_x <= right)
             ]
         self.assertEqual(actual, expected)
         self.assertFalse(dots)
@@ -712,14 +724,17 @@ class MemoryMapTest(unittest.TestCase):
         )
         frame = core.Frame("0", "main", {"f": core.Reference("7")})
         for captured in (False, True):
-            obj = core.ObjectState(
+            lambda_state = core.ObjectState(
                 "Readerλ",
                 {"word": core.Reference("6")}
                 if captured
                 else core.Unavailable(),
                 lambda_method=method,
             )
-            heap = {"7": obj, "6": core.ObjectState("String", java.String("A"))}
+            heap = {
+                "7": lambda_state,
+                "6": core.ObjectState("String", java.String("A")),
+            }
             state = core.Snapshot((core.Thread("main", (frame,)),), heap)
             trace = dataclasses.replace(boxes(), steps=(state,))
             for layout in ("desktop", "compact"):
@@ -778,10 +793,10 @@ class MemoryMapTest(unittest.TestCase):
                 labels = {n.text: n.attrib for n in root.findall("{*}text")}
                 self.assertEqual(len(root.findall("{*}circle")), 6)
                 self.assertIn("null", labels)
-                for node, item in (("2", "1"), ("3", "4"), ("5", "6")):
+                for node, string_id in (("2", "1"), ("3", "4"), ("5", "6")):
                     self.assertLess(
                         int(labels[f"Node@{node}"]["x"]),
-                        int(labels[f"String@{item}"]["x"]),
+                        int(labels[f"String@{string_id}"]["x"]),
                     )
                 if layout == "compact":
                     self.assertLessEqual(int(root.attrib["width"]), 288)
@@ -856,7 +871,7 @@ class MemoryMapTest(unittest.TestCase):
 
     def test_shared_tips(self) -> None:
         """Keeps one dot per alias and one tip per shared string or array."""
-        for obj in (
+        for object_state in (
             core.ObjectState("String", java.String("Tea")),
             core.ObjectState("int[]", (java.Primitive("int", 42),)),
         ):
@@ -874,7 +889,8 @@ class MemoryMapTest(unittest.TestCase):
                 "java",
                 (
                     core.Snapshot(
-                        (core.Thread("t", (frame,)),), {"1": obj, "2": obj}
+                        (core.Thread("t", (frame,)),),
+                        {"1": object_state, "2": object_state},
                     ),
                 ),
             )
@@ -957,20 +973,23 @@ class MemoryMapTest(unittest.TestCase):
             for index in root.findall("{*}text[@text-anchor='middle']"):
                 if index.text not in ("0", "1"):
                     continue
-                x, y = int(index.attrib["x"]), int(index.attrib["y"])
+                label_x, label_y = (
+                    int(index.attrib["x"]),
+                    int(index.attrib["y"]),
+                )
                 cells = [
                     r
                     for r in root.findall("{*}rect[@rx='3']")
                     if int(r.attrib["y"])
-                    == y + (6 if layout == "desktop" else 5)
+                    == label_y + (6 if layout == "desktop" else 5)
                     and int(r.attrib["x"])
-                    < x
+                    < label_x
                     < int(r.attrib["x"]) + int(r.attrib["width"])
                 ]
                 self.assertEqual(len(cells), 1)
                 cell = cells[0]
                 self.assertAlmostEqual(
-                    x,
+                    label_x,
                     int(cell.attrib["x"]) + int(cell.attrib["width"]) / 2,
                     delta=0.5,
                 )
@@ -1228,12 +1247,12 @@ class MemoryMapTest(unittest.TestCase):
             Returns:
                 Decoded pixels for comparison with the PNG export.
             """
-            data = resvg_py.svg_to_bytes(
+            png_bytes = resvg_py.svg_to_bytes(
                 svg_string=ElementTree.tostring(root, encoding="unicode"),
                 skip_system_fonts=True,
                 font_files=[str(font)],
             )
-            with Image.open(io.BytesIO(data)) as image:
+            with Image.open(io.BytesIO(png_bytes)) as image:
                 return image.convert("RGBA")
 
         marked = pixels()

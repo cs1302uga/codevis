@@ -23,11 +23,16 @@ def _parameters(
     """
     args = node.args
     names = [arg.arg for arg in args.posonlyargs + args.args]
-    static = any(
+    is_static_method = any(
         isinstance(d, ast.Name) and d.id == "staticmethod"
         for d in node.decorator_list
     )
-    if is_method and not static and names and names[0] in {"self", "cls"}:
+    if (
+        is_method
+        and not is_static_method
+        and names
+        and names[0] in {"self", "cls"}
+    ):
         names.pop(0)
     if args.vararg:
         names.append("*" + args.vararg.arg)
@@ -55,19 +60,20 @@ def _result_section(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
     section = None
     pending: list[ast.AST] = list(node.body)
     while pending:
-        item = pending.pop()
-        if isinstance(item, (ast.ClassDef, ast.Lambda, *_FUNCTIONS)):
+        statement = pending.pop()
+        if isinstance(statement, (ast.ClassDef, ast.Lambda, *_FUNCTIONS)):
             continue
-        if isinstance(item, (ast.Yield, ast.YieldFrom)):
+        if isinstance(statement, (ast.Yield, ast.YieldFrom)):
             return "Yields"
-        if isinstance(item, ast.Return):
-            value = item.value
-            if value is None or (
-                isinstance(value, ast.Constant) and value.value is None
+        if isinstance(statement, ast.Return):
+            return_expression = statement.value
+            if return_expression is None or (
+                isinstance(return_expression, ast.Constant)
+                and return_expression.value is None
             ):
                 continue
             section = "Returns"
-        pending.extend(ast.iter_child_nodes(item))
+        pending.extend(ast.iter_child_nodes(statement))
     return section
 
 

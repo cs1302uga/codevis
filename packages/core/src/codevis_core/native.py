@@ -56,11 +56,11 @@ def _cursor(cursor: capture.InputCursor) -> _Record:
     }
 
 
-def _value(item: snapshots.Value, language: str) -> _Record:
+def _value(slot: snapshots.Value, language: str) -> _Record:
     """Encodes one guest value without converting floating-point bits.
 
     Args:
-        item: A recorded slot.
+        slot: A recorded slot.
         language: Language of the recording.
 
     Returns:
@@ -69,7 +69,7 @@ def _value(item: snapshots.Value, language: str) -> _Record:
     Raises:
         ValueError: The value belongs to another language.
     """
-    match item:
+    match slot:
         case snapshots.Reference(key):
             return {"kind": "ref", "id": key}
         case snapshots.UncertainReference(handle):
@@ -114,14 +114,14 @@ def _bindings(
     Raises:
         ValueError: A value does not belong to this language.
     """
-    result = {key: _value(value, language) for key, value in slots.items()}
+    result = {key: _value(binding, language) for key, binding in slots.items()}
     if declarations and language != "java":
         raise ValueError("Unexpected Java declarations")
     for key, declaration in declarations.items():
-        info: _Record = {"type_name": declaration.type_name}
+        declaration_record: _Record = {"type_name": declaration.type_name}
         if declaration.final is not None:
-            info["final"] = declaration.final
-        result[key]["declaration"] = info
+            declaration_record["final"] = declaration.final
+        result[key]["declaration"] = declaration_record
     return result
 
 
@@ -164,8 +164,8 @@ def _state(state: snapshots.ObjectState, language: str) -> _Record:
         record.update(
             kind="map",
             entries=[
-                [_value(key, language), _value(value, language)]
-                for key, value in contents.entries
+                [_value(key, language), _value(mapped_slot, language)]
+                for key, mapped_slot in contents.entries
             ],
         )
     elif isinstance(contents, java.String):
@@ -186,14 +186,14 @@ def _state(state: snapshots.ObjectState, language: str) -> _Record:
 
 
 def _step(
-    step: snapshots.Snapshot, language: str, *, include_cause: bool
+    step: snapshots.Snapshot, language: str, *, should_include_cause: bool
 ) -> _Record:
     """Encodes one self-contained snapshot with separate stream boundaries.
 
     Args:
         step: One committed observation.
         language: Language of the recording.
-        include_cause: Whether every step must carry its cause.
+        should_include_cause: Whether every step must carry its cause.
 
     Returns:
         A record whose references use the original IDs.
@@ -233,7 +233,7 @@ def _step(
     }
     if step.triggering_thread_id is not None:
         record["triggering_thread_id"] = step.triggering_thread_id
-    if include_cause:
+    if should_include_cause:
         cause = step.cause
         record["cause"] = {"kind": cause[0]}
         if cause[0] == "method_exit":
@@ -313,7 +313,11 @@ def _encode(trace: snapshots.Trace) -> bytes:
             "stderr": dataclasses.asdict(trace.stderr),
         },
         "steps": [
-            _step(step, trace.language, include_cause=_STEP_CAUSE in features)
+            _step(
+                step,
+                trace.language,
+                should_include_cause=_STEP_CAUSE in features,
+            )
             for step in trace.steps
         ],
         "capture": facts,
@@ -340,16 +344,16 @@ def dumps(trace: snapshots.Trace, *, discard_extensions: bool = False) -> bytes:
     """
     if type(discard_extensions) is not bool:
         raise TypeError("Expected boolean discard permission")
-    data = _encode(trace)
+    encoded_trace = _encode(trace)
     if trace._native_source is not None:
         original, digest = trace._native_source
-        if hashlib.sha256(data).digest() == digest:
+        if hashlib.sha256(encoded_trace).digest() == digest:
             return original
         if not discard_extensions:
             raise UnsafeEditError(
                 "Editing this trace requires discarding optional data"
             )
-    return data
+    return encoded_trace
 
 
 def save(
@@ -371,16 +375,16 @@ def save(
         ValueError: The trace is incompatible or an edit would lose data.
         TypeError: The discard flag is not a boolean.
     """
-    data = dumps(trace, discard_extensions=discard_extensions)
+    encoded_trace = dumps(trace, discard_extensions=discard_extensions)
     with pathlib.Path(path).open("xb") as output:
-        output.write(data)
+        output.write(encoded_trace)
 
 
-def _integer(value: Any) -> int:
+def _integer(raw: Any) -> int:
     """Reads a signed decimal payload without changing Python's digit limit.
 
     Args:
-        value: An integer encoded as text.
+        raw: An integer encoded as text.
 
     Returns:
         Its exact integer value.
@@ -388,11 +392,9 @@ def _integer(value: Any) -> int:
     Raises:
         ValueError: The payload is not a decimal integer string.
     """
-    if not isinstance(value, str) or not re.fullmatch(
-        r"-?(0|[1-9][0-9]*)", value
-    ):
+    if not isinstance(raw, str) or not re.fullmatch(r"-?(0|[1-9][0-9]*)", raw):
         raise ValueError("Expected a decimal integer string")
-    return int(decimal.Decimal(value))
+    return int(decimal.Decimal(raw))
 
 
 class _Reader:
@@ -405,7 +407,7 @@ class _Reader:
             language: Document's declared language.
         """
         self._language = language
-        self._extensions = False
+        self._has_extensions = False
 
     def _take_extensions(self, record: _Record) -> None:
         """Marks opaque data for retention outside the typed observations.
@@ -421,7 +423,7 @@ class _Reader:
             extensions = _json.record(record.pop("extensions"))
             if any(not namespace.strip() for namespace in extensions):
                 raise ValueError("Empty extension name")
-            self._extensions = True
+            self._has_extensions = True
 
     def _record(self, raw: Any, required: str, optional: str = "") -> _Record:
         """Validates a record before constructing its typed counterpart.
@@ -446,8 +448,8 @@ class _Reader:
             raise ValueError(f"Missing fields {sorted(missing)}")
         if extra:
             raise ValueError(f"Unexpected fields {sorted(extra)}")
-        for field, value in record.items():
-            if value is None:
+        for field, field_payload in record.items():
+            if field_payload is None:
                 raise ValueError(f"Unexpected null in {field}")
         return record
 
@@ -466,8 +468,12 @@ class _Reader:
         if _json.record(raw).get("kind") == "unknown":
             self._record(raw, "kind")
             return capture.InputCursor()
-        item = self._record(raw, "kind position unit")
-        return capture.InputCursor(item["kind"], item["position"], item["unit"])
+        cursor_record = self._record(raw, "kind position unit")
+        return capture.InputCursor(
+            cursor_record["kind"],
+            cursor_record["position"],
+            cursor_record["unit"],
+        )
 
     def _value(self, raw: Any) -> snapshots.Value:
         """Reads one tagged value, enforcing guest-specific representations.
@@ -502,8 +508,8 @@ class _Reader:
                 self._record(raw, "kind")
                 return python.NoneValue()
             case "primitive" if self._language == "java":
-                item = self._record(raw, "kind type value")
-                name, payload = item["type"], item["value"]
+                slot_record = self._record(raw, "kind type value")
+                name, payload = slot_record["type"], slot_record["value"]
                 if name in ("byte", "short", "int", "long"):
                     payload = _integer(payload)
                 return java.Primitive(name, payload)
@@ -528,15 +534,18 @@ class _Reader:
         """
         values = {}
         declarations = {}
-        for key, item in _json.record(raw).items():
-            if self._language == "java" and "declaration" in _json.record(item):
-                info = self._record(
-                    item.pop("declaration"), "type_name", "final"
+        for key, raw_slot in _json.record(raw).items():
+            if self._language == "java" and "declaration" in _json.record(
+                raw_slot
+            ):
+                declaration_record = self._record(
+                    raw_slot.pop("declaration"), "type_name", "final"
                 )
                 declarations[key] = java.Declaration(
-                    info["type_name"], info.get("final")
+                    declaration_record["type_name"],
+                    declaration_record.get("final"),
                 )
-            values[key] = self._value(item)
+            values[key] = self._value(raw_slot)
         return values, declarations
 
     def _state(self, raw: Any) -> snapshots.ObjectState:
@@ -552,56 +561,61 @@ class _Reader:
             ValueError: The object representation is invalid.
             TypeError: A boxed payload is not a primitive.
         """
-        item = _json.record(raw)
-        name = item.get("type")
+        object_record = _json.record(raw)
+        name = object_record.get("type")
         if not isinstance(name, str) or not name:
             raise ValueError("Missing object type")
         declarations = {}
         method = None
-        match item.get("kind"):
+        match object_record.get("kind"):
             case "lambda" if self._language == "java":
-                self._record(item, "type kind sam", "fields")
-                method = java.Lambda(item["sam"])
-                if "fields" in item:
-                    contents, declarations = self._bindings(item["fields"])
+                self._record(object_record, "type kind sam", "fields")
+                method = java.Lambda(object_record["sam"])
+                if "fields" in object_record:
+                    contents, declarations = self._bindings(
+                        object_record["fields"]
+                    )
                 else:
                     contents = snapshots.Unavailable()
             case "object":
-                self._record(item, "type kind fields")
-                contents, declarations = self._bindings(item["fields"])
+                self._record(object_record, "type kind fields")
+                contents, declarations = self._bindings(object_record["fields"])
             case "array" | "set" if (
-                item["kind"] == "array" or self._language == "java"
+                object_record["kind"] == "array" or self._language == "java"
             ):
-                self._record(item, "type kind elements")
+                self._record(object_record, "type kind elements")
                 elements = tuple(
-                    self._value(v) for v in _json.array(item["elements"])
+                    self._value(v)
+                    for v in _json.array(object_record["elements"])
                 )
                 contents = (
-                    java.Set(elements) if item["kind"] == "set" else elements
+                    java.Set(elements)
+                    if object_record["kind"] == "set"
+                    else elements
                 )
             case "map" if self._language == "java":
-                self._record(item, "type kind entries")
+                self._record(object_record, "type kind entries")
                 entries = []
-                for pair in _json.array(item["entries"]):
-                    key, value = _json.array(pair)
-                    entries.append((self._value(key), self._value(value)))
+                for pair in _json.array(object_record["entries"]):
+                    key, mapped_slot = _json.array(pair)
+                    entries.append((self._value(key), self._value(mapped_slot)))
                 contents = java.Map(tuple(entries))
             case "string" if self._language == "java":
-                self._record(item, "type kind value")
-                contents = java.String(item["value"])
+                self._record(object_record, "type kind value")
+                contents = java.String(object_record["value"])
             case "box" if self._language == "java":
-                self._record(item, "type kind value")
-                contents = self._value(item["value"])
+                self._record(object_record, "type kind value")
+                contents = self._value(object_record["value"])
                 if not isinstance(contents, java.Primitive):
                     raise TypeError("Expected a boxed Java primitive")
             case "integer" if self._language == "python" and name == "int":
-                self._record(item, "type kind value")
-                contents = python.Integer(_integer(item["value"]))
+                self._record(object_record, "type kind value")
+                contents = python.Integer(_integer(object_record["value"]))
             case "omitted":
-                self._record(item, "type kind", "reason")
-                contents = snapshots.Omitted(item.get("reason"))
+                self._record(object_record, "type kind", "reason")
+                contents = snapshots.Omitted(object_record.get("reason"))
             case "unavailable":
-                self._record(item, "type kind")
+                self._record(object_record, "type kind")
                 contents = snapshots.Unavailable()
             case _:
                 raise ValueError(f"Invalid object state for {name}")
@@ -627,10 +641,10 @@ class _Reader:
             required += " cause"
         if _MULTITHREAD in features:
             required += " triggering_thread_id"
-        item = self._record(raw, required, "statics")
+        step_record = self._record(raw, required, "statics")
         cause: java.Cause = ("unknown",)
         if _STEP_CAUSE in features:
-            event = _json.record(item["cause"])
+            event = _json.record(step_record["cause"])
             if event.get("kind") == "method_exit":
                 self._record(event, "kind call_id is_entry_invocation")
                 cause = (
@@ -641,9 +655,9 @@ class _Reader:
             else:
                 self._record(event, "kind")
                 cause = (event["kind"],)
-        counts = self._record(item["visible_chunks"], "stdout stderr")
+        counts = self._record(step_record["visible_chunks"], "stdout stderr")
         threads = []
-        for thread in _json.array(item["threads"]):
+        for thread in _json.array(step_record["threads"]):
             self._record(
                 thread,
                 "id frames name state"
@@ -672,20 +686,20 @@ class _Reader:
                     state=thread.get("state"),
                 )
             )
-        statics, declarations = self._bindings(item.get("statics", {}))
+        statics, declarations = self._bindings(step_record.get("statics", {}))
         return snapshots.Snapshot(
             tuple(threads),
             {
                 key: self._state(v)
-                for key, v in _json.record(item["objects"]).items()
+                for key, v in _json.record(step_record["objects"]).items()
             },
             statics,
             declarations=declarations,
-            input=self._cursor(item["input"]),
+            input=self._cursor(step_record["input"]),
             stdout_chunks=counts["stdout"],
             stderr_chunks=counts["stderr"],
             cause=cause,
-            triggering_thread_id=item.get("triggering_thread_id"),
+            triggering_thread_id=step_record.get("triggering_thread_id"),
         )
 
     def _stream(self, raw: Any) -> capture.OutputStream:
@@ -701,9 +715,10 @@ class _Reader:
             ValueError: The stream structure is malformed.
             TypeError: A chunk or truncation flag has the wrong type.
         """
-        item = self._record(raw, "chunks truncated")
+        stream_record = self._record(raw, "chunks truncated")
         return capture.OutputStream(
-            tuple(_json.array(item["chunks"])), item["truncated"]
+            tuple(_json.array(stream_record["chunks"])),
+            stream_record["truncated"],
         )
 
     def read(self, doc: _Record, original: bytes) -> snapshots.Trace:
@@ -781,7 +796,7 @@ class _Reader:
         )
         if sorted(features) != sorted(_features(trace, outcome)):
             raise ValueError("Required features disagree with trace contents")
-        if self._extensions or version["minor"] > 0:
+        if self._has_extensions or version["minor"] > 0:
             digest = hashlib.sha256(_encode(trace)).digest()
             return dataclasses.replace(trace, _native_source=(original, digest))
         return trace
