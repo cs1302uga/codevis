@@ -398,13 +398,13 @@ def program(
             classes[compiled_class.name] = compiled_class
     for source_path in sub.sources:
         entries = [
-            (c, sig)
-            for c in classes.values()
-            if c.file == source_path
-            and not re.search(r"\$\d", c.name)
-            and sub.job.main_class in (None, c.name)
-            for name, sig in c.methods
-            if name == "main" and sig in _MAIN
+            (candidate, signature)
+            for candidate in classes.values()
+            if candidate.file == source_path
+            and not re.search(r"\$\d", candidate.name)
+            and sub.job.main_class in (None, candidate.name)
+            for name, signature in candidate.methods
+            if name == "main" and signature in _MAIN
         ]
         if len(entries) == 1:
             return Program(classes, *entries[0])

@@ -39,22 +39,22 @@ def text(reader: Reader) -> str:
     )
 
 
-def typename(sig: str) -> str:
+def typename(signature: str) -> str:
     """Converts a JVM descriptor to a Java type name.
 
     Args:
-        sig: Field or class descriptor.
+        signature: Field or class descriptor.
 
     Returns:
         Qualified Java name with array suffixes.
     """
-    base = sig.lstrip("[")
+    base = signature.lstrip("[")
     name = (
         _PRIMITIVES[base][0]
         if base in _PRIMITIVES
         else base[1:-1].replace("/", ".")
     )
-    return name + "[]" * (len(sig) - len(base))
+    return name + "[]" * (len(signature) - len(base))
 
 
 def check(options: dict[str, Any], name: str, count: int, reason: str) -> None:
@@ -123,15 +123,15 @@ class Frames:
             Call IDs in stack order.
         """
         active = self._active.setdefault(thread, [])
-        for depth, (_, cls, mid, _) in enumerate(stack):
-            key = (cls, mid)
+        for depth, (_, class_id, method_id, _) in enumerate(stack):
+            key = (class_id, method_id)
             if depth < len(active) and active[depth][0] != key:
                 del active[depth:]
             if depth == len(active):
                 active.append((key, str(self._next)))
                 self._next += 1
         del active[len(stack) :]
-        return [cid for _, cid in active]
+        return [call_id for _, call_id in active]
 
     def enter(self, thread: int, key: Method) -> None:
         """Discards stale invocations at or below the new call's depth.
@@ -147,7 +147,9 @@ class Frames:
         active = self._active.get(thread, [])
         if any(method == key for method, _ in active):
             vm = self._vm
-            count = vm.command(11, 7, integer(thread, vm.obj)).num(4)
+            count = vm.command(11, 7, integer(thread, vm.object_id_bytes)).num(
+                4
+            )
             stack = self.stack(thread, count)
             del active[len(stack) - 1 :]
 
@@ -165,14 +167,16 @@ class Frames:
             return []
         vm = self._vm
         frame_reply = vm.command(
-            11, 6, integer(thread, vm.obj) + integer(0) + integer(count)
+            11,
+            6,
+            integer(thread, vm.object_id_bytes) + integer(0) + integer(count),
         )
         frames = []
         for _ in range(frame_reply.num(4)):
-            frame = frame_reply.num(vm.frame)
-            cls, mid, offset = vm.location(frame_reply)
-            if cls in self.classes:
-                frames.append((frame, cls, mid, offset))
+            frame = frame_reply.num(vm.frame_id_bytes)
+            class_id, method_id, offset = vm.location(frame_reply)
+            if class_id in self.classes:
+                frames.append((frame, class_id, method_id, offset))
         return frames[::-1]
 
     def prepare(self, class_id: int, source: ClassFile) -> None:
@@ -184,11 +188,11 @@ class Frames:
         """
         self.classes[class_id] = source
         vm = self._vm
-        reply = vm.command(2, 4, integer(class_id, vm.ref))
+        reply = vm.command(2, 4, integer(class_id, vm.type_id_bytes))
         self._statics[class_id] = []
         self._instances[class_id] = []
         for _ in range(reply.num(4)):
-            field_id = reply.num(vm.field)
+            field_id = reply.num(vm.field_id_bytes)
             name, descriptor = text(reply), text(reply)
             flags = reply.num(4)
             if flags & 0x0008:
@@ -220,7 +224,9 @@ class Frames:
                         name = f"{self.classes[owner].name}.{name}"
                     seen.add(name)
                     fields.append((field_id, name, descriptor, is_final))
-                owner = vm.command(3, 1, integer(owner, vm.ref)).num(vm.ref)
+                owner = vm.command(3, 1, integer(owner, vm.type_id_bytes)).num(
+                    vm.type_id_bytes
+                )
             self._layouts[class_id] = fields
         return self._layouts[class_id]
 
@@ -234,10 +240,12 @@ class Frames:
             VM type ID and JVM reference signature.
         """
         vm = self._vm
-        reply = vm.command(9, 1, integer(object_id, vm.obj))
+        reply = vm.command(9, 1, integer(object_id, vm.object_id_bytes))
         reply.take(1)
-        class_id = reply.num(vm.ref)
-        return class_id, text(vm.command(2, 1, integer(class_id, vm.ref)))
+        class_id = reply.num(vm.type_id_bytes)
+        return class_id, text(
+            vm.command(2, 1, integer(class_id, vm.type_id_bytes))
+        )
 
     def _type_name(self, descriptor: str) -> str:
         """Formats a type without changing the identity of its declaring class.
@@ -269,14 +277,14 @@ class Frames:
         )
 
     def _value(
-        self, reader: Reader, tag: str, sig: str, pending: Pending
+        self, reader: Reader, tag: str, signature: str, pending: Pending
     ) -> tuple:
         """Reads a value, reserving each new ID before following its edges.
 
         Args:
             reader: Response positioned after the value tag.
             tag: JDWP type character.
-            sig: Declared descriptor used for null.
+            signature: Declared descriptor used for null.
             pending: Unread objects with their runtime type IDs and descriptors.
 
         Returns:
@@ -294,10 +302,10 @@ class Frames:
                 return ("primitive", name, raw.hex())
             return ("primitive", name, signed_number)
         vm = self._vm
-        oid = reader.num(vm.obj)
-        if not oid:
-            return ("null", self._type_name(sig))
-        key = str(oid)
+        object_id = reader.num(vm.object_id_bytes)
+        if not object_id:
+            return ("null", self._type_name(signature))
+        key = str(object_id)
         if key not in self.objects:
             check(
                 self._options,
@@ -305,7 +313,7 @@ class Frames:
                 len(self.objects) + 1,
                 "heap_limit",
             )
-            class_id, actual = self.reference_type(oid)
+            class_id, actual = self.reference_type(object_id)
             kind = self._type_name(actual)
             self.objects[key] = ("unavailable", kind)
             limit_bytes = self._options["max_snapshot_bytes"]
@@ -318,20 +326,23 @@ class Frames:
                     else limit_bytes - self.string_bytes + 4
                 )
                 reply = vm.command(
-                    10, 1, integer(oid, vm.obj), max_reply_bytes=remaining_bytes
+                    10,
+                    1,
+                    integer(object_id, vm.object_id_bytes),
+                    max_reply_bytes=remaining_bytes,
                 )
                 self.string_bytes += reply.getbuffer().nbytes - 4
                 self.objects[key] = ("string", kind, text(reply))
             elif actual.startswith("[") or class_id in self.classes:
-                pending.append((oid, class_id, actual))
+                pending.append((object_id, class_id, actual))
         return ("ref", key)
 
-    def _table(self, cls: int, mid: int) -> list[Local]:
+    def _table(self, class_id: int, method_id: int) -> list[Local]:
         """Caches local scopes per method, including empty synthetic methods.
 
         Args:
-            cls: Reference type ID.
-            mid: Method ID.
+            class_id: Reference type ID.
+            method_id: Method ID.
 
         Returns:
             Scope intervals, names, descriptors, slots and final modifiers.
@@ -339,13 +350,16 @@ class Frames:
         Raises:
             ProtocolError: Debugger error other than absent debug data.
         """
-        key = cls, mid
+        key = class_id, method_id
         if key not in self._variables:
             vm = self._vm
             rows = []
             try:
                 table_reply = vm.command(
-                    6, 2, integer(cls, vm.ref) + integer(mid, vm.method)
+                    6,
+                    2,
+                    integer(class_id, vm.type_id_bytes)
+                    + integer(method_id, vm.method_id_bytes),
                 )
             except ProtocolError as exc:
                 if exc.args != (101,):
@@ -354,8 +368,8 @@ class Frames:
                 table_reply.take(4)
                 for _ in range(table_reply.num(4)):
                     start = table_reply.num(8)
-                    name, sig = text(table_reply), text(table_reply)
-                    is_final = self.classes[cls].finality(
+                    name, signature = text(table_reply), text(table_reply)
+                    is_final = self.classes[class_id].finality(
                         self.methods[key], name, start
                     )
                     rows.append(
@@ -363,7 +377,7 @@ class Frames:
                             start,
                             start + table_reply.num(4),
                             name,
-                            sig,
+                            signature,
                             table_reply.num(4),
                             is_final,
                         )
@@ -384,19 +398,19 @@ class Frames:
         vm = self._vm
         calls = []
         pending: Pending = []
-        for cid, (frame, cls, mid, off) in zip(
+        for call_id, (frame, class_id, method_id, offset) in zip(
             self.identify(thread, stack), stack, strict=True
         ):
-            name, sig = self.methods[cls, mid]
-            source = self.classes[cls]
-            lines = source.methods[name, sig]
-            line = next((n for n, at in reversed(lines) if at <= off), None)
+            name, signature = self.methods[class_id, method_id]
+            source = self.classes[class_id]
+            lines = source.methods[name, signature]
+            line = next((n for n, at in reversed(lines) if at <= offset), None)
             visible = [
                 (var, desc, slot, is_final)
                 for start, end, var, desc, slot, is_final in self._table(
-                    cls, mid
+                    class_id, method_id
                 )
-                if start <= off < end
+                if start <= offset < end
                 and not (
                     name == "main"
                     and slot == 0
@@ -406,8 +420,8 @@ class Frames:
             self._charge(1 + len(visible))
             bindings = {}
             if visible:
-                request_bytes = integer(thread, vm.obj) + integer(
-                    frame, vm.frame
+                request_bytes = integer(thread, vm.object_id_bytes) + integer(
+                    frame, vm.frame_id_bytes
                 )
                 request_bytes += integer(len(visible)) + b"".join(
                     integer(slot) + desc[0].encode()
@@ -432,7 +446,7 @@ class Frames:
                             observed,
                         )
                     )
-            calls.append((cid, name, bindings, source.file, line))
+            calls.append((call_id, name, bindings, source.file, line))
         self._expand(pending)
         return tuple(calls)
 
@@ -462,9 +476,11 @@ class Frames:
             return {}
         self._charge(len(fields))
         vm = self._vm
-        request = integer(owner_id, vm.ref if is_static else vm.obj)
+        request = integer(
+            owner_id, vm.type_id_bytes if is_static else vm.object_id_bytes
+        )
         request += integer(len(fields)) + b"".join(
-            integer(field_id, vm.field) for field_id, _, _, _ in fields
+            integer(field_id, vm.field_id_bytes) for field_id, _, _, _ in fields
         )
         reply = (
             vm.command(2, 6, request)
@@ -526,7 +542,7 @@ class Frames:
                     fields,
                 )
                 continue
-            array_id = integer(object_id, vm.obj)
+            array_id = integer(object_id, vm.object_id_bytes)
             length = vm.command(13, 1, array_id).num(4)
             self._charge(length)
             elements = []
