@@ -8,8 +8,9 @@ guest or expose private data.
   identity, omission reasons and native round trips independently.
 - Check batch order and publication after cancellation. Inspect recovery
   access, preserved output and the difference between capture and rendering.
-- Challenge clean-room inputs, license notices and the identity of release
-  artifacts. Flag workflows that run PR code with write privileges.
+- Check tracer behavior against independent expectations. Verify source
+  provenance, applicable notices and the identity of release artifacts.
+  Flag workflows that run PR code with write privileges.
 - Require a failing example for a proposed rule change and a harmless
   refactor that should pass. Check public behavior before internal details.
 

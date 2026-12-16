@@ -1,1 +1,430 @@
-"""Standalone Java tracer package. No operations are available yet."""
+"""Discover breakpoints and trace trusted Java programs in fresh guest JVMs."""
+
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Self
+
+from ._model import (
+    LIMITS,
+    Capture,
+    Context,
+    DiscoveryError,
+    Job,
+    Location,
+    PathLike,
+    Result,
+    SessionOptions,
+    Step,
+    StopError,
+    TraceOptions,
+)
+from ._run import Guest, compile_java
+from ._source import Submission, prepare, program
+
+__all__ = [
+    "Capture",
+    "Context",
+    "DiscoveryError",
+    "Job",
+    "Location",
+    "Result",
+    "Session",
+    "SessionOptions",
+    "Step",
+    "TraceOptions",
+    "breakpoints",
+    "trace",
+    "trace_file",
+]
+
+
+def _jdk(home: PathLike | None) -> Path:
+    """Selects one full JDK before launching any jobs.
+
+    Args:
+        home: Explicit JDK or None for environment selection.
+
+    Returns:
+        Absolute JDK bin directory.
+
+    Raises:
+        ValueError: The selected home lacks the compiler or launcher.
+    """
+    if home is None:
+        home = os.environ.get("JAVA_HOME") or None
+    if home is None:
+        java = shutil.which("java")
+        if java is None:
+            raise ValueError("No JDK found")
+        home = Path(java).resolve().parent.parent
+        if str(home) == "/usr" and Path("/usr/libexec/java_home").exists():
+            home = subprocess.check_output(
+                ["/usr/libexec/java_home"], text=True
+            ).strip()
+    root = Path(home).resolve()
+    bin_dir = root / "bin"
+    ext = ".exe" if os.name == "nt" else ""
+    if not all(
+        os.access(bin_dir / (tool + ext), os.X_OK) for tool in ("java", "javac")
+    ) or not any(
+        (root / f).is_file()
+        for f in (
+            "lib/server/libjvm.dylib",
+            "lib/server/libjvm.so",
+            "bin/server/jvm.dll",
+        )
+    ):
+        raise ValueError(f"Expected a full JDK at {home}")
+    return bin_dir
+
+
+def _context(job: Job, opts: dict[str, Any]) -> Context:
+    """Initializes measurements before compilation.
+
+    Args:
+        job: Immutable request.
+        opts: Resolved settings.
+
+    Returns:
+        Facts for a job with no recording yet.
+    """
+    selection = "final"
+    if opts["all_breakpoints"]:
+        selection = "chronological"
+    elif opts["breakpoints"]:
+        selection = (
+            "accumulated" if opts["accumulate_breakpoints"] else "latest"
+        )
+    return Context(
+        selection,
+        {k: opts[k] for k in LIMITS},
+        {
+            "snapshotsCaptured": 0,
+            "snapshotsRetained": 0,
+            "retainedBytes": 0,
+            "droppedSnapshots": 0,
+            "elapsedMillis": 0,
+            "stdoutBytes": None,
+            "stderrBytes": None,
+        },
+        job.args,
+        None,
+        None,
+        None,
+        None,
+        None,
+        ("", ""),
+    )
+
+
+def _failure(stop: StopError, context: Context) -> Result:
+    """Classifies a pre-guest failure without a recording.
+
+    Args:
+        stop: Controlled disposition and optional diagnostic.
+        context: Initial job facts.
+
+    Returns:
+        Result with absent guest evidence.
+    """
+    reason = stop.args[0]
+    phase = "source" if reason.startswith("source") else "compile"
+    status = "stopped" if reason.endswith("_limit") else "failed"
+    if reason == "source_analysis_timeout":
+        status, phase = "stopped", "trace"
+    if reason == "cancelled":
+        status = "cancelled"
+    return Result(
+        status,
+        reason,
+        phase,
+        None,
+        (str(stop.args[-1]),),
+        None,
+        None,
+        None,
+        context,
+    )
+
+
+class Session:
+    """Shares JDK selection and JVM slots across independent requests."""
+
+    def __init__(self, options: SessionOptions | None = None) -> None:
+        """Validates the JDK and session defaults without starting a guest.
+
+        Args:
+            options: Fixed resource settings and inherited job limits.
+
+        Raises:
+            TypeError: Invalid options type.
+            ValueError: Invalid JDK installation.
+        """
+        if options is not None and not isinstance(options, SessionOptions):
+            raise TypeError("Expected SessionOptions")
+        self._settings = options or SessionOptions()
+        defaults = self._settings.resolve(None)
+        self._java = _jdk(defaults["jdk_home"])
+        self._max = defaults["max_jvms"]
+        self._slots = threading.BoundedSemaphore(self._max)
+        self._closed = threading.Event()
+        self._condition = threading.Condition()
+        self._active = 0
+
+    def __enter__(self) -> Self:
+        """Returns this session.
+
+        Returns:
+            Open session.
+        """
+        self._check()
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        """Cancels unfinished requests before leaving the context.
+
+        Args:
+            *args: Context manager exception details.
+        """
+        self.close()
+
+    def _check(self) -> None:
+        """Checks admission.
+
+        Raises:
+            RuntimeError: The session has closed.
+        """
+        if self._closed.is_set():
+            raise RuntimeError("Session closed")
+
+    def close(self) -> None:
+        """Rejects new work and waits for all owned processes to be reaped."""
+        with self._condition:
+            self._closed.set()
+            self._condition.wait_for(lambda: self._active == 0)
+
+    def _prepare(self, job: Job) -> Submission | Result:
+        """Freezes source inputs and converts content errors to job results.
+
+        Args:
+            job: Request under validation.
+
+        Returns:
+            Prepared submission or an admission failure.
+
+        Raises:
+            TypeError: Input is not a job.
+            OSError: Source path unavailable.
+        """
+        if not isinstance(job, Job):
+            raise TypeError("Expected Job")
+        opts = self._settings.resolve(job.options)
+        try:
+            return prepare(job, opts)
+        except UnicodeDecodeError as exc:
+            return _failure(
+                StopError("compile_error", str(exc)), _context(job, opts)
+            )
+        except StopError as exc:
+            return _failure(exc, _context(job, opts))
+
+    def _execute(
+        self, sub: Submission | Result, discovery: bool = False
+    ) -> Result | tuple[Location, ...]:
+        """Compiles and optionally runs one validated request under one slot.
+
+        Args:
+            sub: Frozen sources or their admission failure.
+            discovery: Stop after reading executable lines.
+
+        Returns:
+            Discovery locations or the typed result.
+        """
+        if isinstance(sub, Result):
+            return sub
+        context = _context(sub.job, sub.options)
+        with self._slots:
+            with self._condition:
+                if self._closed.is_set():
+                    return _failure(StopError("cancelled"), context)
+                self._active += 1
+            try:
+                with tempfile.TemporaryDirectory(prefix="codevis-") as folder:
+                    work = Path(folder)
+                    output = compile_java(sub, work, self._java, self._closed)
+                    start = time.monotonic()
+                    limit = None if discovery else sub.options["timeout_ms"]
+
+                    def checkpoint() -> None:
+                        """Stops mapping before a cancelled or late launch.
+
+                        Raises:
+                            StopError: Session closed or tracing budget spent.
+                        """
+                        if self._closed.is_set():
+                            raise StopError("cancelled")
+                        if limit is None:
+                            return
+                        elapsed = int((time.monotonic() - start) * 1000)
+                        if elapsed >= limit:
+                            context.counters["elapsedMillis"] = elapsed
+                            count = len(sub.files)
+                            unit = "unit" if count == 1 else "units"
+                            raise StopError(
+                                "source_analysis_timeout",
+                                f"Tracing deadline reached while analyzing "
+                                f"{count} compilation {unit}.",
+                            )
+
+                    compiled = program(sub, output, checkpoint)
+                    if discovery:
+                        return compiled.locations()
+                    checkpoint()
+                    return Guest(sub, compiled, self._closed, start).run(
+                        work, self._java, context
+                    )
+            except StopError as exc:
+                return _failure(exc, context)
+            finally:
+                with self._condition:
+                    self._active -= 1
+                    self._condition.notify_all()
+
+    def breakpoints(self, job: Job) -> tuple[Location, ...]:
+        """Compiles a submission without launching its guest.
+
+        Args:
+            job: Source-only request.
+
+        Returns:
+            Distinct executable lines in path and line order.
+
+        Raises:
+            ValueError: Request includes guest-only settings.
+            DiscoveryError: Source admission or compilation failed.
+            RuntimeError: Session closed.
+            TypeError: Invalid job type.
+        """
+        self._check()
+        if not isinstance(job, Job):
+            raise TypeError("Expected Job")
+        allowed = {
+            "compiler_heap_mib",
+            "source_roots",
+            "class_path",
+            "max_source_bytes",
+            "max_source_files",
+        }
+        if (
+            job.stdin
+            or job.args
+            or (job.options and set(job.options.values) - allowed)
+        ):
+            raise ValueError("Discovery requires source-only options")
+        result = self._execute(self._prepare(job), True)
+        if isinstance(result, Result):
+            raise DiscoveryError(result)
+        return result
+
+    def _one(self, sub: Submission | Result) -> Result:
+        """Executes one validated tracing job.
+
+        Args:
+            sub: Prepared job or source failure.
+
+        Returns:
+            One result with independent termination facts.
+        """
+        result = self._execute(sub)
+        assert isinstance(result, Result)
+        return result
+
+    def trace(self, job: Job) -> Result:
+        """Compiles and traces a trusted job in its own guest.
+
+        Args:
+            job: Text or file request.
+
+        Returns:
+            Observations or a job failure.
+
+        Raises:
+            RuntimeError: Session closed.
+            FileNotFoundError: Requested file missing.
+        """
+        self._check()
+        return self._one(self._prepare(job))
+
+    def trace_all(self, jobs: Iterable[Job]) -> tuple[Result, ...]:
+        """Validates the whole batch before starting any compilers.
+
+        Args:
+            jobs: Ordered independent requests.
+
+        Returns:
+            One result per job in submission order.
+
+        Raises:
+            RuntimeError: Session closed.
+            FileNotFoundError: Requested file missing.
+            KeyboardInterrupt: Interrupted after cancellation and cleanup.
+        """
+        self._check()
+        inputs = [self._prepare(job) for job in jobs]
+        with ThreadPoolExecutor(max_workers=self._max) as pool:
+            try:
+                return tuple(pool.map(self._one, inputs))
+            except KeyboardInterrupt:
+                self._closed.set()
+                raise
+
+
+def breakpoints(job: Job) -> tuple[Location, ...]:
+    """Discovers executable lines in a temporary session.
+
+    Args:
+        job: Source-only job.
+
+    Returns:
+        Ordered locations without guest execution.
+
+    Raises:
+        DiscoveryError: Job failure with diagnostics.
+    """
+    with Session() as session:
+        return session.breakpoints(job)
+
+
+def trace(source: str, **kwargs: Any) -> Result:
+    """Traces Java text in a temporary session.
+
+    Args:
+        source: Literal Java source or marked bundle.
+        **kwargs: Additional Job.from_text arguments.
+
+    Returns:
+        Result for one trusted submission.
+    """
+    with Session() as session:
+        return session.trace(Job.from_text(source, **kwargs))
+
+
+def trace_file(path: PathLike, **kwargs: Any) -> Result:
+    """Traces a Java file in a temporary session.
+
+    Args:
+        path: Submitted UTF-8 file.
+        **kwargs: Additional Job.from_file arguments.
+
+    Returns:
+        Result for one trusted submission.
+    """
+    with Session() as session:
+        return session.trace(Job.from_file(path, **kwargs))
