@@ -1,9 +1,25 @@
 """Read submitted Java frames while every guest thread is suspended."""
 
+import itertools
 from typing import Any
 
 from codevis_tracer_java import _model, _source, _wire
 
+_ELEMENT_BYTES = 64
+_LINKED_MAP = "Ljava/util/LinkedHashMap;"
+_LINKED_SET = "Ljava/util/LinkedHashSet;"
+_ENTRY = "Ljava/util/LinkedHashMap$Entry;"
+_OBJECT = "Ljava/lang/Object;"
+_TAG_BY_WRAPPER = {
+    "Ljava/lang/Boolean;": "Z",
+    "Ljava/lang/Byte;": "B",
+    "Ljava/lang/Character;": "C",
+    "Ljava/lang/Short;": "S",
+    "Ljava/lang/Integer;": "I",
+    "Ljava/lang/Long;": "J",
+    "Ljava/lang/Float;": "F",
+    "Ljava/lang/Double;": "D",
+}
 _PRIMITIVES = {
     "B": ("byte", 1),
     "Z": ("boolean", 1),
@@ -98,6 +114,7 @@ class Frames:
         self._statics: dict[int, list[Field]] = {}
         self._instances: dict[int, list[Field]] = {}
         self._layouts: dict[int, list[Field]] = {}
+        self._platform_layouts: dict[int, dict[tuple[str, str], int]] = {}
         self._variables: dict[Method, list[Local]] = {}
         self._active: dict[int, list[tuple[Method, str]]] = {}
         self._next = 0
@@ -108,7 +125,7 @@ class Frames:
     @property
     def minimum_bytes(self) -> int:
         """Minimum accounted bytes before encoding the completed step."""
-        return 256 + 128 * len(self.objects) + 64 * self.elements
+        return 256 + 128 * len(self.objects) + _ELEMENT_BYTES * self.elements
 
     def identify(self, thread: int, stack: list[Frame]) -> list[str]:
         """Keeps a stable prefix and allocates new IDs for new invocations.
@@ -179,6 +196,29 @@ class Frames:
                 frames.append((frame, class_id, method_id, offset))
         return frames[::-1]
 
+    def _declared_fields(
+        self, class_id: int
+    ) -> list[tuple[int, str, str, int]]:
+        """Reads field metadata declared directly by a class.
+
+        Args:
+            class_id: Prepared VM type ID.
+
+        Returns:
+            Field IDs, names, descriptors and access flags in VM order.
+        """
+        vm = self._vm
+        reply = vm.command(2, 4, _wire.integer(class_id, vm.type_id_bytes))
+        return [
+            (
+                reply.num(vm.field_id_bytes),
+                text(reply),
+                text(reply),
+                reply.num(4),
+            )
+            for _ in range(reply.num(4))
+        ]
+
     def prepare(self, class_id: int, source: _source.ClassFile) -> None:
         """Records the submitted class and its fields in declaration order.
 
@@ -187,14 +227,11 @@ class Frames:
             source: Compiled class metadata.
         """
         self.classes[class_id] = source
-        vm = self._vm
-        reply = vm.command(2, 4, _wire.integer(class_id, vm.type_id_bytes))
         self._statics[class_id] = []
         self._instances[class_id] = []
-        for _ in range(reply.num(4)):
-            field_id = reply.num(vm.field_id_bytes)
-            name, descriptor = text(reply), text(reply)
-            flags = reply.num(4)
+        for field_id, name, descriptor, flags in self._declared_fields(
+            class_id
+        ):
             if flags & 0x0008:
                 fields = self._statics[class_id]
                 name = f"{source.name}.{name}"
@@ -261,20 +298,39 @@ class Frames:
             return name.rsplit(".", 1)[-1]
         return name
 
+    def _check_elements(self, count: int) -> None:
+        """Checks the proposed cost before reading any element payloads.
+
+        Args:
+            count: Additional elements.
+
+        Raises:
+            StopError: The elements would exceed either snapshot budget.
+        """
+        check(
+            self._options,
+            "max_elements",
+            self.elements + count,
+            "element_limit",
+        )
+        check(
+            self._options,
+            "max_snapshot_bytes",
+            self.minimum_bytes + _ELEMENT_BYTES * count,
+            "snapshot_byte_limit",
+        )
+
     def _charge(self, count: int) -> None:
         """Reserves elements before fetching their payloads.
 
         Args:
             count: Additional elements.
+
+        Raises:
+            StopError: The elements would exceed either snapshot budget.
         """
+        self._check_elements(count)
         self.elements += count
-        check(self._options, "max_elements", self.elements, "element_limit")
-        check(
-            self._options,
-            "max_snapshot_bytes",
-            self.minimum_bytes,
-            "snapshot_byte_limit",
-        )
 
     def _value(
         self, reader: _source.Reader, tag: str, signature: str, pending: Pending
@@ -301,8 +357,24 @@ class Frames:
             if tag in "FD":
                 return ("primitive", name, raw.hex())
             return ("primitive", name, signed_number)
+        return self._reference(
+            reader.num(self._vm.object_id_bytes), signature, pending
+        )
+
+    def _reference(
+        self, object_id: int, signature: str, pending: Pending
+    ) -> tuple:
+        """Reserves a referenced object once, including collection members.
+
+        Args:
+            object_id: Target ID or zero for null.
+            signature: Declared descriptor for null.
+            pending: Objects awaiting inspection in this snapshot.
+
+        Returns:
+            Reference to the reserved object or a typed null.
+        """
         vm = self._vm
-        object_id = reader.num(vm.object_id_bytes)
         if not object_id:
             return ("null", self._type_name(signature))
         key = str(object_id)
@@ -333,7 +405,17 @@ class Frames:
                 )
                 self.string_bytes += reply.getbuffer().nbytes - 4
                 self.objects[key] = ("string", kind, text(reply))
-            elif actual.startswith("[") or class_id in self.classes:
+            elif (
+                actual.startswith("[")
+                or class_id in self.classes
+                or (
+                    self._options["inspection"] == "TRUSTED"
+                    and (
+                        actual in (_LINKED_MAP, _LINKED_SET)
+                        or actual in _TAG_BY_WRAPPER
+                    )
+                )
+            ):
                 pending.append((object_id, class_id, actual))
         return ("ref", key)
 
@@ -450,6 +532,42 @@ class Frames:
         self._expand(pending)
         return tuple(calls)
 
+    def _field_values(
+        self,
+        owner_id: int,
+        field_ids: tuple[int, ...],
+        *,
+        is_static: bool = False,
+    ) -> _source.Reader:
+        """Fetches tagged field values in request order.
+
+        Args:
+            owner_id: VM object or class ID.
+            field_ids: Instance or static fields to read together.
+            is_static: Whether the owner is a class.
+
+        Returns:
+            Reply positioned at the first tagged value.
+
+        Raises:
+            ProtocolError: The VM returned an inconsistent field count.
+        """
+        vm = self._vm
+        request = _wire.integer(
+            owner_id, vm.type_id_bytes if is_static else vm.object_id_bytes
+        )
+        request += _wire.integer(len(field_ids)) + b"".join(
+            _wire.integer(field_id, vm.field_id_bytes) for field_id in field_ids
+        )
+        reply = (
+            vm.command(2, 6, request)
+            if is_static
+            else vm.command(9, 2, request)
+        )
+        if reply.num(4) != len(field_ids):
+            raise _wire.ProtocolError("Wrong number of field values")
+        return reply
+
     def _bindings(
         self,
         owner_id: int,
@@ -475,31 +593,19 @@ class Frames:
         if not fields:
             return {}
         self._charge(len(fields))
-        vm = self._vm
-        request = _wire.integer(
-            owner_id, vm.type_id_bytes if is_static else vm.object_id_bytes
+        reply = self._field_values(
+            owner_id, tuple(field[0] for field in fields), is_static=is_static
         )
-        request += _wire.integer(len(fields)) + b"".join(
-            _wire.integer(field_id, vm.field_id_bytes)
-            for field_id, _, _, _ in fields
-        )
-        reply = (
-            vm.command(2, 6, request)
-            if is_static
-            else vm.command(9, 2, request)
-        )
-        if reply.num(4) != len(fields):
-            raise _wire.ProtocolError("Wrong number of field values")
-        bindings = {}
+        binding_by_name = {}
         for _, name, descriptor, is_final in fields:
             slot = self._value(reply, chr(reply.num(1)), descriptor, pending)
-            bindings[name] = (
+            binding_by_name[name] = (
                 "declared",
                 self._type_name(descriptor),
                 is_final,
                 slot,
             )
-        return bindings
+        return binding_by_name
 
     def statics(self) -> dict[str, tuple]:
         """Reads prepared classes in binary name order, including static roots.
@@ -521,11 +627,143 @@ class Frames:
         self._expand(pending)
         return bindings
 
+    def _platform_fields(self, class_id: int) -> dict[tuple[str, str], int]:
+        """Finds inherited instance fields of a known JDK class.
+
+        Args:
+            class_id: VM type ID in this recording.
+
+        Returns:
+            Field IDs keyed by name and descriptor, subclass first.
+        """
+        if class_id not in self._platform_layouts:
+            vm = self._vm
+            field_by_signature = {}
+            owner = class_id
+            while owner:
+                for field_id, name, signature, flags in self._declared_fields(
+                    owner
+                ):
+                    if not flags & 0x0008:
+                        field_by_signature.setdefault(
+                            (name, signature), field_id
+                        )
+                owner = vm.command(
+                    3, 1, _wire.integer(owner, vm.type_id_bytes)
+                ).num(vm.type_id_bytes)
+            self._platform_layouts[class_id] = field_by_signature
+        return self._platform_layouts[class_id]
+
+    def _collection(
+        self, object_id: int, class_id: int, descriptor: str, pending: Pending
+    ) -> tuple:
+        """Reads linked entries in encounter order without calling Map.get.
+
+        Args:
+            object_id: Suspended linked collection.
+            class_id: Exact JDK collection class.
+            descriptor: Runtime descriptor of the set or map.
+            pending: Newly reached logical members to inspect.
+
+        Returns:
+            A typed collection, or unavailable for an unknown layout or
+            inconsistent chain. Only a validated chain counts toward the
+            retained snapshot.
+
+        Raises:
+            StopError: The snapshot would exceed a capture limit.
+            ProtocolError: The VM rejected a read or returned a wrong count.
+        """
+        type_name = self._type_name(descriptor)
+        unavailable = ("unavailable", type_name)
+        is_set = descriptor == _LINKED_SET
+        object_id_bytes = self._vm.object_id_bytes
+        if is_set:
+            map_field_id = self._platform_fields(class_id).get(
+                ("map", "Ljava/util/HashMap;")
+            )
+            if map_field_id is None:
+                return unavailable
+            reply = self._field_values(object_id, (map_field_id,))
+            reply.take(1)
+            map_id = reply.num(object_id_bytes)
+            if not map_id:
+                return unavailable
+            map_class_id, actual = self.reference_type(map_id)
+            if actual != _LINKED_MAP:
+                return unavailable
+        else:
+            map_id, map_class_id = object_id, class_id
+        map_field_by_signature = self._platform_fields(map_class_id)
+        head_field_id = map_field_by_signature.get(("head", _ENTRY))
+        size_field_id = map_field_by_signature.get(("size", "I"))
+        if head_field_id is None or size_field_id is None:
+            return unavailable
+        reply = self._field_values(map_id, (head_field_id, size_field_id))
+        reply.take(1)
+        node_id = reply.num(object_id_bytes)
+        reply.take(1)
+        entry_count = int.from_bytes(reply.take(4), "big", signed=True)
+        if entry_count < 0 or bool(node_id) != bool(entry_count):
+            return unavailable
+        if not entry_count:
+            return ("set" if is_set else "map", type_name, ())
+        slot_count = entry_count if is_set else 2 * entry_count
+        self._check_elements(slot_count)
+
+        node_class_id, _ = self.reference_type(node_id)
+        node_field_by_signature = self._platform_fields(node_class_id)
+        after_field_id = node_field_by_signature.get(("after", _ENTRY))
+        key_field_id = node_field_by_signature.get(("key", _OBJECT))
+        value_field_id = node_field_by_signature.get(("value", _OBJECT))
+        if (
+            after_field_id is None
+            or key_field_id is None
+            or value_field_id is None
+        ):
+            return unavailable
+        field_ids = (
+            (after_field_id, key_field_id)
+            if is_set
+            else (after_field_id, key_field_id, value_field_id)
+        )
+        # Validate the entire chain before publishing any member IDs.
+        member_ids = []
+        for _ in range(entry_count):
+            if not node_id:
+                return unavailable
+            reply = self._field_values(node_id, field_ids)
+            reply.take(1)
+            node_id = reply.num(object_id_bytes)
+            reply.take(1)
+            member_ids.append(reply.num(object_id_bytes))
+            if not is_set:
+                reply.take(1)
+                member_ids.append(reply.num(object_id_bytes))
+        if node_id:
+            return unavailable
+        self.elements += slot_count
+        slots = (
+            self._reference(member_id, _OBJECT, pending)
+            for member_id in member_ids
+        )
+        if is_set:
+            return ("set", type_name, tuple(slots))
+        return (
+            "map",
+            type_name,
+            tuple(itertools.batched(slots, 2, strict=True)),
+        )
+
     def _expand(self, pending: Pending) -> None:
         """Follows object and array edges once per ID without recursion.
 
         Args:
             pending: Objects reserved in this snapshot but not yet inspected.
+
+        Raises:
+            StopError: The snapshot would exceed a capture limit.
+            ProtocolError: The VM rejected a read or returned a wrong count.
         """
         vm = self._vm
         while pending:
@@ -542,6 +780,28 @@ class Frames:
                     self._type_name(descriptor),
                     fields,
                 )
+                continue
+            if descriptor in (_LINKED_SET, _LINKED_MAP):
+                self.objects[str(object_id)] = self._collection(
+                    object_id, class_id, descriptor, pending
+                )
+                continue
+            if descriptor in _TAG_BY_WRAPPER:
+                tag = _TAG_BY_WRAPPER[descriptor]
+                value_field_id = self._platform_fields(class_id).get(
+                    ("value", tag)
+                )
+                if value_field_id is not None:
+                    self._charge(1)
+                    reply = self._field_values(object_id, (value_field_id,))
+                    if chr(reply.num(1)) != tag:
+                        continue
+                    primitive = self._value(reply, tag, tag, pending)
+                    self.objects[str(object_id)] = (
+                        "box",
+                        self._type_name(descriptor),
+                        primitive[2],
+                    )
                 continue
             array_id = _wire.integer(object_id, vm.object_id_bytes)
             length = vm.command(13, 1, array_id).num(4)
