@@ -184,13 +184,16 @@ class Frames:
         self.elements += n
         check(self._options, "max_elements", self.elements, "element_limit")
 
-    def _value(self, r: Reader, tag: str, sig: str) -> tuple:
-        """Reads one primitive or object handle and its supported contents.
+    def _value(
+        self, r: Reader, tag: str, sig: str, arrays: list[tuple[int, str]]
+    ) -> tuple:
+        """Reads a value, reserving each new array before queuing its contents.
 
         Args:
             r: Response positioned after the value tag.
             tag: JDWP type character.
             sig: Declared descriptor used for null.
+            arrays: Unread arrays for this stack, by object ID and descriptor.
 
         Returns:
             Typed slot. Unsupported object bodies remain unavailable.
@@ -229,20 +232,7 @@ class Frames:
                     text(vm.command(10, 1, arg)),
                 )
             elif actual.startswith("["):
-                n = vm.command(13, 1, arg).num(4)
-                self._charge(n)
-                items = []
-                if n:
-                    data = vm.command(13, 2, arg + integer(0) + integer(n))
-                    element = chr(data.num(1))
-                    for _ in range(data.num(4)):
-                        code = (
-                            element
-                            if element in _PRIMITIVES
-                            else chr(data.num(1))
-                        )
-                        items.append(self._value(data, code, actual[1:]))
-                self.objects[key] = ("array", kind, tuple(items))
+                arrays.append((oid, actual))
         return ("ref", key)
 
     def _table(
@@ -292,6 +282,7 @@ class Frames:
         """
         vm = self._vm
         calls = []
+        arrays: list[tuple[int, str]] = []
         for cid, (frame, cls, mid, off) in zip(
             self.identify(thread, stack), stack, strict=True
         ):
@@ -320,6 +311,21 @@ class Frames:
                 r = vm.command(16, 1, data)
                 r.take(4)
                 for var, desc, _ in visible:
-                    bindings[var] = self._value(r, chr(r.num(1)), desc)
+                    bindings[var] = self._value(r, chr(r.num(1)), desc, arrays)
             calls.append((cid, name, bindings, source.file, line))
+        while arrays:
+            oid, actual = arrays.pop()
+            arg = integer(oid, vm.obj)
+            n = vm.command(13, 1, arg).num(4)
+            self._charge(n)
+            items = []
+            if n:
+                data = vm.command(13, 2, arg + integer(0) + integer(n))
+                element = chr(data.num(1))
+                for _ in range(data.num(4)):
+                    code = (
+                        element if element in _PRIMITIVES else chr(data.num(1))
+                    )
+                    items.append(self._value(data, code, actual[1:], arrays))
+            self.objects[str(oid)] = ("array", typename(actual), tuple(items))
         return tuple(calls)
