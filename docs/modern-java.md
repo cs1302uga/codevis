@@ -48,11 +48,36 @@ object. An unmarked empty array needs explicit selection. A null
 All format errors derive from `ValueError`. Python Tutor input and Java
 result envelopes are outside this reader. Core writes only native files.
 
+## Execution order and call IDs
+
+A chronological `steps` array keeps its recorded order. In a
+`breakpoints` object, each key groups the hits at one breakpoint.
+Empty groups contribute no hits. A single nonempty group keeps its hit
+order unless the file supplies step numbers, in which case the reader
+orders the hits by number.
+
+To combine multiple nonempty groups, the reader needs a positive integer
+`step` on every hit, unique across the whole recording. Gaps are fine.
+If two groups each start at step 1, the file cannot tell you which hit
+came first. The reader raises `ValueError` for missing, partial or
+restarted numbering. Older readers sorted unnumbered groups by file
+and line, which could turn a loop through lines 5, 7, 5 into 5, 5, 7.
+Use a chronological recording or an export with global step numbers.
+
+Each invocation needs a distinct `callId`. Zero is valid. If the class
+initializer and a later `main` use the same ID as the oldest call on
+the stack, the reader reports both positions, counting from one.
+For example, the following error identifies the third observation even
+if the recorded step numbers have gaps.
+
+> At step 3, main reuses call ID '0' from &lt;clinit&gt; at step 1.
+> Each invocation needs a distinct ID.
+
+Loading leaves the original file unchanged. It never renumbers calls
+or runs the program.
+
 ## What an imported step means
 
-- Chronological steps keep their order. Breakpoint groups use recorded
-  step numbers when supplied. Otherwise groups sort by file and numeric
-  line, preserving the order of hits within a group.
 - The single stack uses the local thread ID `main`. Calls run oldest
   first. A receiver appears once as `this`. Its explicit local, if
   present, must agree. Separate thread stacks require a later reader.
