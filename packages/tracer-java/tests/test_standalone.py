@@ -1356,6 +1356,119 @@ public class Owner<T> {
             ("declared", "Object", None, bindings["text"][3]),
         )
 
+    def test_label_fallback_recovery(self) -> None:
+        """A rejected unit only loses its own modifiers. A crash loses both."""
+        # javac accepts local enums. The pinned JavaParser 3.28.2 does not.
+        source = """// --- Titles.java ---
+public class Titles {
+    public static void main(String[] args) {
+        enum Kind { BOOK }
+        final java.util.List<String> names = java.util.List.of("book");
+        Show.print(names);
+    }
+}
+// --- Show.java ---
+class Show {
+    static void print(final Object view) {
+        System.out.print(view);
+    }
+}
+"""
+        options = java.TraceOptions(breakpoints=(3,))
+        unsupported_job = java.Job.from_text(source, options=options)
+        # Keep Show in the parser request after changing its parameter.
+        supported_source = (
+            source.replace("enum Kind { BOOK }", "")
+            .replace("class Show", "final class Show")
+            .replace("final Object view", "Object view")
+        )
+        supported_job = java.Job.from_text(supported_source, options=options)
+        exchange = _run.DeclarationWorker._exchange
+        killed_workers = []
+
+        def crash(worker: _run.DeclarationWorker, request: bytes) -> bytes:
+            """Kills the leased parser before the real pipe exchange.
+
+            Args:
+                worker: The session's current parser.
+                request: Encoded source map for the supported job.
+
+            Returns:
+                The normal reply if the worker unexpectedly survives.
+
+            Raises:
+                EOFError: The parser exited without replying.
+            """
+            killed_workers.append(worker)
+            worker._process.kill()
+            return exchange(worker, request)
+
+        with java.Session(java.SessionOptions(max_jvms=2)) as session:
+            fresh = session.trace(unsupported_job)
+            (original_worker,) = session._idle_workers
+            (repeated,) = session.trace_all([unsupported_job])
+            healthy = session.trace(supported_job)
+            self.assertEqual(session._idle_workers, [original_worker])
+            self.assertEqual(original_worker.completed, 3)
+            with mock.patch.object(_run.DeclarationWorker, "_exchange", crash):
+                reused_crash = session.trace(supported_job)
+                self.assertFalse(session._idle_workers)
+                fresh_crash = session.trace(supported_job)
+                self.assertFalse(session._idle_workers)
+            reused_worker, fresh_worker = killed_workers
+            self.assertIs(reused_worker, original_worker)
+            self.assertIsNot(fresh_worker, original_worker)
+            self.assertEqual(
+                [worker.completed for worker in killed_workers], [3, 0]
+            )
+            for worker in killed_workers:
+                self.assertIsNotNone(worker._process.returncode)
+            recovered = session.trace(supported_job)
+            (replacement,) = session._idle_workers
+            self.assertNotIn(replacement, killed_workers)
+            self.assertEqual(replacement.completed, 1)
+
+        for phase, result, quality, is_names_final, is_view_final in (
+            ("fresh", fresh, "unsupported", None, True),
+            ("reused", repeated, "unsupported", None, True),
+            ("changed", healthy, "resolved", True, False),
+            ("reused", reused_crash, "crash", None, None),
+            ("fresh", fresh_crash, "crash", None, None),
+            ("replacement", recovered, "resolved", True, False),
+        ):
+            with self.subTest(phase=phase, quality=quality):
+                self.assertEqual(result.status, "completed", result.diagnostics)
+                self.assertEqual(result.guest_outcome, ("success", None))
+                self.assertEqual(result.guest_exit_code, 0)
+                self.assertEqual(result.label_quality, quality)
+                messages = " ".join(result.diagnostics)
+                if quality == "resolved":
+                    self.assertNotIn("analysis reported", messages)
+                else:
+                    self.assertIn(f"analysis reported {quality}.", messages)
+                assert result.capture
+                self.assertEqual(result.capture.completeness, "complete")
+                self.assertEqual("".join(result.capture.stdout[0]), "[book]")
+                (step,) = result.capture.steps
+                caller, callee = step.threads[0][1]
+                self.assertEqual(callee[3:], ("Show.java", 3))
+                names = caller[2]["names"]
+                self.assertEqual(
+                    names[:3],
+                    (
+                        "declared",
+                        "java.util.List<java.lang.String>",
+                        is_names_final,
+                    ),
+                )
+                self.assertEqual(names[3][0], "ref")
+                self.assertNotEqual(names[3], caller[2]["args"][3])
+                self.assertIn(names[3][1], step.objects)
+                self.assertEqual(
+                    callee[2]["view"],
+                    ("declared", "java.lang.Object", is_view_final, names[3]),
+                )
+
     def test_worker_early_exit(self) -> None:
         """An unavailable parser can exit while a large request is in flight."""
         # Python exits with status 2 when the worker script is missing.

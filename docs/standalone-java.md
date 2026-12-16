@@ -297,6 +297,38 @@ still leave a modifier or lambda body ambiguous. In that case the
 individual observation stays unknown or unavailable, the quality remains
 `resolved` and the tracer emits no analysis failure notice.
 
+For a completed guest, read `result.label_quality` separately from its
+exit code. A job can finish successfully with partial label information.
+
+| Quality | What happened |
+| --- | --- |
+| `None` | No source analysis was needed. |
+| `resolved` | The parser accepted every requested source file. |
+| `unsupported` | The parser rejected one or more files. |
+| `timeout` | The request exceeded its analysis allowance. |
+| `crash` | The worker exited unexpectedly or its pipe broke during a request. |
+| `unavailable` | Worker launch, library check or reply validation failed. |
+
+A launched worker can crash during JVM initialization. The worker's
+explicit rejection of its parser library reports `unavailable`.
+
+For example, the bundled JavaParser 3.28.2 rejects a local enum that
+`javac` accepts on both pinned JDKs. A final local in that file loses
+its modifier evidence. A final parameter in another successfully parsed
+file keeps its modifier. The same worker can analyze the next job.
+If the worker crashes, both modifiers become
+unknown. The debugger still supplies both declared types and the shared
+object ID in either case.
+
+The [execution cache policy](adr/0003-execution-and-trace-reuse.md#eligibility-and-matching)
+excludes timeouts, crashes and unavailable workers from publication by
+default. An `unsupported` result alone cannot establish eligibility.
+The integration must verify that the fallback is deterministic, documented
+and acceptable for the requested quality, and preserve its diagnostic.
+The [core adapter](java-results.md#result-and-capture) keeps the quality
+and diagnostics on the adapted result. Checking `trace.cache_eligible`
+alone only establishes successful execution and complete capture.
+
 ## Verification
 
 Set `JAVA_HOME` to the full JDK under test and run from the repository root.
