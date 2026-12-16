@@ -282,6 +282,28 @@ During execution, `timeout` keeps any recording already established.
 Discovery has no tracing deadline. Inspect `result.context.limits` for the resolved
 budgets and `result.context.counters` for measured usage.
 
+### JVM heap limits
+
+Each JVM has its own maximum Java heap. All three settings default to
+512 MiB and accept a positive integer in MiB.
+
+| Setting | Applies to | Where to set it |
+| --- | --- | --- |
+| `compiler_heap_mib` | `javac` for discovery or tracing | Session or job |
+| `worker_heap_mib` | Declaration worker | Session only |
+| `guest_heap_mib` | Submitted Java program | Session or job |
+
+Replace the retired `heap_mib` keyword with the setting for the JVM you
+want to limit. For example, `TraceOptions(compiler_heap_mib=1024)` gives
+that job's compiler a 1 GiB maximum. The guest and worker keep their limits.
+The next job inherits the session's compiler setting again.
+
+Only `guest_heap_mib` also accepts `"jvm-default"`. With
+`SessionOptions(guest_heap_mib=768)`, a job using
+`TraceOptions(guest_heap_mib="jvm-default")` leaves heap sizing to Java.
+Codevis omits the guest's `-Xmx` flag for that job. Java still chooses
+a maximum, which can vary with the runtime and available memory.
+
 ### Waiting for guest exit
 
 With `timeout_ms=None`, the tracer waits up to 30 seconds for an exit
