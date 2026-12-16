@@ -10,17 +10,17 @@ from ._model import StopError
 from ._source import Reader
 
 
-def integer(value: int, width: int = 4) -> bytes:
+def integer(number: int, width: int = 4) -> bytes:
     """Encodes a JDWP integer or identifier.
 
     Args:
-        value: Unsigned value.
+        number: Unsigned value.
         width: Number of bytes.
 
     Returns:
         Network byte order field.
     """
-    return value.to_bytes(width, "big")
+    return number.to_bytes(width, "big")
 
 
 def string(text: str) -> bytes:
@@ -98,11 +98,11 @@ class Connection:
         ):
             raise ProtocolError("Invalid ID widths")
 
-    def _receive(self, n: int) -> bytes:
+    def _receive(self, byte_count: int) -> bytes:
         """Reads exactly one field across short reads.
 
         Args:
-            n: Required bytes.
+            byte_count: Required bytes.
 
         Returns:
             Assembled field.
@@ -111,15 +111,15 @@ class Connection:
             EOFError: Disconnection.
         """
         buf = bytearray()
-        while len(buf) < n:
+        while len(buf) < byte_count:
             self._poll()
             try:
-                data = self._sock.recv(n - len(buf))
+                chunk = self._sock.recv(byte_count - len(buf))
             except TimeoutError:
                 continue
-            if not data:
+            if not chunk:
                 raise EOFError
-            buf.extend(data)
+            buf.extend(chunk)
         return bytes(buf)
 
     def _packet(self, max_reply_bytes: int | None = None) -> Reader | None:
@@ -146,15 +146,15 @@ class Connection:
             raise StopError("snapshot_byte_limit")
         if not 11 <= length <= 64 * 1024 * 1024:
             raise ProtocolError("Invalid packet length")
-        data = Reader(self._receive(length - 11))
+        packet = Reader(self._receive(length - 11))
         if flags == 0 and code == 0x4064:
-            self._events.append(data)
+            self._events.append(packet)
             return None
         if flags != 128 or seq != self._seq:
             raise ProtocolError("Unexpected JDWP reply")
         if code:
             raise ProtocolError(code)
-        return data
+        return packet
 
     def command(
         self,
@@ -199,17 +199,17 @@ class Connection:
             15, 1, bytes([kind, 2]) + integer(int(bool(modifier))) + modifier
         )
 
-    def location(self, r: Reader) -> tuple[int, int, int]:
+    def location(self, reader: Reader) -> tuple[int, int, int]:
         """Reads a JDWP location, dropping the reference type tag.
 
         Args:
-            r: Packet reader.
+            reader: Packet reader.
 
         Returns:
             Type, method and offset.
         """
-        r.take(1)
-        return r.num(self.ref), r.num(self.method), r.num(8)
+        reader.take(1)
+        return reader.num(self.ref), reader.num(self.method), reader.num(8)
 
     def events(self) -> list[Event]:
         """Decodes a complete notification before resuming the guest.
@@ -223,31 +223,31 @@ class Connection:
         while not self._events:
             if self._packet() is not None:
                 raise ProtocolError("Unsolicited reply")
-        r = self._events.popleft()
-        r.take(1)
+        event_reader = self._events.popleft()
+        event_reader.take(1)
         events = []
-        for _ in range(r.num(4)):
-            kind = r.num(1)
-            r.take(4)
+        for _ in range(event_reader.num(4)):
+            kind = event_reader.num(1)
+            event_reader.take(4)
             if kind == 99:
                 events.append(Event(kind))
                 continue
-            tid = r.num(self.obj)
+            tid = event_reader.num(self.obj)
             if kind in (90, 6, 7):
                 events.append(Event(kind, tid))
             elif kind == 8:
-                r.take(1)
-                cls = r.num(self.ref)
-                sig = r.take(r.num(4)).decode()
-                r.take(4)
+                event_reader.take(1)
+                cls = event_reader.num(self.ref)
+                sig = event_reader.take(event_reader.num(4)).decode()
+                event_reader.take(4)
                 events.append(Event(kind, tid, cls, data=sig))
             elif kind in (2, 4, 40, 41):
-                cls, mid, _ = self.location(r)
+                cls, mid, _ = self.location(event_reader)
                 exc = 0
                 if kind == 4:
-                    r.take(1)
-                    exc = r.num(self.obj)
-                    self.location(r)
+                    event_reader.take(1)
+                    exc = event_reader.num(self.obj)
+                    self.location(event_reader)
                 events.append(Event(kind, tid, cls, mid, exc))
             else:
                 raise ProtocolError(f"Unexpected event {kind}")

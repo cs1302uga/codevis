@@ -61,12 +61,12 @@ def _public(text: str) -> str:
     """
     depth = 0
     names = []
-    for m in _DECL.finditer(text):
-        if m[1]:
+    for declaration in _DECL.finditer(text):
+        if declaration[1]:
             if not depth:
-                names.append(m[1])
+                names.append(declaration[1])
         else:
-            depth += 1 if m[0] == "{" else -1
+            depth += 1 if declaration[0] == "{" else -1
     if len(names) != 1:
         raise StopError("compile_error", "Expected one public top-level type")
     return names[0] + ".java"
@@ -90,19 +90,23 @@ def prepare(job: Job, options: dict[str, Any]) -> Submission:
         options[key] = tuple(Path(p).resolve() for p in options[key])
     cap = options["max_source_bytes"]
     items = []
-    size = 0
+    total_bytes = 0
     if job.source is not None:
         items.append(("", job.source))
-        size = len(job.source.encode())
+        total_bytes = len(job.source.encode())
     else:
         for path in job.paths:
-            with Path(path).open("rb") as f:
-                data = f.read() if cap is None else f.read(cap - size + 1)
-            size += len(data)
-            if cap and size > cap:
+            with Path(path).open("rb") as source_stream:
+                source_bytes = (
+                    source_stream.read()
+                    if cap is None
+                    else source_stream.read(cap - total_bytes + 1)
+                )
+            total_bytes += len(source_bytes)
+            if cap and total_bytes > cap:
                 raise StopError("source_limit")
-            items.append((Path(path).name, data.decode("utf-8")))
-    if cap and size > cap:
+            items.append((Path(path).name, source_bytes.decode("utf-8")))
+    if cap and total_bytes > cap:
         raise StopError("source_limit")
     code = items[0][1]
     if len(items) == 1:
@@ -156,11 +160,11 @@ def prepare(job: Job, options: dict[str, Any]) -> Submission:
 class Reader(BytesIO):
     """Big-endian reader shared by class file and debugger messages."""
 
-    def take(self, n: int) -> bytes:
+    def take(self, byte_count: int) -> bytes:
         """Reads one fixed-size field.
 
         Args:
-            n: Required byte count.
+            byte_count: Required byte count.
 
         Returns:
             The complete field.
@@ -168,21 +172,21 @@ class Reader(BytesIO):
         Raises:
             ValueError: Truncated data.
         """
-        b = self.read(n)
-        if len(b) != n:
+        chunk = self.read(byte_count)
+        if len(chunk) != byte_count:
             raise ValueError("Truncated Java data")
-        return b
+        return chunk
 
-    def num(self, n: int = 2) -> int:
+    def num(self, byte_count: int = 2) -> int:
         """Reads a big-endian unsigned field.
 
         Args:
-            n: Byte width.
+            byte_count: Byte width.
 
         Returns:
             The decoded number.
         """
-        return int.from_bytes(self.take(n), "big")
+        return int.from_bytes(self.take(byte_count), "big")
 
     def attributes(self, pool: dict[int, str]) -> dict[str, Reader]:
         """Reads length-delimited class file attributes.
@@ -276,11 +280,11 @@ def read_class(path: Path, root: Path) -> ClassFile:
     Raises:
         ValueError: Invalid class header or truncated data.
     """
-    r = Reader(path.read_bytes())
-    if r.num(4) != 0xCAFEBABE:
+    reader = Reader(path.read_bytes())
+    if reader.num(4) != 0xCAFEBABE:
         raise ValueError("Invalid class file")
-    r.take(4)
-    count = r.num()
+    reader.take(4)
+    count = reader.num()
     pool = {}
     widths = {
         3: 4,
@@ -300,26 +304,26 @@ def read_class(path: Path, root: Path) -> ClassFile:
         19: 2,
         20: 2,
     }
-    i = 1
-    while i < count:
-        tag = r.num(1)
+    pool_index = 1
+    while pool_index < count:
+        tag = reader.num(1)
         if tag == 1:
-            raw = r.take(r.num()).replace(b"\xc0\x80", b"\0")
-            pool[i] = raw.decode("utf-8", "surrogatepass")
+            raw = reader.take(reader.num()).replace(b"\xc0\x80", b"\0")
+            pool[pool_index] = raw.decode("utf-8", "surrogatepass")
         else:
-            r.take(widths[tag])
-        i += 2 if tag in (5, 6) else 1
-    r.take(6)
-    r.take(2 * r.num())
-    for _ in range(r.num()):
-        r.take(6)
-        r.attributes(pool)
+            reader.take(widths[tag])
+        pool_index += 2 if tag in (5, 6) else 1
+    reader.take(6)
+    reader.take(2 * reader.num())
+    for _ in range(reader.num()):
+        reader.take(6)
+        reader.attributes(pool)
     methods = {}
     empty = set()
-    for _ in range(r.num()):
-        r.take(2)
-        key = pool[r.num()], pool[r.num()]
-        code = r.attributes(pool).get("Code")
+    for _ in range(reader.num()):
+        reader.take(2)
+        key = pool[reader.num()], pool[reader.num()]
+        code = reader.attributes(pool).get("Code")
         if code is None:
             continue
         code.take(4)
@@ -333,9 +337,9 @@ def read_class(path: Path, root: Path) -> ClassFile:
                 offset = lines.num()
                 rows.append((lines.num(), offset))
     name = path.relative_to(root).with_suffix("").as_posix()
-    source = pool[r.attributes(pool)["SourceFile"].num()]
-    file = posixpath.join(posixpath.dirname(name), source)
-    return ClassFile(name.replace("/", "."), file, methods, empty)
+    source = pool[reader.attributes(pool)["SourceFile"].num()]
+    source_path = posixpath.join(posixpath.dirname(name), source)
+    return ClassFile(name.replace("/", "."), source_path, methods, empty)
 
 
 @dataclass
@@ -388,15 +392,15 @@ def program(
     """
     classes = {}
     for path in sorted(root.rglob("*.class")):
-        c = read_class(path, root)
+        compiled_class = read_class(path, root)
         checkpoint()
-        if c.file in sub.sources:
-            classes[c.name] = c
-    for file in sub.sources:
+        if compiled_class.file in sub.sources:
+            classes[compiled_class.name] = compiled_class
+    for source_path in sub.sources:
         entries = [
             (c, sig)
             for c in classes.values()
-            if c.file == file
+            if c.file == source_path
             and not re.search(r"\$\d", c.name)
             and sub.job.main_class in (None, c.name)
             for name, sig in c.methods
@@ -405,7 +409,7 @@ def program(
         if len(entries) == 1:
             return Program(classes, *entries[0])
         if entries:
-            raise StopError("compile_error", f"Ambiguous main in {file}")
+            raise StopError("compile_error", f"Ambiguous main in {source_path}")
     raise StopError(
         "compile_error", "No matching main method in submitted sources"
     )

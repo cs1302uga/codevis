@@ -28,8 +28,8 @@ class Recording:
         captured: Number of committed observations including replacements.
         retained: Accounted bytes of retained observations.
         exception: Observed uncaught exception type.
-        exit_due: Monotonic fallback expiry with no tracing deadline.
-        started: Whether the VM start event arrived.
+        exit_due_seconds: Fallback expiry on the monotonic clock.
+        has_started: Whether the VM start event arrived.
     """
 
     def __init__(
@@ -63,13 +63,13 @@ class Recording:
         self.captured = 0
         self.retained = 0
         self.exception: str | None = None
-        self.exit_due: float | None = None
-        self.started = False
+        self.exit_due_seconds: float | None = None
+        self.has_started = False
 
     def _wait(self) -> None:
         """Starts at most one exit allowance when timeout is disabled."""
-        if self._opts["timeout_ms"] is None and self.exit_due is None:
-            self.exit_due = time.monotonic() + 30
+        if self._opts["timeout_ms"] is None and self.exit_due_seconds is None:
+            self.exit_due_seconds = time.monotonic() + 30
 
     def _prepare(self, event: Event) -> None:
         """Installs the first matching instruction for each selected line.
@@ -110,11 +110,11 @@ class Recording:
                     self._selectors
                     and line not in self._selectors
                     and not any(
-                        isinstance(item, str)
+                        isinstance(selector, str)
                         and ("/" + source.file + ":" + str(line)).endswith(
-                            "/" + item
+                            "/" + selector
                         )
-                        for item in self._selectors
+                        for selector in self._selectors
                     )
                 ):
                     continue
@@ -187,27 +187,27 @@ class Recording:
         trigger = ()
         total = 0
         live = 0
-        for t in self._threads if self._multi else (tid,):
-            arg = integer(t, vm.obj)
-            dead = t == tid and event.kind == 7
+        for thread_id in self._threads if self._multi else (tid,):
+            arg = integer(thread_id, vm.obj)
+            is_terminated = thread_id == tid and event.kind == 7
             if self._multi:
                 state = (
                     "TERMINATED"
-                    if dead
+                    if is_terminated
                     else _STATES.get(vm.command(11, 4, arg).num(4), "UNKNOWN")
                 )
-                details[str(t)] = (text(vm.command(11, 1, arg)), state)
-                dead = state == "TERMINATED"
-                live += int(not dead)
+                details[str(thread_id)] = (text(vm.command(11, 1, arg)), state)
+                is_terminated = state == "TERMINATED"
+                live += int(not is_terminated)
                 check(self._opts, "max_threads", live, "thread_limit")
-            count = 0 if dead else vm.command(11, 7, arg).num(4)
+            count = 0 if is_terminated else vm.command(11, 7, arg).num(4)
             total += count
             if self._multi:
                 check(self._opts, "max_frames", total, "frame_limit")
-            calls = frames.calls(t, frames.stack(t, count))
-            if t == tid:
+            calls = frames.calls(thread_id, frames.stack(thread_id, count))
+            if thread_id == tid:
                 trigger = calls
-            threads.append((str(t), calls))
+            threads.append((str(thread_id), calls))
         if not trigger and event.kind not in (6, 7):
             return
         if event.kind == 41:
@@ -271,7 +271,7 @@ class Recording:
         if event.kind == 2 and key == self._silent:
             return
         if event.kind == 90:
-            self.started = True
+            self.has_started = True
             self._entry_thread = tid
             self._threads[tid] = None
             if self._multi:

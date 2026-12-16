@@ -23,18 +23,18 @@ type Frame = tuple[int, int, int, int]
 type Local = tuple[int, int, str, str, int, bool | None]
 
 
-def text(r: Reader) -> str:
+def text(reader: Reader) -> str:
     """Reads a length-prefixed VM string including modified UTF-8.
 
     Args:
-        r: Response at a string field.
+        reader: Response at a string field.
 
     Returns:
         Decoded Java text with surrogate pairs combined.
     """
-    raw = r.take(r.num(4)).replace(b"\xc0\x80", b"\0")
-    value = raw.decode("utf-8", "surrogatepass")
-    return value.encode("utf-16-le", "surrogatepass").decode(
+    raw = reader.take(reader.num(4)).replace(b"\xc0\x80", b"\0")
+    decoded_text = raw.decode("utf-8", "surrogatepass")
+    return decoded_text.encode("utf-16-le", "surrogatepass").decode(
         "utf-16-le", "surrogatepass"
     )
 
@@ -123,11 +123,11 @@ class Frames:
             Call IDs in stack order.
         """
         active = self._active.setdefault(thread, [])
-        for i, (_, cls, mid, _) in enumerate(stack):
+        for depth, (_, cls, mid, _) in enumerate(stack):
             key = (cls, mid)
-            if i < len(active) and active[i][0] != key:
-                del active[i:]
-            if i == len(active):
+            if depth < len(active) and active[depth][0] != key:
+                del active[depth:]
+            if depth == len(active):
                 active.append((key, str(self._next)))
                 self._next += 1
         del active[len(stack) :]
@@ -164,13 +164,13 @@ class Frames:
         if not count:
             return []
         vm = self._vm
-        r = vm.command(
+        frame_reply = vm.command(
             11, 6, integer(thread, vm.obj) + integer(0) + integer(count)
         )
         frames = []
-        for _ in range(r.num(4)):
-            frame = r.num(vm.frame)
-            cls, mid, offset = vm.location(r)
+        for _ in range(frame_reply.num(4)):
+            frame = frame_reply.num(vm.frame)
+            cls, mid, offset = vm.location(frame_reply)
             if cls in self.classes:
                 frames.append((frame, cls, mid, offset))
         return frames[::-1]
@@ -253,13 +253,13 @@ class Frames:
             return name.rsplit(".", 1)[-1]
         return name
 
-    def _charge(self, n: int) -> None:
+    def _charge(self, count: int) -> None:
         """Reserves elements before fetching their payloads.
 
         Args:
-            n: Additional elements.
+            count: Additional elements.
         """
-        self.elements += n
+        self.elements += count
         check(self._options, "max_elements", self.elements, "element_limit")
         check(
             self._options,
@@ -268,11 +268,13 @@ class Frames:
             "snapshot_byte_limit",
         )
 
-    def _value(self, r: Reader, tag: str, sig: str, pending: Pending) -> tuple:
+    def _value(
+        self, reader: Reader, tag: str, sig: str, pending: Pending
+    ) -> tuple:
         """Reads a value, reserving each new ID before following its edges.
 
         Args:
-            r: Response positioned after the value tag.
+            reader: Response positioned after the value tag.
             tag: JDWP type character.
             sig: Declared descriptor used for null.
             pending: Unread objects with their runtime type IDs and descriptors.
@@ -282,17 +284,17 @@ class Frames:
         """
         if tag in _PRIMITIVES:
             name, width = _PRIMITIVES[tag]
-            raw = r.take(width)
-            value = int.from_bytes(raw, "big", signed=True)
+            raw = reader.take(width)
+            signed_number = int.from_bytes(raw, "big", signed=True)
             if tag == "Z":
-                return ("primitive", name, bool(value))
+                return ("primitive", name, bool(signed_number))
             if tag == "C":
                 return ("primitive", name, chr(int.from_bytes(raw, "big")))
             if tag in "FD":
                 return ("primitive", name, raw.hex())
-            return ("primitive", name, value)
+            return ("primitive", name, signed_number)
         vm = self._vm
-        oid = r.num(vm.obj)
+        oid = reader.num(vm.obj)
         if not oid:
             return ("null", self._type_name(sig))
         key = str(oid)
@@ -342,22 +344,29 @@ class Frames:
             vm = self._vm
             rows = []
             try:
-                r = vm.command(
+                table_reply = vm.command(
                     6, 2, integer(cls, vm.ref) + integer(mid, vm.method)
                 )
             except ProtocolError as exc:
                 if exc.args != (101,):
                     raise
             else:
-                r.take(4)
-                for _ in range(r.num(4)):
-                    start = r.num(8)
-                    name, sig = text(r), text(r)
+                table_reply.take(4)
+                for _ in range(table_reply.num(4)):
+                    start = table_reply.num(8)
+                    name, sig = text(table_reply), text(table_reply)
                     is_final = self.classes[cls].finality(
                         self.methods[key], name, start
                     )
                     rows.append(
-                        (start, start + r.num(4), name, sig, r.num(4), is_final)
+                        (
+                            start,
+                            start + table_reply.num(4),
+                            name,
+                            sig,
+                            table_reply.num(4),
+                            is_final,
+                        )
                     )
             self._variables[key] = rows
         return self._variables[key]
@@ -397,16 +406,21 @@ class Frames:
             self._charge(1 + len(visible))
             bindings = {}
             if visible:
-                data = integer(thread, vm.obj) + integer(frame, vm.frame)
-                data += integer(len(visible)) + b"".join(
+                request_bytes = integer(thread, vm.obj) + integer(
+                    frame, vm.frame
+                )
+                request_bytes += integer(len(visible)) + b"".join(
                     integer(slot) + desc[0].encode()
                     for _, desc, slot, _ in visible
                 )
-                r = vm.command(16, 1, data)
-                r.take(4)
+                locals_reply = vm.command(16, 1, request_bytes)
+                locals_reply.take(4)
                 for variable, descriptor, _, is_final in visible:
                     observed = self._value(
-                        r, chr(r.num(1)), descriptor, pending
+                        locals_reply,
+                        chr(locals_reply.num(1)),
+                        descriptor,
+                        pending,
                     )
                     bindings[variable] = (
                         observed

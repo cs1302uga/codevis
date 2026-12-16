@@ -229,13 +229,13 @@ class Session:
             return _failure(exc, _context(job, opts))
 
     def _execute(
-        self, sub: Submission | Result, discovery: bool = False
+        self, sub: Submission | Result, is_discovery: bool = False
     ) -> Result | tuple[Location, ...]:
         """Compiles and optionally runs one validated request under one slot.
 
         Args:
             sub: Frozen sources or their admission failure.
-            discovery: Stop after reading executable lines.
+            is_discovery: Stop after reading executable lines.
 
         Returns:
             Discovery locations or the typed result.
@@ -252,8 +252,10 @@ class Session:
                 with tempfile.TemporaryDirectory(prefix="codevis-") as folder:
                     work = Path(folder)
                     output = compile_java(sub, work, self._java, self._closed)
-                    start = time.monotonic()
-                    limit = None if discovery else sub.options["timeout_ms"]
+                    start_seconds = time.monotonic()
+                    timeout_ms = (
+                        None if is_discovery else sub.options["timeout_ms"]
+                    )
 
                     def checkpoint() -> None:
                         """Stops mapping before a cancelled or late launch.
@@ -263,11 +265,13 @@ class Session:
                         """
                         if self._closed.is_set():
                             raise StopError("cancelled")
-                        if limit is None:
+                        if timeout_ms is None:
                             return
-                        elapsed = int((time.monotonic() - start) * 1000)
-                        if elapsed >= limit:
-                            context.counters["elapsedMillis"] = elapsed
+                        elapsed_ms = int(
+                            (time.monotonic() - start_seconds) * 1000
+                        )
+                        if elapsed_ms >= timeout_ms:
+                            context.counters["elapsedMillis"] = elapsed_ms
                             count = len(sub.files)
                             unit = "unit" if count == 1 else "units"
                             raise StopError(
@@ -277,16 +281,16 @@ class Session:
                             )
 
                     compiled = program(sub, output, checkpoint)
-                    if discovery:
+                    if is_discovery:
                         return compiled.locations()
                     checkpoint()
                     quality = analyze_locals(
                         sub, compiled, work, self._java, checkpoint
                     )
                     checkpoint()
-                    result = Guest(sub, compiled, self._closed, start).run(
-                        work, self._java, context
-                    )
+                    result = Guest(
+                        sub, compiled, self._closed, start_seconds
+                    ).run(work, self._java, context)
                     diagnostics = result.diagnostics
                     if quality not in (None, "resolved"):
                         notice = (
