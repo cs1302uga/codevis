@@ -649,6 +649,96 @@ public class Shelf {
         self.assertEqual(retained.threads[0][1][-1][4], 9)
         self.assertIn(("map", map_type, ()), retained.objects.values())
 
+    def test_map_access_order(self) -> None:
+        """Keeps entry identities and guest order through a later heap stop."""
+        source = """import java.util.LinkedHashMap;
+public class Order {
+    public static void main(String[] args) {
+        var entries = new LinkedHashMap<String, Integer>(
+            16, .75f, Boolean.parseBoolean(args[0]));
+        entries.put("z", 17);
+        entries.put("a", 5);
+        entries.put("n", 9);
+        var iterator = entries.entrySet().iterator();
+        System.out.println(entries.entrySet());
+        iterator.next();
+        entries.get("z");
+        iterator = entries.entrySet().iterator();
+        System.out.println(entries.entrySet());
+        iterator.next();
+        entries.put("x", 17);
+        System.out.println(entries.entrySet());
+    }
+}
+"""
+        # A lookup during capture can invalidate the live iterator even if
+        # subsequent lookups restore the original order. The map, iterator,
+        # three keys and three boxes fit. The fourth key reuses the cached
+        # Integer for 17, putting the snapshot one object over the limit.
+        options = java.TraceOptions(
+            breakpoints=(10, 14, 17), remove_main_args=True, max_heap_objects=8
+        )
+        jobs = [
+            java.Job.from_text(source, args=(flag,), options=options)
+            for flag in ("false", "true")
+        ]
+        with java.Session() as session:
+            single_results = [session.trace(job) for job in jobs]
+            batch_results = session.trace_all(jobs)
+
+        initial_pairs = (("z", 17), ("a", 5), ("n", 9))
+        for results in (single_results, batch_results):
+            for is_access_ordered, result in zip(
+                (False, True), results, strict=True
+            ):
+                self.assertEqual(result.status, "stopped", result.diagnostics)
+                self.assertEqual(result.reason, "heap_limit")
+                self.assertEqual(result.guest_outcome, ("unknown", None))
+                self.assertIsNone(result.guest_exit_code)
+                self.assertEqual(result.context.counters["droppedSnapshots"], 1)
+                assert result.capture
+                self.assertEqual(result.capture.completeness, "incomplete")
+                self.assertEqual(result.capture.stop_reason, "limit")
+                before, after = result.capture.steps
+                map_reference = before.threads[0][1][-1][2]["entries"][3]
+                self.assertEqual(map_reference[0], "ref")
+                map_id = map_reference[1]
+                original_entries = before.objects[map_id][2]
+                expected_pairs = initial_pairs
+                expected_entries = original_entries
+                if is_access_ordered:
+                    expected_pairs = initial_pairs[1:] + initial_pairs[:1]
+                    expected_entries = (
+                        original_entries[1:] + original_entries[:1]
+                    )
+                self.assertEqual(after.objects[map_id][2], expected_entries)
+                lines = []
+                for step, line, pairs in (
+                    (before, 10, initial_pairs),
+                    (after, 14, expected_pairs),
+                ):
+                    frame = step.threads[0][1][-1]
+                    self.assertEqual(frame[4], line)
+                    self.assertEqual(frame[2]["entries"][3], map_reference)
+                    self.assertEqual(len(step.objects), 8)
+                    self.assertEqual(step.objects[map_id][0], "map")
+                    entries = step.objects[map_id][2]
+                    observed_pairs = tuple(
+                        (
+                            step.objects[key[1]][2],
+                            step.objects[boxed_number[1]][2],
+                        )
+                        for key, boxed_number in entries
+                    )
+                    self.assertEqual(observed_pairs, pairs)
+                    content = ", ".join(
+                        f"{key}={number}" for key, number in pairs
+                    )
+                    lines.append(f"[{content}]")
+                self.assertEqual(
+                    "".join(result.capture.stdout[0]).splitlines(), lines
+                )
+
     def test_boxed_elements(self) -> None:
         """Preserves all wrapper payloads, including floating-point bits."""
         source = """import java.util.*;
