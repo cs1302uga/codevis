@@ -1,13 +1,16 @@
 # Draw a Java memory map
 
+To interpret a diagram, start with [Reading Java memory maps](reading-java-memory-maps.md).
+This guide covers drawing and exporting a recorded step.
+
 Install `codevis-renderer-memory-map` to draw a recorded step in Python.
 It uses core to load [native files](native-traces.md) and
 [modern Java JSON](modern-java.md). No tracer, JPype or JDK is required.
 Rendering never runs the program.
 
 From the repository root, try the last step of the archived person example.
-It shows two references to the same string, one from a local variable and
-one from a field on the person.
+Two reference variables, the local variable `greeting` and the person's
+`name` field, store the same reference value. Both refer to one string.
 
 ```python
 from pathlib import Path
@@ -47,7 +50,8 @@ the bold `executing` label and heavier left edge. A `waiting` caller keeps
 its variables and arrows visible at full contrast.
 
 In this synthetic example, `increment` is executing while `count` and
-`main` wait. Follow each of the three references to the same counter.
+`main` wait. Follow the arrows from the three reference variables
+to the same counter.
 
 ![Three calls share one counter](images/calls-desktop-light.png)
 
@@ -58,15 +62,15 @@ box sits above the calls and the heap objects appear below them.
 result = render(trace, step=7, layout="compact", theme="dark")
 ```
 
-The two views below use synthetic recordings. Follow the blue dot in
-each value box to its target. In the desktop view, both variables refer
-to one person. In the compact view, follow `next` down and `item` across.
+Both layouts use `@` before object IDs. In the desktop example, two
+reference variables refer to the same person. In the compact example,
+follow the arrows from the `next` fields down and the `item` fields across.
 
 ![Two variables share Person@2](images/aliases-desktop-dark.png)
 
 ![Three linked nodes point to Cheese, Bread and Milk](images/shopping-compact-light.png)
 
-The compact examples fit in 288 pixels. Long labels, large arrays or many
+The linked list above fits in 288 pixels. Long labels, large arrays or many
 reference paths can need more width. Allow horizontal scrolling in the
 surrounding page to keep text at its original size. Choose the layout when
 rendering. Resizing the exported SVG scales the drawing.
@@ -103,14 +107,16 @@ the default width. The indices continue across line breaks.
 
 ## Reading the arrows
 
-Each reference starts at its own dot. Several paths can join at one
-arrowhead. Compare the numbers beside the dots with the ID after `@`
-on the target to check whether the variables share an object.
+When a reference variable stores a non-null reference value with a known
+target, an arrow starts at the dot in its value box. A gap at a crossing
+lets you follow one path past another. Several paths can share a final
+segment and arrowhead. Match the object ID beside each dot to the ID
+after `@` on the target.
 
 These [synthetic examples](../packages/renderer-memory-map/tests/test_render.py)
-keep both boxes in the heap. Both contain 21. The ID after `@` matches the ID
-beside the reference dot. Follow the arrows to decide which variables would observe
-a change to the first box.
+keep two objects in the heap. Both contain 21. Follow the arrows to
+decide which reference variables would let you observe a change to
+the first object.
 
 | State | Light | Dark |
 | --- | --- | --- |
@@ -118,7 +124,7 @@ a change to the first box.
 | Only `b` changes target | ![b points to 34](images/boxes-distinct-light.png) | ![b points to 34 in dark mode](images/boxes-distinct-dark.png) |
 | Same arrows as the first row, but `next` was unavailable | ![next is unavailable](images/boxes-missing-light.png) | ![next is unavailable in dark mode](images/boxes-missing-dark.png) |
 
-A recorded `null` means the reference has no target. An unavailable value
+The reference value `null` refers to no object. An unavailable value
 could not be observed. An omission shows its reason when recorded.
 Uncertain handles have no arrows. The newest frame in each thread is
 on top. A label such as `main:7` gives the method and recorded source line.
@@ -138,12 +144,13 @@ On desktop, a short row can have a narrower outline than its caption.
 The first arrow can turn left toward an object directly below the array.
 A long row can wrap within one outline. Follow the indices
 across the line break.
-A missing row (`null`) differs from a row of length zero. SVG descriptions
+A component holding `null` differs from one referring to an empty row. SVG descriptions
 list the displayed calls, bindings and objects in reading order.
 
 In this example, follow the index numbers above the cells. Compare
-`counts[1]`, which is null, with `counts[2]`, which points to an empty
-array. The two rows of `groups` each hold a reference to the same widget.
+`counts[1]`, which holds `null`, with `counts[2]`, which refers to an empty
+array. A component in each row of `groups` stores the same reference
+value. Both refer to one widget.
 
 ![Rows with a shared widget and a separate empty row](images/array-rows-light.png)
 
@@ -154,8 +161,26 @@ widget sits beside the rows. Both arrows still lead to one object.
 
 Some recordings start with a single empty `String[]` and an otherwise
 empty `main` frame. The drawing treats that array as an unused argument
-and hides it while empty and unreferenced. A recorded reference makes it
-visible. This convention leaves the saved trace unchanged.
+and hides it while empty and unreferenced. If a variable refers to the
+array, it becomes visible. This convention leaves the saved trace unchanged.
+
+## Find the objects a map and a set share
+
+![The map and set share the strings "z" and "a". The map associates "z"
+with the set and "a" with null.](images/collections-desktop-light.png)
+
+Read each key with the value below it. The numbers in `key 1` and
+`element 1` show iteration order at this step. Follow the IDs if the order
+changes at a later step. A line separates the two map entries.
+
+Follow the dot beside `key 1` to `String@17`. The object ID is `17` and the
+string contains `"z"`. The set's second element refers to that same
+string. The other key, `"a"`, is present in the map with a `null`
+value, so its value has no arrow.
+
+Where does the reference value for `Set@24` occur twice? Follow the
+arrows from the reference variable `set` and the first map entry's
+`value 1` row. Reassigning `set` leaves the map entry alone.
 
 ## Read a lambda and a bound method reference
 
@@ -167,7 +192,7 @@ the code, but the tracer reported no field for it. Follow the arrow from
 ![Lambda code and a recorded receiver](images/lambda-desktop-light.png)
 
 The compact layout uses the same rule. Code appears on separate lines.
-Only a recorded reference gets a dot and an arrow.
+Only a recorded reference value with a known target gets a dot and arrow.
 
 ![Compact view of the two objects](images/lambda-compact-dark.png)
 
@@ -198,8 +223,9 @@ the uncaught exception without revealing the final line or index. Compact
 images retain the full warning throughout. Console output stays separate.
 
 Here the deadline expired after step 2. The warning applies to both
-images, including the earlier step. Between steps, `b` changes its target
-from box 12 to box 34. The SVG title includes the warning and its cause.
+images, including the earlier step. At step 1, the reference variable `b`
+refers to box 12. At step 2, it refers to box 34. The SVG title includes
+the warning and its cause.
 
 | Step | Light | Dark |
 | --- | --- | --- |

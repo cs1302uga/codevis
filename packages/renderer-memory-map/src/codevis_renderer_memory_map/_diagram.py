@@ -9,6 +9,7 @@ import struct
 import textwrap
 from collections import Counter
 from collections.abc import Mapping
+from functools import cache
 from xml.etree import ElementTree
 
 import codevis_core as core
@@ -19,6 +20,16 @@ from codevis_renderer_memory_map._svg import Arrow, Canvas
 
 FONT = pathlib.Path(__file__).parent / "assets" / "Recursive_VF_1.085.ttf"
 _MARGIN = 7
+
+
+@cache
+def _id_font() -> ImageFont.FreeTypeFont:
+    """Loads the bundled font at design scale for compact object IDs.
+
+    Returns:
+        A font that avoids rounding each digit to a whole display pixel.
+    """
+    return ImageFont.truetype(str(FONT), 1000)
 
 
 class LayoutError(Exception):
@@ -32,14 +43,21 @@ class _Row:
     Attributes:
         name: Label printed on the left.
         value: Text printed on the right.
-        target: Referenced object, if identity is certain.
+        observed: The original value or observation marker.
         declared: Type and modifiers shown before the binding name.
     """
 
     name: str
     value: str
-    target: str | None = None
+    observed: core.Value | java.String
     declared: str = ""
+
+    @property
+    def target(self) -> str | None:
+        """The object ID when the reference value has a known target."""
+        if isinstance(self.observed, core.Reference):
+            return self.observed.object_id
+        return None
 
 
 def _text(value: str) -> str:
@@ -90,8 +108,8 @@ def _row(
         declared = _type_label(prefix + declaration.type_name)
     name = _text(name)
     if isinstance(value, core.Reference):
-        return _Row(name, _text(value.object_id), value.object_id, declared)
-    if isinstance(value, core.UncertainReference):
+        label = "@" + _text(value.object_id)
+    elif isinstance(value, core.UncertainReference):
         label = "uncertain " + _text(value.handle)
     elif isinstance(value, core.Unavailable):
         label = "unavailable"
@@ -113,7 +131,7 @@ def _row(
             label = str(value.value).lower()
     else:
         raise LayoutError("Unsupported Java value")
-    return _Row(name, label, declared=declared)
+    return _Row(name, label, value, declared)
 
 
 def _fields(
@@ -138,9 +156,10 @@ class _Card:
 
     Attributes:
         title: Method, static scope or type with object identity.
-        detail: Active call status or recorded length.
+        detail: Active call status, collection kind or recorded length.
         rows: Bindings in display order.
         kind: Presentation for a frame, statics or a heap object.
+        collection: Collection kind for grouping rows and spacing routes.
         code: Reconstructed method lines, separate from recorded bindings.
         code_height: Space for the method including padding.
         x: Left edge.
@@ -166,6 +185,7 @@ class _Card:
     split: bool = False
     inset: int = 0
     code: tuple[str, ...] = ()
+    collection: str | None = None
 
     @property
     def code_height(self) -> int:
@@ -214,12 +234,13 @@ class _Card:
             LayoutError: A single label exceeds drawing limits.
         """
 
-        def width(text: str, size: int = 14) -> int:
+        def width(text: str, size: int = 14, *, reference: bool = False) -> int:
             """Measures a label before adding its padding.
 
             Args:
                 text: Escaped text.
                 size: Intended text size.
+                reference: Measure the full ID before scaling to display size.
 
             Returns:
                 Rounded up width in pixels.
@@ -229,7 +250,8 @@ class _Card:
             """
             if len(text) > 4096:
                 raise LayoutError("Label too long to draw")
-            return math.ceil(font.getlength(text) * size / 14)
+            metrics = _id_font() if reference else font
+            return math.ceil(metrics.getlength(text) * size / metrics.size)
 
         title = width(self.title) + 20
         self.width = title
@@ -244,7 +266,8 @@ class _Card:
             48,
             max(
                 (
-                    width(r.value) + (26 if r.target is not None else 14)
+                    width(r.value, reference=r.target is not None)
+                    + (26 if r.target is not None else 14)
                     for r in self.rows
                 ),
                 default=0,
@@ -254,7 +277,8 @@ class _Card:
             if narrow:
                 self.cell = max(
                     (
-                        width(r.value) + (21 if r.target else 8)
+                        width(r.value, reference=r.target is not None)
+                        + (21 if r.target is not None else 8)
                         for r in self.rows
                     ),
                     default=0,
@@ -284,7 +308,7 @@ class _Card:
             self.width = max(self.width, width(line) + 20)
 
     def describe(self) -> str:
-        """Summarizes each binding, distinguishing references from values.
+        """Describes stored values and the IDs of objects they refer to.
 
         Returns:
             The card's text alternative in logical reading order.
@@ -292,8 +316,33 @@ class _Card:
         entries = [f"{self.title} {self.detail}".rstrip()]
         for row in self.rows:
             name = f"{row.declared} {row.name}".strip()
-            if row.target is not None:
-                entries.append(f"{name} refers to object {row.value}")
+            if self.kind in ("array", "outer"):
+                name = f"Component {name}"
+            if isinstance(row.observed, core.Reference | java.Null):
+                if (
+                    not self.collection
+                    and self.kind not in ("array", "outer")
+                    and row.name != "this"
+                ):
+                    name = f"Reference variable {name}"
+                if isinstance(row.observed, java.Null):
+                    entries.append(f"{name} is null and refers to no object")
+                else:
+                    target = _text(row.observed.object_id)
+                    if self.collection or row.name == "this":
+                        entries.append(
+                            f"{name} refers to the object with ID {target}"
+                        )
+                    else:
+                        entries.append(
+                            f"{name} stores a reference value "
+                            f"for the object with ID {target}"
+                        )
+            elif isinstance(
+                row.observed,
+                core.Omitted | core.Unavailable | core.UncertainReference,
+            ):
+                entries.append(f"{name} observation: {row.value}")
             else:
                 entries.append(
                     f"{name} stores {row.value}" if name else row.value
@@ -336,6 +385,10 @@ class _Card:
         dots = []
         for i, row in enumerate(self.rows):
             mid = y + self.header + 20 + i * self.pitch
+            if self.collection == "map" and i and i % 2 == 0:
+                c.path(
+                    f"M{x + 8} {mid - self.pitch // 2}h{w - 16}", c.edge, 0.6
+                )
             cell_x = x + w - self.cell - 10 - self.inset
             cell_width = self.cell
             if self.kind == "array":
@@ -531,6 +584,7 @@ def _cards(
         title = _type_label(obj.type_name) + "@" + _text(key)
         kind = "object"
         detail = ""
+        collection = None
         code = ()
         if obj.lambda_method is not None:
             kind = "lambda"
@@ -560,9 +614,28 @@ def _cards(
             rows = [_row("value", contents)]
         elif isinstance(contents, core.Omitted | core.Unavailable):
             rows = [_row("state", contents)]
+        elif isinstance(contents, java.Set):
+            collection = "set"
+            rows = [
+                _row(f"element {i}", element)
+                for i, element in enumerate(contents.elements, 1)
+            ]
+        elif isinstance(contents, java.Map):
+            collection = "map"
+            rows = []
+            for i, (map_key, value) in enumerate(contents.entries, 1):
+                rows.append(_row(f"key {i}", map_key))
+                rows.append(_row(f"value {i}", value))
         else:
             raise LayoutError("Unsupported Java object")
-        heap[key] = _Card(title, detail, rows, kind, code=code)
+        heap[key] = _Card(
+            title,
+            f"({collection})" if collection else detail,
+            rows,
+            kind,
+            code=code,
+            collection=collection,
+        )
     ordered: dict[str, _Card] = {}
     # Keep the caller’s roots first when a new frame borrows a reference.
     pending = [r.target for card in stack for r in reversed(card.rows)]
@@ -944,27 +1017,18 @@ def draw_compact(
     else:
         heap_w, heap_end, lanes = _place_heap(heap, stack, font, heap_y, heap_x)
     heap_edge = heap_x + heap_w
-    width = max(_MARGIN + frame_width, heap_edge) + _MARGIN
-    outer_edge = max(
-        [_MARGIN + frame_width, *(heap[k].x + heap[k].width for k in stack_ids)]
+    # The heap width includes lanes for references from array components.
+    # Stack arrows to other objects must stay outside those lanes.
+    outer_edge = max(_MARGIN + frame_width, heap_edge)
+    # Packing can move the first referenced object below an array.
+    first = next(iter(heap.values()), None)
+    direct = (
+        first is not None
+        and first.y == heap_y
+        and bool(stack and stack[-1].inset)
     )
-    if packed:
-        outer_edge = max(
-            [
-                outer_edge,
-                *(c.x + c.width for c in heap.values() if c.kind == "array"),
-            ]
-        )
-    else:
-        outer_edge = max(outer_edge, heap_edge)
-    # Outer lanes run beside the heap until their group begins.
-    outside = len(stack_ids) - int(bool(stack and stack[-1].inset))
-    if outside:
-        width = max(
-            width,
-            _MARGIN + frame_width + 8 * outside + 3,
-            outer_edge + 8 * outside + 3,
-        )
+    outside = len(stack_ids) - int(direct)
+    width = outer_edge + max(_MARGIN, 8 * outside + 4)
     width = max(width, 288)
     for line in lines:
         width = max(width, math.ceil(font.getlength(line)) + 2 * _MARGIN)
@@ -974,7 +1038,7 @@ def draw_compact(
     title = f"Java memory map, step {step}"
     if warning:
         title += f" — {notice}"
-    description = [notice, *details] if details else []
+    description = [notice, *details] if notice else []
     if statics:
         description.append(statics.describe())
     description.append("Stack memory.")
@@ -1012,12 +1076,11 @@ def draw_compact(
 
     paths: dict[str, list[Arrow]] = {}
     crossing: set[int] = set()
-    first = next(iter(heap.values()), None)
     for card in stack:
         for x, mid, key in card.paint(canvas):
             target = heap[key]
-            slot = stack_ids[key]
-            if target is first and stack[-1].inset:
+            lane = outer_edge + 8 * (stack_ids[key] + 1 - int(direct))
+            if target is first and direct:
                 right = card.x + card.width
                 if (
                     heap_w > target.width
@@ -1037,18 +1100,22 @@ def draw_compact(
                 arrow = Arrow(x, mid, bends, entry, target.y, "top")
                 crossing.add(entry)
             elif packed or target.width < heap_w and not lanes:
-                lane = outer_edge + 8 * (slot + 1 - int(bool(stack[-1].inset)))
-                entry = target.x + 55
+                if packed and key in lanes:
+                    # Share the array components' approach to this object.
+                    entry = target.x + target.width // 2
+                    turn = target.y - 12
+                else:
+                    entry = target.x + 55
+                    turn = target.y - 14
                 arrow = Arrow(
                     x,
                     mid,
-                    f"H{lane} V{target.y - 14} H{entry}",
+                    f"H{lane} V{turn} H{entry}",
                     entry,
                     target.y,
                     "top",
                 )
             else:
-                lane = outer_edge + 8 * (slot + 1 - int(bool(stack[-1].inset)))
                 end = target.y + 16
                 arrow = Arrow(
                     x,
@@ -1063,7 +1130,7 @@ def draw_compact(
     for start, end in ((_MARGIN, center - 56), (center + 56, heap_edge)):
         canvas.divider(heap_y - 21, start, end, crossing, vertical=False)
     _connect_heap(canvas, heap, lanes, paths, bool(packed), first)
-    canvas.arrows(paths)
+    canvas.arrows(paths, wide=any(card.collection for card in heap.values()))
     return ElementTree.tostring(canvas.root, encoding="unicode")
 
 

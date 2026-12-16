@@ -31,8 +31,8 @@ array, oldest call first. Each frame has an invocation `id`, `method`,
 observation order of bindings.
 
 A `ref` carries a trace-wide string `id`. Look up its state in that step's
-`objects` table. A missing entry is an error. In the example, `o1` holds
-an array at step 2. At step 3 both aliases still identify `o1`, but its
+`objects` table. A missing entry is an error. In the example, `o1` identifies
+an array at step 2. At step 3 the variables still refer to that array, but its
 contents were omitted. Reading the earlier array would invent a value.
 
 | Value or state | Kind | Other fields |
@@ -41,17 +41,21 @@ contents were omitted. Reading the earlier array would invent a value.
 | Java String object | `string` | String `type` and text `value` |
 | Java lambda | `lambda` | Guest `type`, method text `sam`, optional `fields` |
 | Java wrapper object | `box` | Wrapper `type` and a tagged primitive `value` |
-| Java null | `null` | Declared reference `type` |
+| Java null | `null` | Recorded reference `type` |
 | Python None | `none` | None |
 | Python integer object | `integer` | `type` of `int`, decimal `value` string |
 | Object | `object` | Guest `type` and named `fields` |
 | Array | `array` | Guest `type` and ordered `elements` |
+| Java set | `set` | Guest `type` and ordered `elements` |
+| Java map | `map` | Guest `type` and ordered `entries` |
 | Missing observation | `unavailable` | Guest `type` for object states |
 | Omission | `omitted` | Optional `reason`, guest `type` for object states |
 | Uncertain identity | `uncertain_ref` | Original `handle` |
 
 [Modern Java imports](modern-java.md) use the string and box records
-in the object table. References point to those entries by ID. Java
+in the object table. A `ref` record represents a non-null reference value
+by the object ID of its target. A Java reference variable holding `null`
+uses the `null` tag and has no target ID. Java
 local, static and field values may include a `declaration` object with
 `type_name` and an optional boolean `final`. An absent flag means the
 modifier was unreported. Array elements carry no declarations.
@@ -61,6 +65,31 @@ char holds one UTF-16 code unit. Java float and double payloads use
 exactly 8 and 16 hexadecimal digits respectively, preserving signed zero
 and NaN payloads. Python names refer to integer objects by ID. Java null
 and Python None each have their own tagged record.
+
+## Java collections
+
+Native 1.0 requires `java.collections` exactly once if any snapshot
+contains a `set` or `map` state, even an empty one. Older readers reject
+that feature. Arrays, raw fields and class names alone do not require it.
+
+A set stores an array of tagged values in iteration order. A map stores
+an array of two-item arrays, each holding the tagged key and value
+observed together. For example, this map associates the object at
+`k` with a Java null.
+
+```json
+{
+  "kind": "map",
+  "type": "LinkedHashMap",
+  "entries": [
+    [{"kind": "ref", "id": "k"}, {"kind": "null", "type": "Integer"}]
+  ]
+}
+```
+
+Each confirmed `ref` must resolve in that step's object table.
+Order belongs to the individual snapshot. A later snapshot may show
+the same map and associations in a different order.
 
 ## Java threads
 

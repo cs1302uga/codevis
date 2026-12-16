@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from typing import Literal, Protocol
 
 import codevis_core as core
-from codevis_core import capture
+from codevis_core import capture, python
 
 _SIGNED_WIDTHS = {"byte": 8, "short": 16, "int": 32, "long": 64}
 
@@ -119,6 +119,66 @@ class String:
             raise TypeError("Expected Java string text")
 
 
+def _check_slots(slots: tuple[core.Value, ...]) -> None:
+    """Validates the immutable slots of a Java collection.
+
+    Args:
+        slots: Observed set elements or one map entry.
+
+    Raises:
+        TypeError: The slots are mutable or include a non-Java value.
+    """
+    if not isinstance(slots, tuple) or any(
+        not isinstance(v, core.Value) or isinstance(v, python.NoneValue)
+        for v in slots
+    ):
+        raise TypeError("Expected a tuple of Java collection values")
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Set:
+    """A Java set observed in iteration order at one snapshot.
+
+    Attributes:
+        elements: Recorded slots, including any missing observations.
+    """
+
+    elements: tuple[core.Value, ...]
+
+    def __post_init__(self) -> None:
+        """Checks the set without sorting or merging observations.
+
+        Raises:
+            TypeError: The elements are not an immutable tuple of Java slots.
+        """
+        _check_slots(self.elements)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Map:
+    """A Java map observed in iteration order at one snapshot.
+
+    Attributes:
+        entries: Pairs of key and value slots in the order observed together.
+    """
+
+    entries: tuple[tuple[core.Value, core.Value], ...]
+
+    def __post_init__(self) -> None:
+        """Checks the entries without indexing them by guest keys.
+
+        Raises:
+            TypeError: Entries are mutable or contain invalid slots.
+            ValueError: An entry does not contain exactly two slots.
+        """
+        if not isinstance(self.entries, tuple):
+            raise TypeError("Expected a tuple of Java map entries")
+        for pair in self.entries:
+            _check_slots(pair)
+            if len(pair) != 2:
+                raise ValueError("Expected a Java map key and value")
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class Lambda:
     """A reconstructed implementation of a functional interface method.
@@ -178,6 +238,8 @@ type Fields = Mapping[str, Binding]
 type State = (
     tuple[Literal["fields"], str, Fields]
     | tuple[Literal["array"], str, tuple[Slot, ...]]
+    | tuple[Literal["set"], str, tuple[Slot, ...]]
+    | tuple[Literal["map"], str, tuple[tuple[Slot, Slot], ...]]
     | tuple[Literal["string"], str, str]
     | tuple[Literal["box"], str, int | bool | str]
     | tuple[Literal["lambda"], str, str, Fields | None]
@@ -408,6 +470,16 @@ def _state(state: State) -> core.ObjectState:
             return core.ObjectState(name, values, declarations=declarations)
         case ("array", name, elements):
             return core.ObjectState(name, tuple(map(_value, elements)))
+        case ("set", name, tuple() as elements):
+            return core.ObjectState(name, Set(tuple(map(_value, elements))))
+        case ("map", name, tuple() as entries):
+            pairs = []
+            for entry in entries:
+                if not isinstance(entry, tuple) or len(entry) != 2:
+                    raise ValueError("Expected a Java map key and value")
+                key, value = entry
+                pairs.append((_value(key), _value(value)))
+            return core.ObjectState(name, Map(tuple(pairs)))
         case ("string", name, text):
             return core.ObjectState(name, String(text))
         case ("box", str() as name, value):

@@ -17,6 +17,70 @@ from codevis_core import java, native
 from PIL import Image, ImageChops
 
 
+def collections_example() -> core.Trace:
+    """Builds the teaching example with shared keys and a null map value.
+
+    Returns:
+        A map and a set observing the same strings in opposite orders.
+    """
+    ref = core.Reference
+    frame = core.Frame("1", "main", {"map": ref("12"), "set": ref("24")})
+    entries = ((ref("17"), ref("24")), (ref("42"), java.Null("Set")))
+    heap = {
+        "12": core.ObjectState("Map", java.Map(entries)),
+        "24": core.ObjectState("Set", java.Set((ref("42"), ref("17")))),
+        "17": core.ObjectState("String", java.String("z")),
+        "42": core.ObjectState("String", java.String("a")),
+    }
+    state = core.Snapshot((core.Thread("t", (frame,)),), heap)
+    return core.Trace("java", (state,))
+
+
+def reading_example() -> core.Trace:
+    """Contrasts an integer, an object ID and a null reference value.
+
+    Returns:
+        The tutorial's single snapshot with two aliases.
+    """
+    number = java.Primitive("int", 12)
+    ref = core.Reference("12")
+    frame = core.Frame(
+        "1",
+        "main",
+        {"number": number, "a": ref, "b": ref, "c": java.Null("int[]")},
+        declarations={
+            "number": java.Declaration("int"),
+            **{key: java.Declaration("int[]") for key in ("a", "b", "c")},
+        },
+    )
+    array = core.ObjectState("int[]", (number,))
+    step = core.Snapshot((core.Thread("t", (frame,)),), {"12": array})
+    return core.Trace("java", (step,))
+
+
+def assignment_example() -> core.Trace:
+    """Records the tutorial's mutation and reassignment sequence.
+
+    Returns:
+        Four states preserving the original array's identity.
+    """
+    first = core.Reference("12")
+    steps = []
+    for value, b in (
+        (21, first),
+        (42, first),
+        (42, java.Null("int[]")),
+        (42, core.Reference("34")),
+    ):
+        frame = core.Frame("1", "main", {"a": first, "b": b})
+        array = core.ObjectState("int[]", (java.Primitive("int", value),))
+        heap = {"12": array}
+        if b == core.Reference("34"):
+            heap["34"] = array
+        steps.append(core.Snapshot((core.Thread("t", (frame,)),), heap))
+    return core.Trace("java", tuple(steps))
+
+
 def boxes(*, shared: bool = True, missing: bool = False) -> core.Trace:
     """Builds matched inputs with the same equal but distinct heap objects.
 
@@ -323,6 +387,324 @@ class MemoryMapTest(unittest.TestCase):
             ["Box@12", "Box@12" if shared else "Box@34", "Box@34"],
         )
 
+    def test_reading_example(self) -> None:
+        """Separates primitive values, reference variables and object IDs."""
+        for layout in ("desktop", "compact"):
+            for theme in ("light", "dark"):
+                image = self._image(reading_example(), theme, layout=layout)
+                root = ElementTree.fromstring(image.svg)
+                labels = [node.text for node in root.findall("{*}text")]
+                self._check_paths(
+                    root,
+                    {"a": "int[]@12", "b": "int[]@12"},
+                    {"c": "null", "number": "12"},
+                )
+                self.assertEqual(labels.count("12"), 2)
+                self.assertEqual(labels.count("@12"), 2)
+                self.assertEqual(labels.count("int[]@12"), 1)
+                self.assertEqual(labels.count("null"), 1)
+                self.assertEqual(len(root.findall("{*}circle")), 2)
+                desc = root.findtext("{*}desc") or ""
+                self.assertIn("number stores 12", desc)
+                for name in ("a", "b"):
+                    self.assertIn(
+                        f"Reference variable int[] {name} stores a reference "
+                        "value for the object with ID 12",
+                        desc,
+                    )
+                self.assertIn(
+                    "Reference variable int[] c is null "
+                    "and refers to no object",
+                    desc,
+                )
+                self.assertIn("Component 0 stores 12", desc)
+
+    def test_compact_id_clearance(self) -> None:
+        """Leaves space between a long object ID and the arrow's dot."""
+        key = "12345678901234567890"
+        ref = core.Reference(key)
+        frame = core.Frame("1", "main", {"target": ref})
+        heap = {key: core.ObjectState("String", java.String("null"))}
+        step = core.Snapshot((core.Thread("t", (frame,)),), heap)
+        image = self._image(core.Trace("java", (step,)), layout="compact")
+        root = ElementTree.fromstring(image.svg)
+        (label,) = [n for n in root.findall("{*}text") if n.text == "@" + key]
+        (dot,) = root.findall("{*}circle")
+        # At 14 px the bundled font needs 183 px for @ and twenty digits.
+        self.assertGreaterEqual(
+            int(dot.attrib["cx"]) - int(label.attrib["x"]), 190
+        )
+        self.assertIn('"null"', root.findtext("{*}desc") or "")
+
+    def test_compact_array_routes(self) -> None:
+        """Separates stack and component arrows to different heap objects."""
+        ref = core.Reference
+        frame = core.Frame("1", "main", {"team": ref("11"), "other": ref("22")})
+        heap = {
+            "11": core.ObjectState("Person[]", (ref("30001"),) * 5),
+            "22": core.ObjectState("int[]", ()),
+            "30001": core.ObjectState("Person", {}),
+        }
+        step = core.Snapshot((core.Thread("t", (frame,)),), heap)
+        image = self._image(core.Trace("java", (step,)), layout="compact")
+        root = ElementTree.fromstring(image.svg)
+        paths = [
+            n.attrib["d"] for n in root.findall("{*}path[@stroke-width='1.8']")
+        ]
+        # Array components exit downward. The other stack arrow has to
+        # turn farther right than every component arrow.
+        components = [
+            int(p.split()[3][1:]) for p in paths if p.split()[2].startswith("V")
+        ]
+        stack = [
+            int(p.split()[2][1:]) for p in paths if p.split()[2].startswith("H")
+        ]
+        self.assertEqual(len(components), 5)
+        self.assertEqual(len(stack), 2)
+        self.assertGreater(max(stack), max(components))
+
+    def test_compact_record_below_array(self) -> None:
+        """Routes a local to a shared record around the array above it."""
+        ref = core.Reference
+        frame = core.Frame(
+            "1", "main", {"person": ref("2222"), "team": ref("11")}
+        )
+        heap = {
+            "11": core.ObjectState("Person[]", (ref("3333"), ref("2222")) * 2),
+            "2222": core.ObjectState("Person", {}),
+            "3333": core.ObjectState("Person", {}),
+        }
+        step = core.Snapshot((core.Thread("t", (frame,)),), heap)
+        image = self._image(core.Trace("java", (step,)), layout="compact")
+        root = ElementTree.fromstring(image.svg)
+        paths = [
+            n.attrib["d"] for n in root.findall("{*}path[@stroke-width='1.8']")
+        ]
+        # The first local must pass to the right of all component dots.
+        person = min(paths, key=lambda p: int(p.split()[1]))
+        rightmost = max(int(n.attrib["cx"]) for n in root.findall("{*}circle"))
+        self.assertGreater(int(person.split()[2][1:]), rightmost)
+        self.assertEqual(
+            sum(p.endswith(" ".join(person.split()[-2:])) for p in paths), 3
+        )
+
+    def test_assignment_example(self) -> None:
+        """Follows the same array through mutation and reassignment."""
+        trace = native.loads(native.dumps(assignment_example()))
+        for step, target in enumerate(("@12", "@12", "null", "@34"), 1):
+            for layout in ("desktop", "compact"):
+                image = self._image(trace, step=step, layout=layout)
+                root = ElementTree.fromstring(image.svg)
+                labels = [n.text for n in root.findall("{*}text")]
+                expected = {"a": "int[]@12"}
+                if target != "null":
+                    expected["b"] = f"int[]{target}"
+                self._check_paths(
+                    root, expected, {"b": "null"} if target == "null" else {}
+                )
+                desc = root.findtext("{*}desc") or ""
+                for row, title in expected.items():
+                    self.assertIn(
+                        f"Reference variable {row} stores a reference "
+                        f"value for the object with ID {title.split('@')[1]}",
+                        desc,
+                    )
+                if target == "null":
+                    self.assertIn(
+                        "Reference variable b is null and refers to no object",
+                        desc,
+                    )
+                self.assertEqual(labels.count("int[]@12"), 1)
+                self.assertEqual(labels.count("int[]@34"), int(step == 4))
+                self.assertEqual(labels.count("21"), int(step == 1))
+                self.assertEqual(
+                    labels.count("42"), int(step > 1) + int(step == 4)
+                )
+                self.assertEqual(
+                    len(root.findall("{*}circle")), 1 if step == 3 else 2
+                )
+
+    def test_collection_references(self) -> None:
+        """Checks both the description and the actual routes after reload."""
+        loaded = native.loads(native.dumps(collections_example()))
+        for layout in ("desktop", "compact"):
+            for theme in ("light", "dark"):
+                with self.subTest(layout=layout, theme=theme):
+                    drawing = self._image(loaded, theme, layout=layout)
+                    root = ElementTree.fromstring(drawing.svg)
+                    desc = root.findtext("{*}desc") or ""
+                    self.assertIn(
+                        "Map@12 (map). key 1 refers to the object with ID 17. "
+                        "value 1 refers to the object with ID 24. "
+                        "key 2 refers to the object with ID 42. "
+                        "value 2 is null and refers to no object.",
+                        desc,
+                    )
+                    self.assertIn(
+                        "Set@24 (set). "
+                        "element 1 refers to the object with ID 42. "
+                        "element 2 refers to the object with ID 17.",
+                        desc,
+                    )
+                    self._check_collection_paths(root)
+                    self.assertEqual(
+                        len(root.findall("{*}path[@stroke-width='7']")), 7
+                    )
+                    self.assertTrue(drawing.to_png())
+
+    def _check_collection_paths(self, root: ElementTree.Element) -> None:
+        """Follows the fixture's orthogonal paths from each row to its card.
+
+        Args:
+            root: Desktop or compact SVG of the shared collection example.
+        """
+        expected = {
+            "map": "Map@12",
+            "set": "Set@24",
+            "key 1": "String@17",
+            "value 1": "Set@24",
+            "key 2": "String@42",
+            "element 1": "String@42",
+            "element 2": "String@17",
+        }
+        self._check_paths(root, expected, {"value 2": "null"})
+
+    def _check_paths(
+        self,
+        root: ElementTree.Element,
+        expected: dict[str, str],
+        plain: dict[str, str],
+    ) -> None:
+        """Checks value labels, dots and arrow destinations by source cell.
+
+        Args:
+            root: Rendered example with distinct source names.
+            expected: Each reference source and its target card title.
+            plain: Rows without arrows and their displayed values.
+        """
+        labels = {
+            n.text: (int(n.attrib["x"]), int(n.attrib["y"]))
+            for n in root.findall("{*}text")
+        }
+        cells, cards = [], []
+        for rect in root.findall("{*}rect"):
+            x, y, w, h = (
+                int(rect.attrib[k]) for k in ("x", "y", "width", "height")
+            )
+            if rect.get("rx") == "3":
+                cells.append((x, y, x + w, y + h))
+            elif rect.get("rx") == "4":
+                cards.append((x, y, x + w, y + h))
+
+        origins = {}
+        for row in (*expected, *plain):
+            x, y = labels[row]
+            cell = min(c for c in cells if c[0] > x and c[1] < y < c[3])
+            origins[cell] = row
+            left, top, right, bottom = cell
+            contents = [
+                n.text
+                for n in root.findall("{*}text")
+                if left < int(n.attrib["x"]) < right
+                and top < int(n.attrib["y"]) < bottom
+            ]
+            self.assertEqual(
+                contents,
+                [
+                    plain[row]
+                    if row in plain
+                    else "@" + expected[row].split("@")[1]
+                ],
+            )
+        dots = {
+            (int(dot.attrib["cx"]), int(dot.attrib["cy"]))
+            for dot in root.findall("{*}circle")
+        }
+
+        # Each title is directly above its outline or inside its header.
+        targets = {
+            name: min(
+                (c for c in cards if c[3] > labels[name][1]),
+                key=lambda c: c[1],
+            )
+            for name in expected.values()
+        }
+        actual = {}
+        for arrow in root.findall("{*}path[@stroke-width='1.8']"):
+            start, top_y, *turns = arrow.attrib["d"].split()
+            x, y = int(start[1:]), int(top_y)
+            self.assertIn((x, y), dots)
+            dots.remove((x, y))
+            (source,) = [
+                c for c in origins if c[0] < x < c[2] and c[1] < y < c[3]
+            ]
+            row = origins[source]
+            self.assertNotIn(row, actual)
+            self.assertIn(row, expected)
+            for turn in turns:
+                self.assertIn(turn[0], "HV")
+                end = int(turn[1:])
+                u, v = (end, y) if turn[0] == "H" else (x, end)
+                for cell in cells:
+                    if cell == source:
+                        continue
+                    left, top, right, bottom = cell
+                    self.assertTrue(
+                        max(x, u) < left
+                        or min(x, u) > right
+                        or max(y, v) < top
+                        or min(y, v) > bottom,
+                        (row, turn, cell),
+                    )
+                x, y = u, v
+
+            (actual[row],) = [
+                name
+                for name, (left, top, right, bottom) in targets.items()
+                if (x in (left, right) and top <= y <= bottom)
+                or (y in (top, bottom) and left <= x <= right)
+            ]
+        self.assertEqual(actual, expected)
+        self.assertFalse(dots)
+
+    def test_collection_width(self) -> None:
+        """Keeps all reference routes within a tight desktop width."""
+        trace = collections_example()
+        root = ElementTree.fromstring(self._image(trace, width=456).svg)
+        self.assertLessEqual(int(root.attrib["width"]), 456)
+        self._check_collection_paths(root)
+
+    def test_collection_bounds(self) -> None:
+        """Keeps growing and shrinking final collections inside the canvas."""
+        frame = core.Frame("1", "main", {"items": core.Reference("items")})
+        null = java.Null("Object")
+        for empty, full in (
+            (java.Set(()), java.Set((null, core.Unavailable()))),
+            (java.Map(()), java.Map(((null, null),))),
+        ):
+            steps = tuple(
+                core.Snapshot(
+                    (core.Thread("t", (frame,)),),
+                    {"items": core.ObjectState("Items", contents)},
+                )
+                for contents in (empty, full, empty)
+            )
+            trace = core.Trace("java", steps)
+            for layout in ("desktop", "compact"):
+                heights = set()
+                for step in (1, 2, 3):
+                    drawing = self._image(trace, step=step, layout=layout)
+                    root = ElementTree.fromstring(drawing.svg)
+                    height = int(root.attrib["height"])
+                    heights.add(height)
+                    for rect in root.findall("{*}rect[@rx='4']"):
+                        edge = int(rect.attrib["y"]) + int(
+                            rect.attrib["height"]
+                        )
+                        self.assertLess(edge, height)
+                if layout == "desktop":
+                    self.assertEqual(len(heights), 1)
+
     def test_lambda_references(self) -> None:
         """Draws reconstructed code without turning mentions into edges."""
         method = java.Lambda(
@@ -350,7 +732,7 @@ class MemoryMapTest(unittest.TestCase):
                     self.assertIn("Readerλ@7", labels)
                     desc = root.findtext("{*}desc") or ""
                     self.assertIn("Reconstructed method", desc)
-                    self.assertEqual("refers to object 6" in desc, captured)
+                    self.assertEqual("object with ID 6" in desc, captured)
                     arrows = root.findall(".//{*}path[@stroke-width='1.8']")
                     self.assertEqual(len(arrows), 1 + int(captured))
                     self.assertTrue(drawing.to_png())
@@ -367,7 +749,7 @@ class MemoryMapTest(unittest.TestCase):
                     root = ElementTree.fromstring(drawing.svg)
                     desc = root.findtext("{*}desc") or ""
                     self.assertEqual(
-                        desc.count("refers to object 2"), min(step, 2)
+                        desc.count("object with ID 2"), min(step, 2)
                     )
                     self.assertIn("Person@2", desc)
                     self.assertIn(
@@ -564,6 +946,7 @@ class MemoryMapTest(unittest.TestCase):
             self.assertLess(labels["Widget[]@21"], labels["Widget[]@22"])
             self.assertLess(labels["Widget[]@22"], labels["Widget@30"])
             self.assertEqual(len(root.findall("{*}circle")), 8)
+            self.assertEqual(len(root.findall("{*}path[@stroke-width='5']")), 8)
             self.assertEqual(len(root.findall("{*}path[@stroke='none']")), 7)
             if layout == "desktop":
                 self.assertLess(labels["groups"], labels["Widget[][]@20"])
@@ -706,6 +1089,7 @@ class MemoryMapTest(unittest.TestCase):
             root = ElementTree.fromstring(result.image.svg)
             self._warning(root)
             self.assertIn("nonzero guest exit", root.findtext("{*}title") or "")
+            self.assertIn("nonzero guest exit", root.findtext("{*}desc") or "")
 
     def test_compact_warning(self) -> None:
         """Preserves long exception names without scaling down the map."""

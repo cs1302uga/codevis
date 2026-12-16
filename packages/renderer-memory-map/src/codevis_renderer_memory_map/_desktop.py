@@ -20,6 +20,18 @@ _MAX_WIDTH = 1216
 _COLUMN_GAP = 34
 
 
+def _caption_height(card: _Card) -> int:
+    """Measures the heading above a heap object's outline.
+
+    Args:
+        card: Heap object at the current step.
+
+    Returns:
+        Height in pixels including the optional detail line.
+    """
+    return 42 if card.detail else 24
+
+
 @dataclasses.dataclass
 class _Slot:
     """Space reserved for one identity across observations.
@@ -38,7 +50,6 @@ class _Slot:
         kind: Object presentation used for grouping.
         lane: Position within the group of side objects.
         exits: Maximum number of outgoing references.
-        code_height: Maximum space for reconstructed Java method text.
     """
 
     width: int = 0
@@ -54,7 +65,6 @@ class _Slot:
     kind: str = ""
     lane: int = 0
     exits: int = 0
-    code_height: int = 0
 
     def reserve(self, card: _Card, length: Callable[[str], float]) -> None:
         """Expands this slot to accommodate the observed labels and boxes.
@@ -82,7 +92,6 @@ class _Slot:
             return math.ceil(max(length(text) / 14, len(text) * 0.6) * size)
 
         self.kind = card.kind
-        self.code_height = max(self.code_height, card.code_height)
         for line in card.code:
             self.width = max(self.width, width(line) + 20)
         self.count = max(self.count, len(card.rows))
@@ -94,9 +103,7 @@ class _Slot:
                 reference_cell = ref or row.value == "null"
                 self.packed |= card.kind == "outer" or reference_cell
                 value_width = (
-                    width("@" + row.value, 13) + 20
-                    if ref
-                    else width(row.value) + 12
+                    width(row.value, 13) + 20 if ref else width(row.value) + 12
                 )
                 self.cell = max(
                     self.cell,
@@ -107,9 +114,7 @@ class _Slot:
             else:
                 self.cell = max(
                     self.cell,
-                    width("@" + row.value, 13) + 22
-                    if ref
-                    else width(row.value) + 14,
+                    width(row.value, 13) + 22 if ref else width(row.value) + 14,
                     54 if ref else 34,
                 )
             label = max(
@@ -140,6 +145,10 @@ class _Slot:
                 self.width = max(self.width, self.cell + 14)
             else:
                 self.width = max(self.width, label + self.cell + 29, 86)
+                body = 42 * len(card.rows) + card.code_height
+                self.height = max(
+                    self.height, _caption_height(card) + (body or 42)
+                )
 
     @property
     def band_height(self) -> int:
@@ -180,12 +189,8 @@ class _Slot:
                 )
         elif self.kind == "string":
             self.height = 82
-        elif self.code_height:
-            self.height = 24 + 42 * self.count + self.code_height
-        else:
-            self.height = (42 if self.kind == "outer" else 24) + max(
-                1, self.count
-            ) * (36 if self.kind == "outer" else 42)
+        elif self.kind == "outer":
+            self.height = 42 + max(1, self.count) * 36
 
 
 def _calls(step: core.Snapshot) -> list[str]:
@@ -211,6 +216,7 @@ class _Plan:
         side: Singly attached strings and array rows by target ID.
         beside: Lower access lane for groups in a second column.
         outside: Right-hand lanes for indirect references.
+        collections: Whether a set or map needs wider routing gaps.
         divider: Horizontal coordinate separating the two regions.
         left: First heap column.
         right: Rightmost object edge before routing.
@@ -232,6 +238,7 @@ class _Plan:
         length = cache(font.getlength)
         self.frames: dict[str, _Slot] = defaultdict(_Slot)
         self.static = _Slot()
+        self.collections = False
         self.heap: dict[str, _Slot] = {}
         owners: dict[str, set[str]] = defaultdict(set)
         roots: set[str] = set()
@@ -254,6 +261,8 @@ class _Plan:
             roots.update(targets)
             previous = self.heap.keys() & heap.keys()
             for key, card in heap.items():
+                if card.collection:
+                    self.collections = True
                 refs = diagram._targets(card)
                 if key not in self.heap:
                     self.heap[key] = _Slot()
@@ -450,9 +459,15 @@ class _Plan:
             previous = key if obj.single_row else None
             y = bottom + (5 if obj.single_row else 22)
             i += len(row)
+        # Spread shared routes into spare space without forcing a wider view.
+        routed = [key for key in exits if key not in direct]
+        pitch = 10
+        if self.collections and len(routed) > 1:
+            room = self.left + available - self.right - 14
+            pitch = max(10, min(14, room // (len(routed) - 1)))
         self.outside = {
-            k: self.right + 14 + 10 * rank
-            for rank, k in enumerate(k for k in exits if k not in direct)
+            key: self.right + 14 + pitch * rank
+            for rank, key in enumerate(routed)
         }
 
     def _pair(
@@ -560,7 +575,7 @@ def _paint(c: Canvas, card: _Card, s: _Slot) -> list[tuple[int, int, str]]:
         c.text(x + 10, y + 20, card.title, bold=True, color=c.heading)
         y += 32
     else:
-        y += 42 if card.detail else 24
+        y += _caption_height(card)
         c.text(
             x + 1,
             y - (23 if card.detail else 7),
@@ -590,6 +605,8 @@ def _paint(c: Canvas, card: _Card, s: _Slot) -> list[tuple[int, int, str]]:
     dots = []
     for i, r in enumerate(card.rows):
         mid = y + 21 + i * 42
+        if card.collection == "map" and i and i % 2 == 0:
+            c.path(f"M{x + 8} {mid - 21}h{w - 16}", c.edge, 0.6)
         cell = s.cell
         left = x + w - cell - 10
         if kind == "array":
@@ -628,7 +645,7 @@ def _paint(c: Canvas, card: _Card, s: _Slot) -> list[tuple[int, int, str]]:
         c.text(
             left + cell // 2 - (5 if ref else 0),
             mid + (4 if s.packed and ref else 5),
-            "@" + r.value if ref else r.value,
+            r.value,
             13 if ref else 14,
             center=True,
         )
@@ -741,7 +758,7 @@ def draw(
         turns: dict[int, int] = defaultdict(int)
         for x, y, key in origins:
             target = plan.heap[key]
-            end = target.y + (42 if heap[key].detail else 24) + 10
+            end = target.y + _caption_height(heap[key]) + 10
             if key in plan.side:
                 parent = plan.heap[plan.side[key]]
                 lane = target.x - 16 - 8 * target.lane
@@ -782,5 +799,5 @@ def draw(
                 bends += f"H{lane} V{approach} H{plan.left - 11} V{end}"
             paths[key].append(Arrow(x, y, bends, target.x, end, "left"))
     c.divider(plan.divider, top, plan.bottom, crossings, vertical=True)
-    c.arrows(paths)
+    c.arrows(paths, wide=plan.collections)
     return ElementTree.tostring(c.root, encoding="unicode")

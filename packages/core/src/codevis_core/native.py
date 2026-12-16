@@ -18,6 +18,7 @@ from codevis_core import _json, capture, java, python, snapshots
 
 _FORMAT = "codevis.trace"
 _LAMBDA = "java.lambda"
+_COLLECTIONS = "java.collections"
 _STEP_CAUSE = "java.step_cause"
 _MULTITHREAD = "java.multithread"
 _EXIT_CODE = "guest.exit_code"
@@ -154,6 +155,19 @@ def _state(state: snapshots.ObjectState, language: str) -> _Record:
         record.update(
             kind="array", elements=[_value(v, language) for v in contents]
         )
+    elif isinstance(contents, java.Set):
+        record.update(
+            kind="set",
+            elements=[_value(v, language) for v in contents.elements],
+        )
+    elif isinstance(contents, java.Map):
+        record.update(
+            kind="map",
+            entries=[
+                [_value(key, language), _value(value, language)]
+                for key, value in contents.entries
+            ],
+        )
     elif isinstance(contents, java.String):
         if language != "java":
             raise ValueError("Expected a Java trace for String contents")
@@ -240,12 +254,15 @@ def _features(trace: snapshots.Trace, guest: _Record) -> list[str]:
         The feature names a reader must understand.
     """
     required = []
-    if any(
-        state.lambda_method is not None
-        for step in trace.steps
-        for state in step.objects.values()
-    ):
+    has_lambda = has_collection = False
+    for step in trace.steps:
+        for state in step.objects.values():
+            has_lambda |= state.lambda_method is not None
+            has_collection |= isinstance(state.contents, java.Set | java.Map)
+    if has_lambda:
         required.append(_LAMBDA)
+    if has_collection:
+        required.append(_COLLECTIONS)
     if trace.multithread:
         required.append(_MULTITHREAD)
     if any(step.cause != ("unknown",) for step in trace.steps):
@@ -552,11 +569,23 @@ class _Reader:
             case "object":
                 self._record(item, "type kind fields")
                 contents, declarations = self._bindings(item["fields"])
-            case "array":
+            case "array" | "set" if (
+                item["kind"] == "array" or self._language == "java"
+            ):
                 self._record(item, "type kind elements")
-                contents = tuple(
+                elements = tuple(
                     self._value(v) for v in _json.array(item["elements"])
                 )
+                contents = (
+                    java.Set(elements) if item["kind"] == "set" else elements
+                )
+            case "map" if self._language == "java":
+                self._record(item, "type kind entries")
+                entries = []
+                for pair in _json.array(item["entries"]):
+                    key, value = _json.array(pair)
+                    entries.append((self._value(key), self._value(value)))
+                contents = java.Map(tuple(entries))
             case "string" if self._language == "java":
                 self._record(item, "type kind value")
                 contents = java.String(item["value"])
@@ -709,6 +738,7 @@ class _Reader:
             f
             not in (
                 _LAMBDA,
+                _COLLECTIONS,
                 _STEP_CAUSE,
                 _MULTITHREAD,
                 _EXIT_CODE,
