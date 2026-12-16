@@ -109,8 +109,10 @@ unverified behavior.
    `fix/<issue>-slug` or `chore/<issue>-slug`. Keep commits small and atomic.
 2. Read and follow the [Python rules](.agents/rules/python.md) before
    writing, editing or reviewing Python, including scripts, tests, examples
-   and tooling. Check naming, type annotations and Google-style docstrings,
-   including requirements Ruff cannot enforce.
+   and tooling. Manually review
+   [local variable names](.agents/rules/python.md#local-variable-names)
+   throughout each function or method you change, even when Ruff passes.
+   Check type annotations and Google-style docstrings too.
    Read the [architecture rules](.agents/rules/architecture.md) for design,
    tracing, rendering, migration or release changes. Use the
    [reviewer persona](.agents/personas/code-reviewer.md) for reviews.

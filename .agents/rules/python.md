@@ -40,6 +40,26 @@ manually where Ruff cannot enforce the conventions.
   `source_bytes` or `trace_result`. Spell out words such as `current_date`
   instead of using cryptic abbreviations such as `cur_dt`.
 
+### Local variable names
+
+Review every local binding in each function or method you change. Include
+parameters, intermediate results, unpacked values, loop and comprehension
+targets, and names bound by `with`, `except` or `:=`. Apply the same rules
+inside nested functions and lambdas.
+
+- Read each name where it is used. If you have to look up the assignment
+  to tell what it represents, rename it. A short scope alone does not
+  justify a cryptic abbreviation. Keep the exceptions above for `_` and
+  short-lived single letters.
+- Distinguish values that appear together. For example, use
+  `triggering_thread_id` for the thread that caused a stop and `thread_id`
+  for the thread currently being inspected. Use `object_id_bytes` for the
+  width of an object ID and `object_id` for the ID itself.
+- Spell out protocol terms in local names. In a debugger event, use
+  `thread_id`, `type_id`, `method_id`, `signature` and `exception_id` in
+  place of `tid`, `cls`, `mid`, `sig` and `exc`. Keep `cls` for the class
+  parameter of a class method. Preserve required external field names.
+
 ### Semantic conventions
 
 - Start boolean names with `is_`, `has_`, `can_` or `should_`. Prefer
