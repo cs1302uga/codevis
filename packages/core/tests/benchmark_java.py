@@ -190,7 +190,7 @@ def trial(path: str) -> dict[str, int]:
     Raises:
         ValueError: The workload failed or retained a second heap.
     """
-    import resource
+    import resource  # noqa: PLC0415 - scoring also runs on Windows
 
     changes = observations()
     producers = {cls.__name__: cls for cls in examples.PRODUCERS}

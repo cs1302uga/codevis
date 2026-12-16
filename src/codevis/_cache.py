@@ -17,6 +17,12 @@ from codevis_core import native
 
 from codevis import _jobs, _preview
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+
 _KEY = re.compile(r"[0-9a-f]{64}")
 _INVALID = (ValueError, TypeError, KeyError, RecursionError, OverflowError)
 
@@ -106,13 +112,9 @@ def _locked(directory: pathlib.Path) -> Generator[None]:
         raise OSError("Expected a regular lock file")
     with lock_path.open("a+b") as lock:
         if os.name == "nt":
-            import msvcrt
-
             lock.seek(0)
             msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
         else:
-            import fcntl
-
             fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 

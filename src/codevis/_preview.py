@@ -515,13 +515,17 @@ def _stop(process: subprocess.Popen[bytes]) -> None:
 
 
 def _run(
-    command: list[str], *, input: bytes, env: dict[str, str], timeout: float
+    command: list[str],
+    *,
+    source_bytes: bytes,
+    env: dict[str, str],
+    timeout: float,
 ) -> subprocess.CompletedProcess[bytes]:
     """Waits for the external engine while observing session cancellation.
 
     Args:
         command: Launcher and arguments.
-        input: Source bytes sent once to standard input.
+        source_bytes: Source bytes sent once to standard input.
         env: Effective preview environment.
         timeout: Total time budget in seconds.
 
@@ -543,7 +547,7 @@ def _run(
         start_new_session=os.name != "nt",
     ) as process:
         deadline = time.monotonic() + timeout
-        payload: bytes | None = input
+        payload: bytes | None = source_bytes
         try:
             while not _jobs.cancellation_requested():
                 try:
@@ -612,7 +616,7 @@ def _launch(
         try:
             proc = _run(
                 command,
-                input=source,
+                source_bytes=source,
                 env=env,
                 timeout=options.timeout_ms / 1000 + 15,
             )
@@ -721,7 +725,7 @@ def breakpoints(job: _jobs.Job) -> _jobs.BreakpointResult:
                 "--json",
                 *roots,
             ],
-            input=source,
+            source_bytes=source,
             env=env,
             timeout=options.timeout_ms / 1000,
         )

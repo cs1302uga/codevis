@@ -126,8 +126,8 @@ For example, read the JSON key `elapsedMillis` into `elapsed_ms`.
 - Never use the single letters `l`, `O` or `I`. Other single-letter names
   are allowed only in comprehensions, lambdas or loops spanning at most
   three lines.
-- Replace vague fillers such as `data`, `info`, `value`, `item`, `temp`,
-  `res` and `obj` with names that explain their role, such as
+- Reject vague fillers such as `data`, `info`, `val`, `value`, `item`,
+  `temp`, `tmp`, `res` and `obj` during review. Use specific names such as
   `source_bytes` or `trace_result`. Spell out words such as `current_date`
   instead of using cryptic abbreviations such as `cur_dt`.
 

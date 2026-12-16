@@ -19,6 +19,11 @@ import codevis_core as core
 import codevis
 from codevis import _cache
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
 
 class _Recorder:
     """Records the exact job dispatched and gives each execution a token."""
@@ -76,12 +81,8 @@ def _nonblocking() -> Generator[None]:
         Control with only the operating system's lock wait mode changed.
     """
     if os.name == "nt":
-        import msvcrt
-
         mode = mock.patch.object(msvcrt, "LK_LOCK", msvcrt.LK_NBLCK)
     else:
-        import fcntl
-
         mode = mock.patch.object(
             fcntl, "LOCK_EX", fcntl.LOCK_EX | fcntl.LOCK_NB
         )
