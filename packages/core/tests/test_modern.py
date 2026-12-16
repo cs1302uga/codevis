@@ -7,8 +7,8 @@ import unittest
 from collections.abc import Mapping
 
 import codevis_core as core
+import trace_comparison
 from codevis_core import java, native
-from trace_comparison import observations
 
 _FIXTURES = (
     pathlib.Path(__file__).resolve().parents[3]
@@ -193,7 +193,8 @@ class ModernTest(unittest.TestCase):
                     },
                 )
             self.assertEqual(
-                observations(core.loads(native_bytes)), observations(trace)
+                trace_comparison.observations(core.loads(native_bytes)),
+                trace_comparison.observations(trace),
             )
 
     def test_missing_observations(self) -> None:
@@ -227,7 +228,8 @@ class ModernTest(unittest.TestCase):
         )
         self.assertEqual(local["g"], core.Unavailable())
         self.assertEqual(
-            observations(core.loads(native.dumps(trace))), observations(trace)
+            trace_comparison.observations(core.loads(native.dumps(trace))),
+            trace_comparison.observations(trace),
         )
 
     def test_group_order_and_streams(self) -> None:

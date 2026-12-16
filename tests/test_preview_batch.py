@@ -5,13 +5,13 @@ import contextlib
 import dataclasses
 import errno
 import multiprocessing
+import multiprocessing.connection
 import os
 import pathlib
 import tempfile
 import threading
 import unittest
 from collections.abc import Callable, Generator
-from multiprocessing.connection import Connection
 from unittest import mock
 
 import codevis_core as core
@@ -95,7 +95,9 @@ def _nonblocking() -> Generator[None]:
 
 
 def _change_cache(
-    cache: pathlib.Path, key: str | None, events: Connection
+    cache: pathlib.Path,
+    key: str | None,
+    events: multiprocessing.connection.Connection,
 ) -> None:
     """Reports a blocked write, then waits normally for selection to finish.
 

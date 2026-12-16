@@ -6,8 +6,8 @@ import unittest
 
 import codevis_core as core
 import java_examples as examples
+import trace_comparison
 from codevis_core import java, native
-from trace_comparison import observations
 
 _METHOD = "int read() {\r\n    return word.length(); // keep me\r\n}"
 _FEATURE = "java.lambda"
@@ -99,7 +99,10 @@ class LambdaTest(unittest.TestCase):
         )
         self.assertEqual(objects["2"]["kind"], "object")
         saved = core.loads(json.dumps(doc))
-        self.assertEqual(observations(trace), observations(saved))
+        self.assertEqual(
+            trace_comparison.observations(trace),
+            trace_comparison.observations(saved),
+        )
         step = saved.snapshot(1)
         lambda_ref, alias, bound = step.threads[0].frames[0].locals.values()
         self.assertTrue(step.aliases(lambda_ref, alias))
@@ -113,7 +116,8 @@ class LambdaTest(unittest.TestCase):
         )
         doc["steps"][0]["objects"]["1"]["sam"] += " "
         self.assertNotEqual(
-            observations(core.loads(json.dumps(doc))), observations(saved)
+            trace_comparison.observations(core.loads(json.dumps(doc))),
+            trace_comparison.observations(saved),
         )
 
     def test_modern_fields(self) -> None:
@@ -150,7 +154,10 @@ class LambdaTest(unittest.TestCase):
             trace = java.adapt(result).trace
             assert trace is not None
             saved = native.loads(native.dumps(trace))
-            self.assertEqual(observations(saved), observations(trace))
+            self.assertEqual(
+                trace_comparison.observations(saved),
+                trace_comparison.observations(trace),
+            )
             states = [s.objects["f"] for s in saved.steps]
             for state in states:
                 self.assertEqual(state.lambda_method, java.Lambda(_METHOD))

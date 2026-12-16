@@ -2,13 +2,13 @@
 
 import dataclasses
 import json
+import types
 import unittest
-from types import SimpleNamespace
 
 import codevis_core as core
 import java_examples as examples
+import trace_comparison
 from codevis_core import java, native
-from trace_comparison import observations
 
 _FEATURE = "java.step_cause"
 
@@ -122,9 +122,9 @@ class StepCauseTest(unittest.TestCase):
         step = examples.Step(examples.Heap(), {})
         fields = step._asdict()
         del fields["cause"]
-        source = SimpleNamespace(**vars(examples.Recording(())))
-        source.steps = (SimpleNamespace(**fields),)
-        result = SimpleNamespace(
+        source = types.SimpleNamespace(**vars(examples.Recording(())))
+        source.steps = (types.SimpleNamespace(**fields),)
+        result = types.SimpleNamespace(
             capture=source,
             diagnostics=(),
             label_quality=None,
@@ -185,11 +185,14 @@ class StepCauseTest(unittest.TestCase):
         renamed = _returned("b", True)
         trace = core.Trace("java", (first,))
         self.assertEqual(
-            observations(trace), observations(core.Trace("java", (renamed,)))
+            trace_comparison.observations(trace),
+            trace_comparison.observations(core.Trace("java", (renamed,))),
         )
         self.assertNotEqual(
-            observations(trace),
-            observations(core.Trace("java", (_returned("a", False),))),
+            trace_comparison.observations(trace),
+            trace_comparison.observations(
+                core.Trace("java", (_returned("a", False),))
+            ),
         )
         for later in (
             first,

@@ -5,8 +5,8 @@ import typing
 import unittest
 
 import codevis_core as core
+import trace_comparison
 from codevis_core import java, python
-from trace_comparison import inspect_pair
 
 
 class SnapshotTest(unittest.TestCase):
@@ -36,11 +36,11 @@ class SnapshotTest(unittest.TestCase):
             steps.append(core.Snapshot((core.Thread("t", (frame,)),), objects))
         trace = core.Trace("java", tuple(steps))
         # Start at the last step. Equal array contents do not imply aliasing.
-        shared, left, right = inspect_pair(trace, 3)
+        shared, left, right = trace_comparison.inspect_pair(trace, 3)
         self.assertFalse(shared)
         self.assertEqual(left.contents, right.contents)
         self.assertEqual(right.contents, (java.Primitive("int", 20),))
-        shared, left, right = inspect_pair(trace, 2)
+        shared, left, right = trace_comparison.inspect_pair(trace, 2)
         self.assertTrue(shared)
         self.assertEqual(left.contents, (java.Primitive("int", 20),))
         self.assertEqual(right.contents, left.contents)
@@ -101,7 +101,7 @@ class SnapshotTest(unittest.TestCase):
             for stack in ((outer,), (outer, inner), (outer,), (outer, again))
         )
         trace = core.Trace("python", steps)
-        shared, left, right = inspect_pair(trace, 4)
+        shared, left, right = trace_comparison.inspect_pair(trace, 4)
         self.assertTrue(shared)
         self.assertEqual(left.contents, (number, items))
         self.assertEqual(right.contents, left.contents)
@@ -139,7 +139,9 @@ class SnapshotTest(unittest.TestCase):
                 ),
             ),
         )
-        shared, first_state, second_state = inspect_pair(trace, 2)
+        shared, first_state, second_state = trace_comparison.inspect_pair(
+            trace, 2
+        )
         self.assertTrue(shared)
         self.assertEqual(first_state.contents, core.Omitted("capture_limit"))
         self.assertEqual(second_state.contents, first_state.contents)
@@ -174,7 +176,9 @@ class SnapshotTest(unittest.TestCase):
             with self.subTest(generation=generation):
                 later = core.Reference.from_handle("42", generation)
                 trace = core.Trace("java", (start, gap, recorded(later)))
-                self.assertEqual(inspect_pair(trace, 3), (True, cell, cell))
+                self.assertEqual(
+                    trace_comparison.inspect_pair(trace, 3), (True, cell, cell)
+                )
                 self.assertEqual(first == later, same)
                 if same:
                     self.assertEqual(trace.snapshot(3).resolve(first), cell)
@@ -187,7 +191,7 @@ class SnapshotTest(unittest.TestCase):
         legacy = core.Snapshot((core.Thread("t", (frame,)),), {})
         trace = core.Trace("java", (start, gap, legacy))
         with self.assertRaisesRegex(core.UncertainIdentityError, "42"):
-            inspect_pair(trace, 3)
+            trace_comparison.inspect_pair(trace, 3)
         with self.assertRaises(core.UncertainIdentityError):
             legacy.resolve(ambiguous)
 

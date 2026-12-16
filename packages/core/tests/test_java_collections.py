@@ -7,8 +7,8 @@ from typing import Any
 
 import codevis_core as core
 import java_examples as examples
+import trace_comparison
 from codevis_core import java, native, python
-from trace_comparison import observations
 
 _FEATURE = "java.collections"
 
@@ -104,7 +104,10 @@ class JavaCollectionTest(unittest.TestCase):
         """Renames collection references together and detects broken links."""
         trace = _adapt(_recording())
         renamed = _adapt(_recording("other-"))
-        self.assertEqual(observations(trace), observations(renamed))
+        self.assertEqual(
+            trace_comparison.observations(trace),
+            trace_comparison.observations(renamed),
+        )
         first, second = trace.steps
         table = first.objects["m"].contents
         assert isinstance(table, java.Map)
@@ -118,9 +121,15 @@ class JavaCollectionTest(unittest.TestCase):
             objects["m"] = dataclasses.replace(objects["m"], contents=changed)
             step = dataclasses.replace(first, objects=objects)
             other = dataclasses.replace(trace, steps=(step, second))
-            self.assertNotEqual(observations(trace), observations(other))
+            self.assertNotEqual(
+                trace_comparison.observations(trace),
+                trace_comparison.observations(other),
+            )
         repeated = dataclasses.replace(trace, steps=(first, first))
-        self.assertNotEqual(observations(trace), observations(repeated))
+        self.assertNotEqual(
+            trace_comparison.observations(trace),
+            trace_comparison.observations(repeated),
+        )
 
     def test_feature_scope(self) -> None:
         """Gates empty collections while preserving raw fields and arrays."""
@@ -214,7 +223,8 @@ class JavaCollectionTest(unittest.TestCase):
         self.assertEqual(native.loads(native.dumps(trace)), trace)
         array = core.Snapshot((), {"s": core.ObjectState("Custom", values)})
         self.assertNotEqual(
-            observations(trace), observations(core.Trace("java", (array,)))
+            trace_comparison.observations(trace),
+            trace_comparison.observations(core.Trace("java", (array,))),
         )
         invalid: Any = [core.Unavailable()]
         with self.assertRaises(TypeError):

@@ -7,8 +7,8 @@ import tempfile
 import unittest
 
 import codevis_core as core
+import trace_comparison
 from codevis_core import java, native, python
-from trace_comparison import inspect_pair, observations
 
 _EXAMPLE = pathlib.Path(__file__).with_name("interrupted.json")
 
@@ -59,7 +59,9 @@ class NativeTest(unittest.TestCase):
         """Reads the interrupted fixture without borrowing earlier state."""
         trace = native.load(_EXAMPLE)
         self.assertEqual(len(trace.steps), 3)
-        shared, first_state, second_state = inspect_pair(trace, 3)
+        shared, first_state, second_state = trace_comparison.inspect_pair(
+            trace, 3
+        )
         self.assertTrue(shared)
         self.assertEqual(first_state.contents, core.Omitted("capture_limit"))
         self.assertEqual(second_state.contents, first_state.contents)
@@ -204,7 +206,8 @@ class NativeTest(unittest.TestCase):
         document["steps"] = [step]
         trace = native.loads(json.dumps(document))
         self.assertEqual(
-            inspect_pair(trace, 1)[1].contents, python.Integer(10**5000)
+            trace_comparison.inspect_pair(trace, 1)[1].contents,
+            python.Integer(10**5000),
         )
         self.assertEqual(
             trace.snapshot(1).threads[0].frames[0].locals["empty"],
@@ -251,11 +254,14 @@ class NativeTest(unittest.TestCase):
         for trace in (_constructed(), recording, native.load(_EXAMPLE)):
             with self.subTest(language=trace.language):
                 restored = native.loads(native.dumps(trace))
-                self.assertEqual(observations(trace), observations(restored))
+                self.assertEqual(
+                    trace_comparison.observations(trace),
+                    trace_comparison.observations(restored),
+                )
                 self.assertEqual(trace, restored)
                 self.assertEqual(
-                    inspect_pair(trace, len(trace.steps)),
-                    inspect_pair(restored, len(trace.steps)),
+                    trace_comparison.inspect_pair(trace, len(trace.steps)),
+                    trace_comparison.inspect_pair(restored, len(trace.steps)),
                 )
 
     def test_scoped_extensions_and_edit(self) -> None:
@@ -295,7 +301,10 @@ class NativeTest(unittest.TestCase):
                 )
             )
         edited = dataclasses.replace(trace, steps=tuple(changed))
-        self.assertEqual(observations(edited), observations(trace))
+        self.assertEqual(
+            trace_comparison.observations(edited),
+            trace_comparison.observations(trace),
+        )
         with tempfile.TemporaryDirectory() as folder:
             path = pathlib.Path(folder) / "trace.json"
             with self.assertRaises(native.UnsafeEditError):

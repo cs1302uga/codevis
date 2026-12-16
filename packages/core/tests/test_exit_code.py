@@ -2,8 +2,8 @@
 
 import dataclasses
 import json
+import types
 import unittest
-from types import SimpleNamespace
 
 import codevis_core as core
 import java_examples as examples
@@ -18,11 +18,11 @@ class ExitCodeTest(unittest.TestCase):
 
     def test_adapt(self) -> None:
         """Distinguishes observed exits even when no step was committed."""
-        result = SimpleNamespace(
+        result = types.SimpleNamespace(
             diagnostics=(),
             label_quality=None,
             guest_outcome=("unknown", None),
-            capture=SimpleNamespace(
+            capture=types.SimpleNamespace(
                 steps=(),
                 stdout=((), False),
                 stderr=((), False),

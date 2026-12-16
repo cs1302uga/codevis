@@ -6,8 +6,8 @@ import unittest
 
 import codevis_core as core
 import java_examples as examples
+import trace_comparison
 from codevis_core import java, native
-from trace_comparison import observations
 
 _FEATURE = "java.multithread"
 
@@ -209,7 +209,7 @@ class ThreadContextTest(unittest.TestCase):
                 {"worker": core.Reference(target)},
                 triggering_thread_id=thread_id if is_multithread else None,
             )
-            return observations(
+            return trace_comparison.observations(
                 core.Trace(
                     "java" if is_multithread else "python",
                     (step,),

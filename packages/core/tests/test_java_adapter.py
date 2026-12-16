@@ -9,8 +9,8 @@ from collections.abc import Mapping
 import benchmark_java
 import codevis_core as core
 import java_examples as examples
+import trace_comparison
 from codevis_core import java, native
-from trace_comparison import inspect_pair, observations
 
 
 def _interrupted() -> examples.Recording:
@@ -75,12 +75,18 @@ class JavaAdapterTest(unittest.TestCase):
                 self.assertEqual(result.guest_outcome, expected.guest_outcome)
                 trace = result.trace
                 assert trace is not None
-                self.assertEqual(observations(trace), observations(expected))
-                self.assertTrue(inspect_pair(trace, 3)[0])
+                self.assertEqual(
+                    trace_comparison.observations(trace),
+                    trace_comparison.observations(expected),
+                )
+                self.assertTrue(trace_comparison.inspect_pair(trace, 3)[0])
                 self.assertEqual(trace.output("stdout", 3), "A")
                 self.assertEqual(trace.output("stdout"), "AB")
                 reloaded = native.loads(native.dumps(trace))
-                self.assertEqual(observations(reloaded), observations(expected))
+                self.assertEqual(
+                    trace_comparison.observations(reloaded),
+                    trace_comparison.observations(expected),
+                )
 
     def test_changed_cursor_meaning(self) -> None:
         """Detects semantic drift even when the field and count survive."""
@@ -99,7 +105,7 @@ class JavaAdapterTest(unittest.TestCase):
                 self.assertEqual(trace.final_input.position, 5)
                 self.assertEqual(trace.snapshot(1).input.kind, cursor[0])
                 self.assertEqual(trace.snapshot(1).input.position, 5)
-                traces.append(observations(trace))
+                traces.append(trace_comparison.observations(trace))
             self.assertNotEqual(*traces)
 
     def test_fields_statics_and_exception(self) -> None:
