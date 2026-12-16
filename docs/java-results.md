@@ -7,8 +7,9 @@ a tracer installation or a JSON conversion.
 
 This preview defines what core consumes. The two
 [example producers](../packages/core/tests/java_examples.py) exercise it
-before integration with a real tracer. The tracer handoff will need its
-own approved specification and conformance review.
+before integration with a real tracer. Repeat these checks with the
+[standalone tracer](../CONTRIBUTING.md#java-tracer-development) to verify
+that its results carry the same meanings.
 
 ## Result and capture
 

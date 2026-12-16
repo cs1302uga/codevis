@@ -39,11 +39,10 @@ a8f49cd30c0288d0c761366901dd1227d374065e
 a249a61c6127c51a5135f7aafbf7ebd3464875cc16b25c6c506ab1cd9f083c5b
 ```
 
-Draft 5 is a historical record. Current Codevis decisions supersede any
-conflicting instructions, including the instruction to give the draft to
-tracer implementers. Give implementers only the independently audited
-handoff and approved inputs. Keep this repository, its history, the draft,
-legacy code and recorded examples outside their environment.
+Draft 5 is a historical record. The current [Java tracer development
+workflow](../../CONTRIBUTING.md#java-tracer-development) supersedes its
+research and implementation restrictions (D2 and D8). Contributors may
+consult the draft, repository history and original Java implementation.
 
 ## Verification and scope
 
