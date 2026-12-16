@@ -8,16 +8,16 @@ from typing import Literal, get_args
 from codevis_core import capture, java, python
 
 
-def _name(value: str) -> None:
+def _name(name: str) -> None:
     """Checks an identifier used to find a recorded observation.
 
     Args:
-        value: The supplied name or opaque ID.
+        name: The supplied name or opaque ID.
 
     Raises:
         ValueError: The identifier is empty or not text.
     """
-    if not isinstance(value, str) or not value:
+    if not isinstance(name, str) or not name:
         raise ValueError("Expected a nonempty name or identifier")
 
 
@@ -137,12 +137,12 @@ def _declarations(values: Bindings, declarations: Declarations) -> Declarations:
         ValueError: A declaration is invalid or contradicts its binding.
     """
     records = dict(declarations)
-    for key, item in records.items():
-        if key not in values or not isinstance(item, java.Declaration):
+    for key, declaration in records.items():
+        if key not in values or not isinstance(declaration, java.Declaration):
             raise ValueError(f"Invalid declaration for {key!r}")
-        value = values[key]
-        if isinstance(value, java.Primitive | java.Null) and (
-            value.type_name != item.type_name
+        binding = values[key]
+        if isinstance(binding, java.Primitive | java.Null) and (
+            binding.type_name != declaration.type_name
         ):
             raise ValueError(f"Declared type disagrees for {key!r}")
     return types.MappingProxyType(records)
@@ -162,9 +162,9 @@ def _bindings(values: Bindings) -> Bindings:
         TypeError: A binding is not a recorded value.
     """
     result = dict(values)
-    for name, value in result.items():
+    for name, binding in result.items():
         _name(name)
-        if not isinstance(value, Value):
+        if not isinstance(binding, Value):
             raise TypeError(f"Invalid binding for {name}")
     return types.MappingProxyType(result)
 
@@ -440,12 +440,12 @@ class Snapshot:
         Raises:
             ValueError: A known reference has no local target.
         """
-        for value in values:
+        for slot in values:
             if (
-                isinstance(value, Reference)
-                and value.object_id not in self.objects
+                isinstance(slot, Reference)
+                and slot.object_id not in self.objects
             ):
-                raise ValueError(f"Dangling reference {value.object_id!r}")
+                raise ValueError(f"Dangling reference {slot.object_id!r}")
 
     def resolve(self, value: Value) -> ObjectState:
         """Looks up a reference from this trace at this step.
@@ -542,9 +542,9 @@ class Trace:
             TypeError: Steps or observations have the wrong types.
         """
         metadata = dict(self.provenance)
-        for key, value in metadata.items():
+        for key, description in metadata.items():
             _name(key)
-            if not isinstance(value, str):
+            if not isinstance(description, str):
                 raise TypeError("Expected text provenance values")
         object.__setattr__(self, "provenance", types.MappingProxyType(metadata))
         if self.language not in ("java", "python"):
@@ -574,15 +574,15 @@ class Trace:
         calls: dict[str, tuple[str, str | None, str]] = {}
         active: dict[str, set[str]] = {}
         dead: set[str] = set()
-        entry_returned = False
+        has_entry_returned = False
         for step in self.steps:
             if not isinstance(step, Snapshot):
                 raise TypeError("Expected a snapshot")
             if self.language != "java" and step.cause != ("unknown",):
                 raise ValueError("Snapshot causes require a Java trace")
             if self.language != "java" and any(
-                isinstance(obj.contents, java.Set | java.Map)
-                for obj in step.objects.values()
+                isinstance(object_state.contents, java.Set | java.Map)
+                for object_state in step.objects.values()
             ):
                 raise ValueError("Java collections require a Java trace")
             trigger = step.triggering_thread_id
@@ -613,9 +613,9 @@ class Trace:
                 _, call_id, is_entry = step.cause
                 # The exiting frame is visible here, but never active again.
                 active[calls[call_id][0]].remove(call_id)
-                if is_entry and entry_returned:
+                if is_entry and has_entry_returned:
                     raise ValueError("Multiple entry invocation returns")
-                entry_returned = entry_returned or is_entry
+                has_entry_returned = has_entry_returned or is_entry
 
     def snapshot(self, step: int) -> Snapshot:
         """Selects an observation directly by its displayed step number.

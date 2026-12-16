@@ -6,23 +6,23 @@ import unittest
 
 import codevis_core as core
 import java_examples as examples
+import trace_comparison
 from codevis_core import java, native
-from trace_comparison import observations
 
 _FEATURE = "java.multithread"
 
 
-def _adapt(*steps: examples.Step, multi: bool = True) -> core.Trace:
+def _adapt(*steps: examples.Step, is_multithread: bool = True) -> core.Trace:
     """Adapts an independent recording with an explicit mode.
 
     Args:
         *steps: Committed Java observations.
-        multi: Whether the recording contains thread context.
+        is_multithread: Whether the recording contains thread context.
 
     Returns:
         The resulting core trace.
     """
-    source = examples.Recording(steps, multithread=multi)
+    source = examples.Recording(steps, multithread=is_multithread)
     result = examples.TupleResult(source, (), None, ("unknown", None))
     trace = java.adapt(result).trace
     assert trace is not None
@@ -57,7 +57,7 @@ class ThreadContextTest(unittest.TestCase):
             self.assertIs(doc["capture"]["multithread"], True)
             self.assertEqual(doc["required_features"], [_FEATURE])
             self.assertEqual(native.loads(raw), current)
-        single = json.loads(native.dumps(_adapt(multi=False)))
+        single = json.loads(native.dumps(_adapt(is_multithread=False)))
         self.assertNotIn("multithread", single["capture"])
         self.assertNotIn(_FEATURE, single["required_features"])
 
@@ -134,7 +134,7 @@ class ThreadContextTest(unittest.TestCase):
             with self.subTest(step=step), self.assertRaises(ValueError):
                 _adapt(step)
         with self.assertRaises(ValueError):
-            _adapt(_FIRST, multi=False)
+            _adapt(_FIRST, is_multithread=False)
         with self.assertRaises(ValueError):
             _adapt(examples.Step(examples.Heap(), {}))
         with self.assertRaises(ValueError):
@@ -149,14 +149,14 @@ class ThreadContextTest(unittest.TestCase):
             ("steps", 0, "threads", 0, "name"),
             ("steps", 0, "threads", 0, "state"),
         ):
-            for value in (None, False, 1):
+            for invalid_field in (None, False, 1):
                 doc = json.loads(raw)
                 target = doc
                 for key in path[:-1]:
                     target = target[key]
-                target[path[-1]] = value
+                target[path[-1]] = invalid_field
                 with (
-                    self.subTest(path=path, value=value),
+                    self.subTest(path=path, value=invalid_field),
                     self.assertRaises(ValueError),
                 ):
                     native.loads(json.dumps(doc))
@@ -186,13 +186,13 @@ class ThreadContextTest(unittest.TestCase):
     def test_thread_object_identity(self) -> None:
         """Only Java multithread captures link thread IDs to heap IDs."""
 
-        def sample(thread_id: str, target: str, multi: bool) -> tuple:
+        def sample(thread_id: str, target: str, is_multithread: bool) -> tuple:
             """Compares a stack and a reference to a worker.
 
             Args:
                 thread_id: The observed thread.
                 target: The referenced worker object.
-                multi: Whether the shared Java namespace applies.
+                is_multithread: Whether the shared Java namespace applies.
 
             Returns:
                 The normalized trace observations.
@@ -200,18 +200,20 @@ class ThreadContextTest(unittest.TestCase):
             thread = core.Thread(
                 thread_id,
                 (),
-                name="w" if multi else None,
-                state="BLOCKED" if multi else None,
+                name="w" if is_multithread else None,
+                state="BLOCKED" if is_multithread else None,
             )
             step = core.Snapshot(
                 (thread,),
                 {target: core.ObjectState("Worker", {})},
                 {"worker": core.Reference(target)},
-                triggering_thread_id=thread_id if multi else None,
+                triggering_thread_id=thread_id if is_multithread else None,
             )
-            return observations(
+            return trace_comparison.observations(
                 core.Trace(
-                    "java" if multi else "python", (step,), multithread=multi
+                    "java" if is_multithread else "python",
+                    (step,),
+                    multithread=is_multithread,
                 )
             )
 

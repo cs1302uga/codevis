@@ -2,8 +2,8 @@
 
 import dataclasses
 import json
+import types
 import unittest
-from types import SimpleNamespace
 
 import codevis_core as core
 import java_examples as examples
@@ -18,11 +18,11 @@ class ExitCodeTest(unittest.TestCase):
 
     def test_adapt(self) -> None:
         """Distinguishes observed exits even when no step was committed."""
-        result = SimpleNamespace(
+        result = types.SimpleNamespace(
             diagnostics=(),
             label_quality=None,
             guest_outcome=("unknown", None),
-            capture=SimpleNamespace(
+            capture=types.SimpleNamespace(
                 steps=(),
                 stdout=((), False),
                 stderr=((), False),
@@ -44,8 +44,8 @@ class ExitCodeTest(unittest.TestCase):
                 result.guest_exit_code = code
                 adapted = java.adapt(result)
                 assert adapted.trace is not None
-                data = native.dumps(adapted.trace)
-                doc = json.loads(data)
+                native_bytes = native.dumps(adapted.trace)
+                doc = json.loads(native_bytes)
                 kind = "nonzero_exit" if code else "unknown"
                 self.assertCountEqual(
                     doc["required_features"],
@@ -54,7 +54,7 @@ class ExitCodeTest(unittest.TestCase):
                 self.assertEqual(
                     doc["guest_outcome"], {"kind": kind, "exit_code": code}
                 )
-                loaded = native.loads(data)
+                loaded = native.loads(native_bytes)
                 self.assertEqual(loaded.guest_outcome, adapted.guest_outcome)
                 self.assertEqual(loaded.guest_outcome.exit_code, code)
                 self.assertEqual(
@@ -167,9 +167,12 @@ class ExitCodeTest(unittest.TestCase):
         doc["required_features"] = [_FEATURE]
         with self.assertRaises(ValueError):
             native.loads(json.dumps(doc))
-        for value in (None, False, True, 1.0, "7"):
-            with self.subTest(value=value), self.assertRaises(ValueError):
-                doc["guest_outcome"]["exit_code"] = value
+        for invalid_code in (None, False, True, 1.0, "7"):
+            with (
+                self.subTest(value=invalid_code),
+                self.assertRaises(ValueError),
+            ):
+                doc["guest_outcome"]["exit_code"] = invalid_code
                 native.loads(json.dumps(doc))
         doc["guest_outcome"]["exit_code"] = 7
         for flags in ([], [_FEATURE, _FEATURE]):

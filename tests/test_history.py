@@ -22,13 +22,15 @@ _SIGNATURE = (
 _MAIN = "refs/heads/alpha/main"
 
 
-def _git(repo: pathlib.Path, *args: str | bytes, data: bytes = b"") -> bytes:
+def _git(
+    repo: pathlib.Path, *args: str | bytes, stdin_bytes: bytes = b""
+) -> bytes:
     """Runs isolated Git plumbing in a temporary bare repository.
 
     Args:
         repo: Disposable fixture directory.
         *args: Git command and arguments.
-        data: Bytes to write to standard input.
+        stdin_bytes: Bytes to write to standard input.
 
     Returns:
         Git output with trailing LF removed.
@@ -41,7 +43,7 @@ def _git(repo: pathlib.Path, *args: str | bytes, data: bytes = b"") -> bytes:
         ["git", *args],
         cwd=repo,
         check=True,
-        input=data,
+        input=stdin_bytes,
         stdout=subprocess.PIPE,
         env={
             "PATH": os.environ["PATH"],
@@ -52,13 +54,13 @@ def _git(repo: pathlib.Path, *args: str | bytes, data: bytes = b"") -> bytes:
     ).stdout.removesuffix(b"\n")
 
 
-def _object(repo: pathlib.Path, kind: str, data: bytes) -> bytes:
+def _object(repo: pathlib.Path, kind: str, object_bytes: bytes) -> bytes:
     """Writes a synthetic loose object.
 
     Args:
         repo: Disposable Git repository.
         kind: Git object type.
-        data: Raw object payload.
+        object_bytes: Raw object payload.
 
     Returns:
         Full object ID.
@@ -67,7 +69,15 @@ def _object(repo: pathlib.Path, kind: str, data: bytes) -> bytes:
         OSError: Git cannot start.
         subprocess.CalledProcessError: Git rejected the object.
     """
-    return _git(repo, "hash-object", "-w", "-t", kind, "--stdin", data=data)
+    return _git(
+        repo,
+        "hash-object",
+        "-w",
+        "-t",
+        kind,
+        "--stdin",
+        stdin_bytes=object_bytes,
+    )
 
 
 def _rehearse(root: pathlib.Path, name: str) -> None:
@@ -87,7 +97,10 @@ def _rehearse(root: pathlib.Path, name: str) -> None:
     _git(repo, "init", "-q", "--bare", "--object-format=sha1")
     blob = _object(repo, "blob", b"binary\x00\xff" + name.encode())
     tree = _git(
-        repo, "mktree", "-z", data=b"100644 blob " + blob + b"\ta\tb\nc\0"
+        repo,
+        "mktree",
+        "-z",
+        stdin_bytes=b"100644 blob " + blob + b"\ta\tb\nc\0",
     )
 
     def commit(message: bytes, *parents: bytes) -> bytes:
@@ -123,7 +136,7 @@ def _rehearse(root: pathlib.Path, name: str) -> None:
     tag = _git(
         repo,
         "mktag",
-        data=b"object "
+        stdin_bytes=b"object "
         + right
         + b"\ntype commit\ntag release\ntagger "
         + _AUTHOR
@@ -172,7 +185,7 @@ def _rehearse(root: pathlib.Path, name: str) -> None:
         "fast-import",
         "--quiet",
         f"--export-marks={repo}.in",
-        data=stream + b"\n",
+        stdin_bytes=stream + b"\n",
     )
     # Derive the expected rows by topology, independently of both marks files.
     tips = _git(
@@ -204,9 +217,9 @@ class HistoryTests(unittest.TestCase):
             subprocess.CalledProcessError: A Git operation failed.
             ValueError: The source inventory failed.
         """
-        temp = tempfile.TemporaryDirectory()
-        cls.addClassCleanup(temp.cleanup)
-        cls._baseline = pathlib.Path(temp.name)
+        temp_dir = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp_dir.cleanup)
+        cls._baseline = pathlib.Path(temp_dir.name)
         dest = cls._baseline / "dest"
         dest.mkdir()
         _git(dest, "init", "--bare", "-q", "--object-format=sha256")
@@ -219,10 +232,10 @@ class HistoryTests(unittest.TestCase):
         Raises:
             OSError: Temporary storage is unavailable.
         """
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
         self._root = shutil.copytree(
-            self._baseline, pathlib.Path(temp.name) / "case"
+            self._baseline, pathlib.Path(temp_dir.name) / "case"
         )
         self._dest = self._root / "dest"
         self._source = self._root / "alpha"
@@ -395,10 +408,14 @@ class HistoryTests(unittest.TestCase):
             ("paths", b"a\tb", b"a\td"),
             ("content", entry.split()[2], edited),
         ):
-            oid = _git(self._dest, "mktree", "-z", data=entry.replace(old, new))
+            oid = _git(
+                self._dest, "mktree", "-z", stdin_bytes=entry.replace(old, new)
+            )
             trials.append((reason, tree, b"tree " + oid))
         link = _git(
-            self._dest, "mktree", data=b"160000 commit " + tip + b"\tsub\n"
+            self._dest,
+            "mktree",
+            stdin_bytes=b"160000 commit " + tip + b"\tsub\n",
         )
         trials.append(("unsupported gitlink", tree, b"tree " + link))
         marks, table = self._import.read_bytes(), self._tsv.read_bytes()

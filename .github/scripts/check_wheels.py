@@ -26,7 +26,7 @@ def _check_install(wheel: pathlib.Path, constraints: pathlib.Path) -> None:
     name = wheel.name.split("-")[0]
     work = wheel.parent.parent
     env = work / name
-    start = time.perf_counter()
+    start_seconds = time.perf_counter()
     subprocess.run(
         ["uv", "--no-config", "venv", "--python", sys.executable, env],
         cwd=work,
@@ -50,7 +50,7 @@ def _check_install(wheel: pathlib.Path, constraints: pathlib.Path) -> None:
         cwd=work,
         check=True,
     )
-    installed = time.perf_counter()
+    installed_seconds = time.perf_counter()
     subprocess.run(
         ["uv", "--no-config", "pip", "check", "--python", python],
         cwd=work,
@@ -68,8 +68,8 @@ def _check_install(wheel: pathlib.Path, constraints: pathlib.Path) -> None:
     )
     print(
         f"{name} ({wheel.stat().st_size} bytes): "
-        f"create + install {installed - start:.3f}s, "
-        f"verify {time.perf_counter() - installed:.3f}s",
+        f"create + install {installed_seconds - start_seconds:.3f}s, "
+        f"verify {time.perf_counter() - installed_seconds:.3f}s",
         flush=True,
     )
 
@@ -109,23 +109,24 @@ def main() -> None:
             check=True,
         )
         out = work / "dist"
-        start = time.perf_counter()
+        start_seconds = time.perf_counter()
         subprocess.run(
             ["uv", "build", "--all-packages", "--out-dir", out],
             cwd=_ROOT,
             check=True,
         )
         print(
-            f"Build all packages: {time.perf_counter() - start:.3f}s",
+            f"Build all packages: {time.perf_counter() - start_seconds:.3f}s",
             flush=True,
         )
         wheels = sorted(out.glob("*.whl"))
         if len(wheels) != 4 or len(list(out.glob("*.tar.gz"))) != 4:
             raise RuntimeError("Expected four wheels and four source archives")
-        with pins.open("a", encoding="utf-8") as file:
+        with pins.open("a", encoding="utf-8") as pins_stream:
             for wheel in wheels:
                 print(
-                    f"{wheel.name.split('-')[0]} @ {wheel.as_uri()}", file=file
+                    f"{wheel.name.split('-')[0]} @ {wheel.as_uri()}",
+                    file=pins_stream,
                 )
         for wheel in wheels:
             _check_install(wheel, pins)

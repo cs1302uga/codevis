@@ -50,13 +50,13 @@ def direct(changes: Changes) -> core.Trace:
     objects = {}
     steps = []
     for updates in changes:
-        for key, target, value in updates:
+        for key, target, number in updates:
             contents = (
                 core.Omitted("depth")
                 if key == "2"
                 else {
                     "next": core.Reference(target),
-                    "value": java.Primitive("int", value),
+                    "value": java.Primitive("int", number),
                 }
             )
             objects[key] = core.ObjectState("Box", contents)
@@ -94,7 +94,7 @@ def adapted(
     objects = examples.Heap()
     steps = []
     for updates in changes:
-        for key, target, value in updates:
+        for key, target, number in updates:
             objects[key] = (
                 ("omitted", "Box", "depth")
                 if key == "2"
@@ -103,7 +103,7 @@ def adapted(
                     "Box",
                     {
                         "next": ("ref", target),
-                        "value": ("primitive", "int", value),
+                        "value": ("primitive", "int", number),
                     },
                 )
             )
@@ -151,31 +151,45 @@ def read(trace: core.Trace) -> None:
             or step.objects["0"] != step.objects["1"]
         ):
             raise ValueError(f"Invalid roots or identities at {index}")
-        for i in range(1000):
-            state = step.objects[str(i)]
+        for object_index in range(1000):
+            state = step.objects[str(object_index)]
             contents = state.contents
             if state.type_name != "Box":
                 raise ValueError("Object type changed")
-            if i == 2:
+            if object_index == 2:
                 if contents != core.Omitted("depth"):
                     raise ValueError("Lost omission")
                 continue
-            expected = 0 if i < 50 else (index + 19 - i // 50) // 19
-            edge = 3 if i in (0, 1) else 0 if i == 999 else i + 1
+            expected = (
+                0
+                if object_index < 50
+                else (index + 19 - object_index // 50) // 19
+            )
+            edge = (
+                3
+                if object_index in (0, 1)
+                else 0
+                if object_index == 999
+                else object_index + 1
+            )
             if (
                 not isinstance(contents, Mapping)
                 or tuple(contents) != ("next", "value")
                 or not isinstance(contents["next"], core.Reference)
                 or contents["next"].object_id != str(edge)
             ):
-                raise ValueError(f"Invalid fields at {index}, object {i}")
-            value = contents["value"]
+                raise ValueError(
+                    f"Invalid fields at {index}, object {object_index}"
+                )
+            stored_number = contents["value"]
             if (
-                not isinstance(value, java.Primitive)
-                or value.type_name != "int"
-                or value.value != expected
+                not isinstance(stored_number, java.Primitive)
+                or stored_number.type_name != "int"
+                or stored_number.value != expected
             ):
-                raise ValueError(f"Incorrect value at {index}, object {i}")
+                raise ValueError(
+                    f"Incorrect value at {index}, object {object_index}"
+                )
 
 
 def trial(path: str) -> dict[str, int]:
@@ -195,18 +209,18 @@ def trial(path: str) -> dict[str, int]:
     changes = observations()
     producers = {cls.__name__: cls for cls in examples.PRODUCERS}
     tables = []
-    start = time.perf_counter_ns()
+    start_ns = time.perf_counter_ns()
     if path == "direct":
         trace = direct(changes)
     else:
         trace, tables = adapted(changes, producers[path])
     read(trace)
-    elapsed = time.perf_counter_ns() - start
+    elapsed_ns = time.perf_counter_ns() - start_ns
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     if any(ref() is not None for ref in tables):
         raise ValueError("Producer heap retained after adaptation")
     return {
-        "ns": elapsed,
+        "ns": elapsed_ns,
         "bytes": peak if sys.platform == "darwin" else peak * 1024,
     }
 
@@ -226,7 +240,7 @@ def score(pairs: list[tuple[float, float]]) -> str:
     for ratios, limit in zip(zip(*pairs), (1.25, 1.5), strict=True):
         if statistics.median(ratios) > limit:
             return "fail"
-        if sum(value <= limit for value in ratios) < 9:
+        if sum(ratio <= limit for ratio in ratios) < 9:
             verdict = "inconclusive"
     return verdict
 
@@ -238,12 +252,12 @@ def run() -> None:
         SystemExit: A child failed or a producer missed the pass criteria.
     """
     print(json.dumps({"python": sys.version, "platform": platform.platform()}))
-    passed = True
+    has_passed = True
     for producer in examples.PRODUCERS:
         name = producer.__name__
         ratios = []
-        for i in range(12):
-            order = (name, "direct") if i % 2 else ("direct", name)
+        for pair_index in range(12):
+            order = (name, "direct") if pair_index % 2 else ("direct", name)
             samples = {}
             for path in order:
                 child = subprocess.run(
@@ -257,7 +271,7 @@ def run() -> None:
                         json.dumps(
                             {
                                 "producer": name,
-                                "pair": i,
+                                "pair": pair_index,
                                 "path": path,
                                 "prior": samples,
                                 "error": child.stderr,
@@ -266,27 +280,27 @@ def run() -> None:
                     )
                     raise SystemExit(1)
                 samples[path] = json.loads(child.stdout)
-            elapsed = samples[name]["ns"] / samples["direct"]["ns"]
+            time_ratio = samples[name]["ns"] / samples["direct"]["ns"]
             peak = samples[name]["bytes"] / samples["direct"]["bytes"]
             print(
                 json.dumps(
                     {
                         "producer": name,
-                        "pair": i,
-                        "warmup": i < 2,
+                        "pair": pair_index,
+                        "warmup": pair_index < 2,
                         "samples": samples,
-                        "time_ratio": elapsed,
+                        "time_ratio": time_ratio,
                         "memory_ratio": peak,
                     }
                 ),
                 flush=True,
             )
-            if i >= 2:
-                ratios.append((elapsed, peak))
+            if pair_index >= 2:
+                ratios.append((time_ratio, peak))
         verdict = score(ratios)
         print(json.dumps({"producer": name, "verdict": verdict}), flush=True)
-        passed &= verdict == "pass"
-    if not passed:
+        has_passed &= verdict == "pass"
+    if not has_passed:
         raise SystemExit(1)
 
 
