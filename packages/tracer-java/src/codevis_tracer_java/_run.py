@@ -355,7 +355,7 @@ class Guest:
         self._stdin_size_bytes: int
         self._last_input_bytes: int | None = 0
         self.recording = _debug.Recording(
-            compiled, opts, self.visible, self._input_cursor
+            compiled, opts, self.visible, self._input_cursor, sub.job.stdin
         )
         self.process: subprocess.Popen[bytes]
         self.exit_code: int | None = None
@@ -528,7 +528,12 @@ class Guest:
                     _finish(process)
                     self.stdout.drain(process.stdout)
                     self.stderr.drain(process.stderr)
-            final_input = self._input_cursor()
+            # An interruption may leave a completed read's exit unprocessed.
+            final_input = (
+                self.recording.input_cursor()
+                if reason is None
+                else self._input_cursor()
+            )
         stdout = self.stdout.finish()
         stderr = self.stderr.finish()
         rec = self.recording

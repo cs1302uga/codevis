@@ -1153,6 +1153,98 @@ public class Gap {
         self.assertEqual(truncated.capture.stdout, (("2",), True))
         self.assertEqual(truncated.reason, "output_limit")
 
+    def test_line_input(self) -> None:
+        """Tracks only completed standard input lines in UTF-16 units."""
+        source = """import java.io.*;
+import java.nio.charset.StandardCharsets;
+public class Lines {
+    public static void main(String[] args) throws Exception {
+        var input = new BufferedReader(
+            new InputStreamReader(System.in, StandardCharsets.UTF_8));
+        var other = new BufferedReader(new StringReader("B\\n"));
+        String first = input.readLine();
+        other.readLine();
+        String second = input.readLine();
+        System.out.print(first.length() + second.length());
+    }
+}
+"""
+        jobs = [
+            java.Job.from_text(
+                source,
+                stdin="a😀\nB\n" + tail,
+                options=java.TraceOptions(breakpoints=(8, 9, 10, 11)),
+            )
+            for tail in ("", "C")
+        ]
+        with java.Session() as session:
+            results = [session.trace(job) for job in jobs]
+            results.extend(session.trace_all(jobs))
+        for result in results:
+            self.assertEqual(result.status, "completed", result.diagnostics)
+            assert result.capture
+            self.assertEqual(
+                [step.input for step in result.capture.steps],
+                [("exact", units, "utf16") for units in (0, 4, 4, 6)],
+            )
+            self.assertEqual(result.capture.final_input, ("exact", 6, "utf16"))
+            self.assertEqual("".join(result.capture.stdout[0]), "4")
+
+        # The first read consumes the unterminated line. EOF adds nothing.
+        filtered = java.trace(
+            source.replace("second.length()", "(second == null ? 0 : 1)"),
+            stdin="a😀",
+            options=java.TraceOptions(breakpoints=(8,)),
+        )
+        self.assertEqual(filtered.status, "completed", filtered.diagnostics)
+        assert filtered.capture
+        (before,) = filtered.capture.steps
+        self.assertEqual(before.input, ("exact", 0, "utf16"))
+        self.assertEqual(filtered.capture.final_input, ("exact", 3, "utf16"))
+
+        # Cancel while processing the second return. The first exact
+        # position is still valid for its step but stale for the whole run.
+        with mock.patch.object(
+            _frames.Frames,
+            "line_position",
+            side_effect=[4, _model.StopError("cancelled")],
+        ):
+            cancelled = java.trace(
+                source,
+                stdin=jobs[1].stdin,
+                options=java.TraceOptions(breakpoints=(10,)),
+            )
+        self.assertEqual(cancelled.status, "cancelled")
+        assert cancelled.capture
+        (retained,) = cancelled.capture.steps
+        self.assertEqual(retained.input, ("exact", 4, "utf16"))
+        self.assertEqual(
+            cancelled.capture.final_input, ("upper_bound", 9, "byte")
+        )
+
+    def test_line_input_fallback(self) -> None:
+        """Rejects a relative buffer index and a read after skipping bytes."""
+        source = """import java.io.*;
+import java.nio.charset.StandardCharsets;
+public class Mixed {
+    public static void main(String[] args) throws Exception {
+        int size = Integer.parseInt(args[0]);
+        var reader = new BufferedReader(
+            new InputStreamReader(System.in, StandardCharsets.UTF_8), size);
+        if (size > 2) System.in.skip(6);
+        System.out.print(reader.readLine());
+    }
+}
+"""
+        for size, expected_text in (("2", "a😀"), ("32", "B")):
+            result = java.trace(source, stdin="a😀\nB\nC", args=(size,))
+            self.assertEqual(result.status, "completed", result.diagnostics)
+            assert result.capture
+            self.assertEqual("".join(result.capture.stdout[0]), expected_text)
+            self.assertEqual(
+                result.capture.final_input, ("upper_bound", 9, "byte")
+            )
+
     def test_input_bound(self) -> None:
         """Keeps buffered byte bounds separate from logical reads."""
         source = """public class Fetch {

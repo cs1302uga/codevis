@@ -203,16 +203,19 @@ class Connection:
             pass
         return reply
 
-    def watch(self, kind: int, modifier: bytes = b"") -> None:
+    def watch(self, kind: int, modifier: bytes = b"") -> int:
         """Requests an event with all threads suspended for observation.
 
         Args:
             kind: JDWP event kind.
             modifier: Optional single filter with its tag.
+
+        Returns:
+            Request ID for clearing the watch.
         """
-        self.command(
+        return self.command(
             15, 1, bytes([kind, 2]) + integer(int(bool(modifier))) + modifier
-        )
+        ).num(4)
 
     def location(self, reader: _source.Reader) -> tuple[int, int, int]:
         """Reads a JDWP location, dropping the reference type tag.

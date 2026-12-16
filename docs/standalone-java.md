@@ -157,14 +157,14 @@ save containing a set or map requires the existing
 [`java.collections` feature](native-traces.md#java-collections).
 
 Other library object bodies remain unavailable. Generic type labels,
-other logical collection views, exact reader positions and standalone
-JSON writers remain under development. Use the [core adapter](java-results.md)
-separately for native trace conversion.
+other logical collection views and standalone JSON writers remain
+under development. Use the [core adapter](java-results.md) separately
+for native trace conversion.
 
 ## Standard input
 
 The tracer supplies UTF-8 bytes to each guest. For sequential reads,
-each step records the input file position as a byte upper bound.
+the input file position gives a byte upper bound.
 For example, reading just `a` from `a😀` can fetch all five bytes.
 The cursor `("upper_bound", 5, "byte")` leaves open how many of those
 bytes the program used. The tracer samples `final_input` separately
@@ -174,6 +174,26 @@ An unavailable measurement gives `("unknown", None, None)`. If a sampled
 position moves backward or exceeds the input size, it and later positions
 are unknown. Programs that reposition the input file are outside this
 sequential model. A seek between observations can go undetected.
+
+### Complete lines
+
+For a single `BufferedReader` over a UTF-8 `InputStreamReader` on the
+original `System.in`, the tracer can also observe a logical position.
+With `a😀\nB\nC` as input, the position is initially zero. The first
+`readLine()` consumes four UTF-16 units including the LF. The second
+brings the position to six. The unread `C` stays outside that prefix,
+even if the JVM has already fetched it. The cursor after the second
+read is `("exact", 6, "utf16")`. Reading another stream leaves it alone.
+
+This view uses the reader layouts on Temurin 21 and 25. It covers
+nonempty input with LF separators or an unterminated last line. The
+tracer checks the reader chain and requires the entire input to fit
+in the observed character buffer before using its index as an absolute
+position. If the buffer holds only part of the input, the reader mixes
+line reads with `read`, `skip` or `reset`, or the layout is unfamiliar,
+the tracer uses stream evidence. An interrupted trace also uses it for
+`final_input` because a pending return event could change the position.
+Earlier steps keep their own measurements.
 
 ## Jobs and resources
 
