@@ -11,7 +11,9 @@ class AmbiguousFormatError(ValueError):
 
 
 def loads(
-    data: bytes | str, *, format: Literal["codevis", "modern"] | None = None
+    data: bytes | str,
+    *,
+    format: Literal["codevis", "modern"] | None = None,  # noqa: A002 - public keyword
 ) -> snapshots.Trace:
     """Reads one trace in memory without running any guest code.
 
@@ -74,7 +76,7 @@ def loads(
 def load(
     path: str | pathlib.Path,
     *,
-    format: Literal["codevis", "modern"] | None = None,
+    format: Literal["codevis", "modern"] | None = None,  # noqa: A002 - public keyword
 ) -> snapshots.Trace:
     """Reads a saved trace and closes the file without starting Java.
 

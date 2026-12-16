@@ -101,6 +101,49 @@ job pending until separate GitHub release authorization. PyPI publication
 also requires separate authorization. Report failures, skipped work and
 unverified behavior.
 
+## Python variable naming rules
+
+Apply these rules when writing, editing or reviewing Python. Follow the
+[Python style guide](.agents/rules/python.md) for the rest of the code.
+Preserve names required by an existing public API or external format.
+For example, read the JSON key `elapsedMillis` into `elapsed_ms`.
+
+### Formatting and casing
+
+- Use `snake_case` for variables and functions. Never use `camelCase`.
+- Use `UPPER_SNAKE_CASE` for module constants such as `MAX_RETRIES`.
+- Prefix internal module names and private class or instance attributes
+  with one underscore, as in `_cache`, `_retry_count` and `_DEFAULT_TIMEOUT_MS`.
+- Append one underscore to avoid a Python keyword, as in `class_` or `from_`.
+
+### Safety and readability
+
+- Never shadow built-ins such as `list`, `dict`, `str`, `int`, `id`, `type`
+  or `input`. Choose a specific name such as `user_id` or use a trailing
+  underscore. Avoid bare `file`. Use `file_path` or `source_stream`.
+- Use `_` for unused loop counters and discarded unpacked values, as in
+  `for _ in range(5)` and `first, _, last = parts`.
+- Never use the single letters `l`, `O` or `I`. Other single-letter names
+  are allowed only in comprehensions, lambdas or loops spanning at most
+  three lines.
+- Reject vague fillers such as `data`, `info`, `val`, `value`, `item`,
+  `temp`, `tmp`, `res` and `obj` during review. Use specific names such as
+  `source_bytes` or `trace_result`. Spell out words such as `current_date`
+  instead of using cryptic abbreviations such as `cur_dt`.
+
+### Meaning and units
+
+- Start boolean names with `is_`, `has_`, `can_` or `should_`. Prefer
+  positive names such as `is_ready` over `is_not_ready`.
+- Use plural nouns for lists, sets and tuples, such as `active_users`
+  and `error_messages`. Omit container suffixes such as `_list` and `_arr`.
+- Show the key and the mapped result in dictionary names such as
+  `user_by_id` and `scores_by_player`.
+- Give raw measurements a unit suffix, as in `timeout_seconds`,
+  `max_size_bytes` and `distance_pixels`.
+- Use type annotations instead of Hungarian notation. Write
+  `names: list[str]` instead of `str_names`.
+
 ## Workflow and routing
 
 1. Read [Git rules](.agents/rules/git.md) before branch, commit or PR work.

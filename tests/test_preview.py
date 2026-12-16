@@ -232,9 +232,13 @@ class PreviewTest(unittest.TestCase):
     def test_text_file_and_job(self) -> None:
         """Never reads a filename as source and freezes caller-owned lists."""
         codevis.trace("Main.java")
-        self.assertEqual(self.launch.call_args.kwargs["input"], b"Main.java")
+        self.assertEqual(
+            self.launch.call_args.kwargs["source_bytes"], b"Main.java"
+        )
         codevis.trace_file("Main.java")
-        self.assertIn(_MAIN.encode(), self.launch.call_args.kwargs["input"])
+        self.assertIn(
+            _MAIN.encode(), self.launch.call_args.kwargs["source_bytes"]
+        )
         self.assertFalse(
             any(
                 s.startswith("--source-path")
@@ -309,7 +313,7 @@ class PreviewTest(unittest.TestCase):
             f"--source-path={self.root}", self.launch.call_args.args[0]
         )
         self.assertTrue(
-            self.launch.call_args.kwargs["input"].startswith(
+            self.launch.call_args.kwargs["source_bytes"].startswith(
                 b"// --- p/Main.java"
             )
         )
@@ -551,8 +555,8 @@ class PreviewTest(unittest.TestCase):
             first.args[0][3:],
             ["list-breakpoints", "--json", f"--source-path={self.root}"],
         )
-        self.assertNotIn(b"secret", first.kwargs["input"])
-        self.assertIn(b"// --- Helper.java ---", first.kwargs["input"])
+        self.assertNotIn(b"secret", first.kwargs["source_bytes"])
+        self.assertIn(b"// --- Helper.java ---", first.kwargs["source_bytes"])
         status, data, err = self._cli(
             "Main.java", "Helper.java", "--json", command="breakpoints"
         )
@@ -580,12 +584,16 @@ class PreviewTest(unittest.TestCase):
             codevis.breakpoints("Main.java").locations,
             (codevis.Breakpoint(None, 1),),
         )
-        self.assertEqual(self.launch.call_args.kwargs["input"], b"Main.java")
+        self.assertEqual(
+            self.launch.call_args.kwargs["source_bytes"], b"Main.java"
+        )
         result = codevis.breakpoints_file("Main.java")
         self.assertEqual(
             result.locations, (codevis.Breakpoint("Main.java", 1),)
         )
-        self.assertEqual(self.launch.call_args.kwargs["input"], _MAIN.encode())
+        self.assertEqual(
+            self.launch.call_args.kwargs["source_bytes"], _MAIN.encode()
+        )
         self.assertEqual(self.launch.call_args.args[0][-1], "--json")
         self.assertEqual(
             self._cli("Main.java", "--source-root", ".", command="breakpoints")[
@@ -737,7 +745,9 @@ class PreviewTest(unittest.TestCase):
         renderer.render.side_effect = OSError("font unavailable")
         result = codevis.visualize(job, tracer=tracer, renderer=renderer)
         tracer.assert_called_once_with(job)
-        self.assertEqual(self.launch.call_args.kwargs["input"], b"Main.java")
+        self.assertEqual(
+            self.launch.call_args.kwargs["source_bytes"], b"Main.java"
+        )
         renderer.render.assert_called_once()
         assert result.trace and result.render_result
         self.assertIs(renderer.render.call_args.args[0], result.trace)
