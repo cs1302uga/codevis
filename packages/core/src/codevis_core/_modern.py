@@ -240,26 +240,26 @@ def _frame(frame: _Record, heap: _Record, location: _Record) -> snapshots.Frame:
     )
 
 
-def _breakpoint(key: str) -> tuple[str, int]:
-    """Orders numeric and file-qualified breakpoint keys.
+def _step_numbers(steps: list[_Record]) -> list[int]:
+    """Validates supplied numbers without treating a null as an absent field.
 
     Args:
-        key: Line number or file and line separated by a colon.
+        steps: A chronological array or the hits in one breakpoint group.
 
     Returns:
-        File name and numeric line.
+        Explicit step numbers in the order supplied.
 
     Raises:
-        ValueError: The key has no valid one-based line.
+        ValueError: A supplied number is not a positive integer.
     """
-    file, _, line = key.rpartition(":")
-    if not line.isdecimal() or int(line) < 1:
-        raise ValueError("Invalid breakpoint line")
-    return file, int(line)
+    numbers = [s["step"] for s in steps if "step" in s]
+    if any(type(n) is not int or n < 1 for n in numbers):
+        raise ValueError("Invalid modern step number")
+    return numbers
 
 
 def _ordered(doc: _Record) -> list[_Record]:
-    """Orders breakpoint groups by explicit step numbers when present.
+    """Combines breakpoint groups only when they record a shared order.
 
     Args:
         doc: A single modern document.
@@ -268,25 +268,44 @@ def _ordered(doc: _Record) -> list[_Record]:
         The step array or the flattened breakpoint groups.
 
     Raises:
-        ValueError: Step numbers are inconsistent or repeat.
+        ValueError: A key or step number is invalid, or order is missing.
     """
-    grouped = doc.get("steps") is None
-    if grouped:
-        groups = _json.record(doc["breakpoints"])
-        steps = []
-        for key in sorted(groups, key=_breakpoint):
-            group = groups[key]
-            for item in group if isinstance(group, list) else [group]:
-                steps.append(_json.record(item))
-    else:
+    if doc.get("steps") is not None:
         steps = [_json.record(item) for item in _json.array(doc["steps"])]
-    if any("step" in step for step in steps):
-        if any(type(s.get("step")) is not int or s["step"] < 1 for s in steps):
+        numbers = _step_numbers(steps)
+        if numbers and len(numbers) != len(steps):
             raise ValueError("Invalid modern step number")
-        if grouped:
-            steps.sort(key=lambda s: s["step"])
-        if any(a["step"] >= b["step"] for a, b in itertools.pairwise(steps)):
+        if any(a >= b for a, b in itertools.pairwise(numbers)):
             raise ValueError("Modern step numbers must increase")
+        return steps
+
+    steps = []
+    nonempty = 0
+    seen: set[int] = set()
+    for key, group in _json.record(doc["breakpoints"]).items():
+        line = key.rpartition(":")[2]
+        if not line.isdecimal() or int(line) < 1:
+            raise ValueError("Invalid breakpoint line")
+        items = group if isinstance(group, list) else [group]
+        if not items:
+            continue
+        nonempty += 1
+        hits = [_json.record(item) for item in items]
+        numbers = _step_numbers(hits)
+        if len(set(numbers)) != len(numbers):
+            raise ValueError("Modern step numbers must increase")
+        seen.update(numbers)
+        steps.extend(hits)
+
+    if nonempty > 1 and len(seen) != len(steps):
+        raise ValueError(
+            "Cannot combine these breakpoint groups into one trace. "
+            "The file does not record execution order across groups."
+        )
+    if seen:
+        if len(seen) != len(steps):
+            raise ValueError("Invalid modern step number")
+        steps.sort(key=lambda s: s["step"])
     return steps
 
 
@@ -355,10 +374,33 @@ def read(doc: _Record) -> snapshots.Trace:
     for field in ("entryFile", "mainClass"):
         if doc.get(field) is not None:
             provenance[field] = doc[field]
-    return snapshots.Trace(
-        "java",
-        tuple(steps),
-        stdout=capture.OutputStream(tuple(output["stdout"])),
-        stderr=capture.OutputStream(tuple(output["stderr"])),
-        provenance=provenance,
-    )
+    stdout = capture.OutputStream(tuple(output["stdout"]))
+    stderr = capture.OutputStream(tuple(output["stderr"]))
+    try:
+        return snapshots.Trace(
+            "java", tuple(steps), stdout, stderr, provenance=provenance
+        )
+    except ValueError as error:
+        initializers: dict[str, int] = {}
+        for position, observation in enumerate(steps, 1):
+            frames = observation.threads[0].frames
+            if not frames:
+                continue
+            root = frames[0]
+            if root.method == "<clinit>":
+                initializers.setdefault(root.id, position)
+            elif root.method == "main" and root.id in initializers:
+                # An earlier conflict takes precedence, even for the same ID.
+                snapshots.Trace(
+                    "java",
+                    tuple(steps[: position - 1]),
+                    stdout,
+                    stderr,
+                    provenance=provenance,
+                )
+                raise ValueError(
+                    f"At step {position}, main reuses call ID {root.id!r} "
+                    f"from <clinit> at step {initializers[root.id]}. "
+                    "Each invocation needs a distinct ID."
+                ) from error
+        raise

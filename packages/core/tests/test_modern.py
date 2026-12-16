@@ -2,6 +2,7 @@
 
 import json
 import pathlib
+import tempfile
 import unittest
 from collections.abc import Mapping
 
@@ -43,6 +44,29 @@ def _step(*variables: dict, line: int = 1) -> dict:
 
 class ModernTest(unittest.TestCase):
     """Reads existing modern data with the isolated core distribution."""
+
+    def _assert_refusal(self, doc: dict, message: str) -> None:
+        """Checks both loading APIs and selectors without changing the input.
+
+        Args:
+            doc: Ordinary modern document that must fail validation.
+            message: Expected diagnostic pattern.
+        """
+        data = json.dumps(doc).encode()
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "input.json"
+            path.write_bytes(data)
+            for fmt in (None, "modern"):
+                with (
+                    self.subTest(format=fmt, api="loads"),
+                    self.assertRaisesRegex(ValueError, message),
+                ):
+                    core.loads(data, format=fmt)
+                with self.subTest(format=fmt, api="load"):
+                    with self.assertRaisesRegex(ValueError, message):
+                        core.load(path, format=fmt)
+                    self.assertEqual(path.read_bytes(), data)
+            self.assertEqual(list(path.parent.iterdir()), [path])
 
     def test_person(self) -> None:
         """Follows constructor state, aliasing and the last printed line."""
@@ -210,7 +234,7 @@ class ModernTest(unittest.TestCase):
         """Orders by step first and keeps cumulative output once."""
         a, b = _step(line=10), _step(line=2)
         a.update(step=1, stdout="A", stdinOffset=3)
-        b.update(step=2, stdout="AB", stderr="Exception in thread main")
+        b.update(step=9, stdout="AB", stderr="Exception in thread main")
         doc = {"format": "modern", "breakpoints": {"2": [b], "10": a}}
         trace = core.loads(json.dumps(doc))
         self.assertEqual(trace.snapshot(1).threads[0].frames[0].line, 10)
@@ -222,9 +246,92 @@ class ModernTest(unittest.TestCase):
         self.assertEqual(trace.output("stderr", 1), "")
         self.assertEqual(trace.output("stderr"), "Exception in thread main")
         self.assertEqual(trace.guest_outcome.kind, "unknown")
-        groups = {"10": _step(line=10), "2": [_step(line=2)]}
-        trace = core.loads(json.dumps({"breakpoints": groups}))
-        self.assertEqual(trace.snapshot(1).threads[0].frames[0].line, 2)
+
+    def test_one_nonempty_group(self) -> None:
+        """Keeps same-line hits in recorded order beside empty groups."""
+        first = _step(line=7) | {"stdout": "A"}
+        last = _step(line=7) | {"stdout": "AB"}
+        for hits in ([first, last], [last | {"step": 8}, first | {"step": 3}]):
+            groups = {"5": [], "A.java:7": hits}
+            trace = core.loads(json.dumps({"breakpoints": groups}))
+            self.assertEqual(trace.output("stdout", 1), "A")
+            self.assertEqual(trace.output("stdout", 2), "AB")
+        empty = core.loads('{"breakpoints":{"5":[],"7":[]}}')
+        self.assertEqual(empty.steps, ())
+
+    def test_missing_group_order(self) -> None:
+        """Requires shared order before comparing streams or call lifetimes."""
+        a = _step(line=5)
+        a["stdout"] = "AB"
+        a["callStack"][0]["methodName"] = "<clinit>"
+        b = _step(line=7) | {"stdout": "A"}
+        for first, last in (
+            (a, b),
+            (a | {"step": 1}, b),
+            (a | {"step": 1}, b | {"step": 1}),
+        ):
+            groups = {"5": [first], "B.java:7": last}
+            for order in (groups, dict(reversed(groups.items()))):
+                with self.subTest(groups=order):
+                    self._assert_refusal(
+                        {"breakpoints": order},
+                        "does not record execution order across groups",
+                    )
+
+    def test_invalid_group_data(self) -> None:
+        """Distinguishes invalid data and local repeats from missing order."""
+        hit = _step() | {"step": 1}
+        for number in (None, False, True, 0, -1, 1.5, "1"):
+            groups = {"1": _step() | {"step": number}, "2": _step()}
+            with (
+                self.subTest(number=number),
+                self.assertRaisesRegex(
+                    ValueError, "Invalid modern step number"
+                ),
+            ):
+                core.loads(json.dumps({"breakpoints": groups}))
+        for groups, message in (
+            ({"1": [hit, hit], "2": hit}, "must increase"),
+            ({"1": [hit, hit], "2": _step()}, "must increase"),
+            ({"bad": [], "1": hit}, "Invalid breakpoint line"),
+            ({"1": hit, "2": None}, "Expected a JSON object"),
+        ):
+            with (
+                self.subTest(groups=groups),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                core.loads(json.dumps({"breakpoints": groups}))
+
+    def test_initializer_conflict(self) -> None:
+        """Names the root calls and their positions despite gaps and nesting."""
+        init = {"methodName": "<clinit>", "callId": 7}
+        inner = {"methodName": "main", "callId": 0}
+        outer = {"methodName": "main", "callId": "7"}
+        steps = [
+            {"step": 2, "callStack": []},
+            {"step": 11, "callStack": [init]},
+            {"step": 19, "callStack": [init, inner]},
+            {"step": 31, "callStack": [outer]},
+        ]
+        self._assert_refusal(
+            {"steps": steps},
+            "At step 4, main reuses call ID '7' from <clinit> at step 2",
+        )
+
+    def test_other_conflicts(self) -> None:
+        """Preserves the first conflict and any prior decoding error."""
+        init = _step()
+        init["callStack"][0]["methodName"] = "<clinit>"
+        worker = _step()
+        worker["callStack"][0]["methodName"] = "run"
+        for steps in (
+            [init, worker, _step()],
+            [init, {"callStack": []}, init, _step()],
+        ):
+            with self.assertRaisesRegex(ValueError, "Reused invocation ID '0'"):
+                core.loads(json.dumps({"steps": steps}))
+        with self.assertRaises(native.UnsupportedTraceError):
+            core.loads(json.dumps({"steps": [init, _step(), {"threads": []}]}))
 
     def test_receiver_and_location(self) -> None:
         """Checks the top call's location and repeated receiver."""
