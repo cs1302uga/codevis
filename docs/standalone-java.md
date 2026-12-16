@@ -260,11 +260,21 @@ failure.
 
 Select a JDK with `SessionOptions(jdk_home=path)`, `JAVA_HOME` or the
 launcher on `PATH`, in that order. Pass the options when creating a
-session. Set `max_jvms` there to bound concurrent processes.
-Job settings override session defaults. For example,
-`TraceOptions(max_snapshots=3)` stops before the fourth commit.
-Omit a budget to inherit it, or supply `None` to disable that budget.
-Python rejects zero. The tracing deadline defaults to 30 seconds and
+session. Set `max_jvms` there to bound concurrent JVMs. The four settings
+`jdk_home`, `max_jvms`, `worker_heap_mib` and `worker_max_requests` belong
+to the session. Supplying any of them to `TraceOptions` raises `TypeError`,
+even if the value matches the session. If this happens while generating
+the last job for `trace_all`, no job in that batch starts. The session
+can still accept a corrected batch.
+
+Each job inherits omitted budgets independently. For example, with
+`SessionOptions(max_snapshots=1)`, a job using
+`TraceOptions(max_snapshots=None)` disables the snapshot cap and keeps
+the other limits. The next job inherits the one-snapshot cap again.
+With the session cap disabled, `TraceOptions(max_snapshots=3)` restores
+a finite cap and stops before the fourth commit. Python rejects zero.
+
+The tracing deadline defaults to 30 seconds and
 excludes compilation. It starts when `javac` succeeds and includes mapping
 compiled classes to submitted sources. Expiry during that analysis reports
 `source_analysis_timeout` in phase `trace` without launching the guest.

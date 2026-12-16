@@ -2199,6 +2199,124 @@ public class Gap {
             if x.capture:
                 self.assertEqual("".join(x.capture.stdout[0]), "same")
 
+    def test_batch_session_settings(self) -> None:
+        """Rejects a session setting on the last job before dispatching any."""
+        setting_by_name = {
+            "jdk_home": java._jdk(None).parent,
+            "max_jvms": 1,
+            "worker_heap_mib": 512,
+            "worker_max_requests": 100,
+        }
+        with java.Session(java.SessionOptions(**setting_by_name)) as session:
+            for name, setting in setting_by_name.items():
+                # Construct the invalid options inside trace_all.
+                jobs = (
+                    java.Job.from_text(
+                        _SOURCE, options=java.TraceOptions(**overrides)
+                    )
+                    for overrides in ({}, {name: setting})
+                )
+                with (
+                    self.subTest(name=name),
+                    mock.patch.object(
+                        concurrent.futures.ThreadPoolExecutor,
+                        "submit",
+                        side_effect=AssertionError(
+                            "Dispatched before validation"
+                        ),
+                    ) as submit,
+                    mock.patch(
+                        "subprocess.Popen",
+                        side_effect=AssertionError(
+                            "Launched before validation"
+                        ),
+                    ) as launch,
+                ):
+                    with self.assertRaisesRegex(TypeError, name):
+                        session.trace_all(jobs)
+                    submit.assert_not_called()
+                    launch.assert_not_called()
+            (accepted,) = session.trace_all([java.Job.from_text(_SOURCE)])
+            self.assertEqual(accepted.status, "completed", accepted.diagnostics)
+            assert accepted.capture
+            self.assertEqual("".join(accepted.capture.stdout[0]), "22")
+
+    def test_batch_limit_inheritance(self) -> None:
+        """Reuses jobs in reverse order under finite and disabled defaults."""
+        source = """public class Limits {
+    public static void main(String[] args) {
+        String label = args[0];
+        System.out.print(label);
+    }
+}
+"""
+        overrides_by_label = {
+            "disable": {"max_snapshots": None},
+            "inherit": {},
+            "restore": {"max_snapshots": 1},
+            "defaults": {"max_snapshots": 1_000, "timeout_ms": 30_000},
+            "output": {"max_snapshots": None, "max_output_bytes": 1},
+        }
+        jobs = tuple(
+            java.Job.from_text(
+                source,
+                args=(label,),
+                options=java.TraceOptions(breakpoints=(3, 4), **overrides),
+            )
+            for label, overrides in overrides_by_label.items()
+        )
+        for batch, snapshot_limit, timeout_ms in (
+            (jobs, 1, 10_000),
+            (jobs[::-1], None, 20_000),
+        ):
+            defaults = java.SessionOptions(
+                max_jvms=1, max_snapshots=snapshot_limit, timeout_ms=timeout_ms
+            )
+            with java.Session(defaults) as session:
+                results = session.trace_all(batch)
+            self.assertEqual(
+                defaults.values,
+                {
+                    "max_jvms": 1,
+                    "max_snapshots": snapshot_limit,
+                    "timeout_ms": timeout_ms,
+                },
+            )
+            for job, result in zip(batch, results, strict=True):
+                (label,) = job.args
+                overrides = overrides_by_label[label]
+                with self.subTest(label=label, snapshot_limit=snapshot_limit):
+                    self.assertEqual(result.context.args, job.args)
+                    limit_by_name = {
+                        "max_snapshots": snapshot_limit,
+                        "timeout_ms": timeout_ms,
+                        "max_output_bytes": 1_048_576,
+                    } | overrides
+                    for name, limit in limit_by_name.items():
+                        self.assertEqual(result.context.limits[name], limit)
+                    capture = result.capture
+                    assert capture is not None, result.diagnostics
+                    if limit_by_name["max_snapshots"] == 1:
+                        reason, lines, output = "snapshot_limit", [3], ""
+                    elif label == "output":
+                        reason, lines, output = "output_limit", [3, 4], "o"
+                    else:
+                        reason, lines, output = None, [3, 4], label
+                    self.assertEqual(result.reason, reason)
+                    self.assertEqual(
+                        result.status, "stopped" if reason else "completed"
+                    )
+                    self.assertEqual(
+                        [step.threads[0][1][-1][4] for step in capture.steps],
+                        lines,
+                    )
+                    self.assertEqual("".join(capture.stdout[0]), output)
+                    self.assertEqual(capture.stdout[1], label == "output")
+                    assert job.options is not None
+                    self.assertEqual(
+                        job.options.values, {"breakpoints": (3, 4)} | overrides
+                    )
+
     def test_execution_defaults(self) -> None:
         """Checks independent and combined overrides on submitted jobs."""
         defaults = {
