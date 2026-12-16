@@ -62,6 +62,19 @@ exactly 8 and 16 hexadecimal digits respectively, preserving signed zero
 and NaN payloads. Python names refer to integer objects by ID. Java null
 and Python None each have their own tagged record.
 
+## Java threads
+
+A [multithread recording](java-results.md#java-thread-context) declares
+`java.multithread` in `required_features` and sets `capture.multithread`
+to `true`. Keep both even when there are no steps, just one visible
+thread or no known snapshot causes. Older readers reject these files.
+
+Every step records `triggering_thread_id`, which selects one entry in
+its ordered `threads` array. Each entry carries its observed `name` and
+`state` alongside `id` and `frames`. Empty stacks and duplicate names
+are valid. Without this feature, omit the mode, trigger, names and
+states. The reader never infers them from stack order or size.
+
 ## Java snapshot causes
 
 If any Java step has a known [cause](java-results.md#snapshot-causes),

@@ -64,6 +64,8 @@ after reload.
 A `Capture` has the following attributes.
 
 - `steps` holds committed observations in order.
+- `multithread` records whether the producer captured Java thread context,
+  even with no steps. Older producers can omit it. Core defaults to false.
 - `stdout` and `stderr` each pair a tuple of text chunks with a truncation
   flag. Keep any output recorded after the last step.
 - `final_input` describes consumption at capture end, independently of
@@ -95,6 +97,32 @@ modern JSON and Python Tutor output. Use the same identity for a call
 across those representations. Zero is valid and separate jobs may reuse
 numbers. This compatibility exception leaves existing imports unchanged.
 Core rejects a reused invocation ID within a job.
+
+### Java thread context
+
+With `multithread=True`, every step supplies a `triggering_thread_id`
+from its ordered `threads` and a `thread_details` mapping. Give exactly
+one `(name, state)` pair for each thread ID. For example, two threads
+can both have empty stacks and identical names when the second ends.
+
+```python
+threads = (("7", ()), ("9", ()))
+triggering_thread_id = "9"
+thread_details = {"7": ("worker", "WAITING"), "9": ("worker", "TERMINATED")}
+cause = ("thread_death",)
+```
+
+Read `name` and `state` from each adapted thread. Names can change or
+be empty. States are `NEW`, `RUNNABLE`, `SLEEPING`, `BLOCKED`, `WAITING`,
+`TERMINATED` and `UNKNOWN`. A missing state cannot stand for `UNKNOWN`.
+At a thread death the trigger has state `TERMINATED` and no frames.
+Later steps omit that thread. A normal return identifies the top call
+of the triggering thread.
+
+If a thread also appears in the heap, use the same ID in both places.
+A thread stack alone does not require a heap entry. Invocation IDs
+remain independent. Outside this mode, omit both extra step attributes
+or set them to `None`. See the [native encoding](native-traces.md#java-threads).
 
 ### Snapshot causes
 
