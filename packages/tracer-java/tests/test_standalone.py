@@ -10,7 +10,13 @@ from pathlib import Path
 from unittest import mock
 
 import codevis_tracer_java as java
-from codevis_tracer_java import Job, Session, SessionOptions, TraceOptions
+from codevis_tracer_java import (
+    Job,
+    Session,
+    SessionOptions,
+    TraceOptions,
+    _source,
+)
 
 _SOURCE = """public class Demo {
     static int twice(int value) {
@@ -289,6 +295,56 @@ class Live(unittest.TestCase):
                     )
                     self.assertEqual(steps[-1].cause, expected)
 
+    def test_analysis_deadline(self) -> None:
+        """A deadline during source mapping leaves no guest or recording."""
+        source = (
+            "// --- Demo.java ---\n"
+            + _SOURCE
+            + "// --- Extra.java ---\nclass Extra {}"
+        )
+        job = Job.from_text(source, options=TraceOptions(timeout_ms=1000))
+        read = _source.read_class
+        with (
+            Session() as session,
+            mock.patch.object(java, "time") as clock,
+            mock.patch("subprocess.Popen", wraps=subprocess.Popen) as launch,
+        ):
+            clock.monotonic.return_value = 0.0
+
+            def expire(path: Path, root: Path) -> _source.ClassFile:
+                """Advances to the deadline while mapping the first class.
+
+                Args:
+                    path: Actual class file.
+                    root: Compilation directory.
+
+                Returns:
+                    The unmodified class metadata.
+                """
+                result = read(path, root)
+                clock.monotonic.return_value += 1
+                return result
+
+            with mock.patch.object(_source, "read_class", side_effect=expire):
+                single = session.trace(job)
+                (batch,) = session.trace_all([job])
+            self.assertEqual(
+                [Path(c.args[0][0]).stem for c in launch.call_args_list],
+                ["javac", "javac"],
+            )
+        for result in (single, batch):
+            self.assertEqual(
+                (result.status, result.phase, result.reason),
+                ("stopped", "trace", "source_analysis_timeout"),
+            )
+            self.assertIsNone(result.capture)
+            self.assertIsNone(result.guest_outcome)
+            self.assertIsNone(result.guest_exit_code)
+            self.assertIn("2 compilation units", " ".join(result.diagnostics))
+            self.assertEqual(result.context.counters["elapsedMillis"], 1000)
+            self.assertEqual(result.context.counters["droppedSnapshots"], 0)
+            self.assertIsNone(result.context.counters["stdoutBytes"])
+
     def test_limits(self) -> None:
         """Retains a prefix, an empty recording or no recording by phase."""
         with Session() as s:
@@ -309,6 +365,10 @@ class Live(unittest.TestCase):
         assert partial.capture and empty.capture and truncated.capture
         self.assertEqual(len(partial.capture.steps), 5)
         self.assertEqual(partial.context.counters["droppedSnapshots"], 0)
+        self.assertEqual(
+            (empty.status, empty.phase, empty.reason),
+            ("stopped", "trace", "snapshot_byte_limit"),
+        )
         self.assertEqual(empty.capture.steps, ())
         self.assertEqual(empty.context.counters["droppedSnapshots"], 1)
         self.assertIsNone(absent.capture)

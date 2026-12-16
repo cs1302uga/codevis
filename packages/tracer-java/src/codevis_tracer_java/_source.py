@@ -3,6 +3,7 @@
 import os
 import posixpath
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -323,22 +324,26 @@ class Program:
         )
 
 
-def program(sub: Submission, root: Path) -> Program:
+def program(
+    sub: Submission, root: Path, checkpoint: Callable[[], None]
+) -> Program:
     """Selects an entry point in the first eligible submitted file.
 
     Args:
         sub: Ordered source inputs.
         root: Fresh class output directory.
+        checkpoint: Checks for cancellation or an expired tracing deadline.
 
     Returns:
         Compiled program and selected signature.
 
     Raises:
-        StopError: Missing or ambiguous entry point.
+        StopError: Missing or ambiguous entry point, cancellation or timeout.
     """
     classes = {}
     for path in sorted(root.rglob("*.class")):
         c = read_class(path, root)
+        checkpoint()
         if c.file in sub.sources:
             classes[c.name] = c
     for file in sub.sources:

@@ -12,7 +12,7 @@ from typing import IO
 
 from ._debug import Recording
 from ._model import UNKNOWN, Capture, Context, Result, StopError, Stream
-from ._source import Program, Submission, classpath, program
+from ._source import Program, Submission, classpath
 from ._wire import Connection, ProtocolError
 
 
@@ -29,7 +29,7 @@ def _finish(proc: subprocess.Popen) -> None:
 
 def compile_java(
     sub: Submission, work: Path, java: Path, closed: threading.Event
-) -> Program:
+) -> Path:
     """Runs javac with private output and disabled annotation processing.
 
     Args:
@@ -39,7 +39,7 @@ def compile_java(
         closed: Session cancellation flag.
 
     Returns:
-        Loaded class metadata.
+        Directory containing javac output.
 
     Raises:
         StopError: Compilation failed, was cancelled or exhausted the heap.
@@ -111,7 +111,7 @@ def compile_java(
             "compile_error",
             message.strip() or f"javac exited with status {p.returncode}",
         )
-    return program(sub, output)
+    return output
 
 
 class _Output:
