@@ -134,3 +134,10 @@ assert native.loads(native.dumps(trace)) == trace
 Use `native.save(trace, path)` to create a new file. See the
 [native format guide](docs/native-traces.md) for compatibility, exact
 numeric values and the safeguards for editing unfamiliar extensions.
+
+## License
+
+Codevis is available under the [MIT License](LICENSE). See the
+[font license](packages/renderer-memory-map/src/codevis_renderer_memory_map/assets/LICENSE-OFL.txt)
+and [historical notices](docs/migration/README.md#licenses-and-attribution)
+for the bundled fonts and archived material.

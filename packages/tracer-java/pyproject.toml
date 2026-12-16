@@ -2,6 +2,14 @@
 name = "codevis-tracer-java"
 version = "0.0.0"
 description = "Standalone Java tracer for Codevis"
+authors = [
+    { name = "Michael E. Cotterell", email = "mepcotterell@gmail.com" },
+]
+maintainers = [
+    { name = "Michael E. Cotterell", email = "mepcotterell@gmail.com" },
+]
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.14"
 dependencies = ["JPype1==1.8.1"]
 
