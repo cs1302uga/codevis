@@ -25,7 +25,7 @@ from ._model import (
     TraceOptions,
 )
 from ._run import Guest, compile_java
-from ._source import Submission, prepare
+from ._source import Submission, prepare, program
 
 __all__ = [
     "Capture",
@@ -126,7 +126,7 @@ def _context(job: Job, opts: dict[str, Any]) -> Context:
 
 
 def _failure(stop: StopError, context: Context) -> Result:
-    """Classifies an admission or compiler failure without a recording.
+    """Classifies a pre-guest failure without a recording.
 
     Args:
         stop: Controlled disposition and optional diagnostic.
@@ -138,6 +138,8 @@ def _failure(stop: StopError, context: Context) -> Result:
     reason = stop.args[0]
     phase = "source" if reason.startswith("source") else "compile"
     status = "stopped" if reason.endswith("_limit") else "failed"
+    if reason == "source_analysis_timeout":
+        status, phase = "stopped", "trace"
     if reason == "cancelled":
         status = "cancelled"
     return Result(
@@ -257,14 +259,38 @@ class Session:
             try:
                 with tempfile.TemporaryDirectory(prefix="codevis-") as folder:
                     work = Path(folder)
-                    compiled = compile_java(sub, work, self._java, self._closed)
+                    output = compile_java(sub, work, self._java, self._closed)
+                    start = time.monotonic()
+                    limit = None if discovery else sub.options["timeout_ms"]
+
+                    def checkpoint() -> None:
+                        """Stops mapping before a cancelled or late launch.
+
+                        Raises:
+                            StopError: Session closed or tracing budget spent.
+                        """
+                        if self._closed.is_set():
+                            raise StopError("cancelled")
+                        if limit is None:
+                            return
+                        elapsed = int((time.monotonic() - start) * 1000)
+                        if elapsed >= limit:
+                            context.counters["elapsedMillis"] = elapsed
+                            count = len(sub.files)
+                            unit = "unit" if count == 1 else "units"
+                            raise StopError(
+                                "source_analysis_timeout",
+                                f"Tracing deadline reached while analyzing "
+                                f"{count} compilation {unit}.",
+                            )
+
+                    compiled = program(sub, output, checkpoint)
                     if discovery:
                         return compiled.locations()
-                    if self._closed.is_set():
-                        return _failure(StopError("cancelled"), context)
-                    return Guest(
-                        sub, compiled, self._closed, time.monotonic()
-                    ).run(work, self._java, context)
+                    checkpoint()
+                    return Guest(sub, compiled, self._closed, start).run(
+                        work, self._java, context
+                    )
             except StopError as exc:
                 return _failure(exc, context)
             finally:

@@ -98,7 +98,11 @@ Job settings override session defaults. For example,
 `TraceOptions(max_snapshots=3)` stops before the fourth commit.
 Omit a budget to inherit it, or supply `None` to disable that budget.
 Python rejects zero. The tracing deadline defaults to 30 seconds and
-excludes compilation. Inspect `result.context.limits` for the resolved
+excludes compilation. It starts when `javac` succeeds and includes mapping
+compiled classes to submitted sources. Expiry during that analysis reports
+`source_analysis_timeout` in phase `trace` without launching the guest.
+During execution, `timeout` keeps any recording already established.
+Discovery has no tracing deadline. Inspect `result.context.limits` for the resolved
 budgets and `result.context.counters` for measured usage.
 
 ## Verification
