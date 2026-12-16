@@ -220,6 +220,8 @@ class ClassFile:
         has_generic_locals: The compiler emitted a local variable type table.
         member_by_binary_name: Enclosing class and simple name for each
             named member class, using JVM internal names.
+        lambda_methods: Synthetic lambda implementations emitted by javac.
+        expression_by_line: Unambiguous parameter names and expression text.
         modifiers: Source ranges and finality by method, name and parameter
             flag, or None when analysis was unavailable.
         is_plain: Source rules out final declarations without parsing.
@@ -231,6 +233,10 @@ class ClassFile:
     empty: set[tuple[str, str]]
     has_generic_locals: bool
     member_by_binary_name: dict[str, tuple[str, str]]
+    lambda_methods: set[tuple[str, str]]
+    expression_by_line: dict[int, tuple[list[str], str]] = dataclasses.field(
+        default_factory=dict
+    )
     modifiers: (
         dict[tuple[str, str, bool], list[tuple[int, int, bool]]] | None
     ) = None
@@ -276,6 +282,66 @@ class ClassFile:
         return candidates.pop() if len(candidates) == 1 else None
 
 
+def constant_pool(
+    reader: Reader, constant_count: int
+) -> tuple[dict[int, str], dict[int, int], set[tuple[str, str, str]]]:
+    """Reads class constants from javac or a debugger constant pool reply.
+
+    Args:
+        reader: Stream positioned at the first constant.
+        constant_count: Pool size including the unused index zero.
+
+    Returns:
+        Text by index, name indices by class and referenced lambda targets
+        as owner, method name and descriptor triples.
+
+    Raises:
+        ValueError: Truncated constant.
+        KeyError: Unknown tag or invalid index.
+    """
+    text_by_index = {}
+    name_index_by_class = {}
+    method_indices = []
+    signature_by_index = {}
+    width_bytes_by_tag = {
+        3: 4,
+        4: 4,
+        5: 8,
+        6: 8,
+        8: 2,
+        9: 4,
+        15: 3,
+        16: 2,
+        17: 4,
+        18: 4,
+        19: 2,
+        20: 2,
+    }
+    pool_index = 1
+    while pool_index < constant_count:
+        tag = reader.num(1)
+        if tag == 1:
+            encoded = reader.take(reader.num()).replace(b"\xc0\x80", b"\0")
+            text_by_index[pool_index] = encoded.decode("utf-8", "surrogatepass")
+        elif tag == 7:
+            name_index_by_class[pool_index] = reader.num()
+        elif tag in (10, 11):
+            method_indices.append((reader.num(), reader.num()))
+        elif tag == 12:
+            signature_by_index[pool_index] = reader.num(), reader.num()
+        else:
+            reader.take(width_bytes_by_tag[tag])
+        pool_index += 2 if tag in (5, 6) else 1
+    targets = set()
+    for owner_index, signature_index in method_indices:
+        name_index, descriptor_index = signature_by_index[signature_index]
+        name = text_by_index[name_index]
+        if name.startswith("lambda$"):
+            owner = text_by_index[name_index_by_class[owner_index]]
+            targets.add((owner, name, text_by_index[descriptor_index]))
+    return text_by_index, name_index_by_class, targets
+
+
 def read_class(path: pathlib.Path, root: pathlib.Path) -> ClassFile:
     """Reads locations and declaration metadata without loading a class.
 
@@ -293,37 +359,7 @@ def read_class(path: pathlib.Path, root: pathlib.Path) -> ClassFile:
     if reader.num(4) != 0xCAFEBABE:
         raise ValueError("Invalid class file")
     reader.take(4)
-    constant_count = reader.num()
-    text_by_index = {}
-    name_index_by_class = {}
-    width_bytes_by_tag = {
-        3: 4,
-        4: 4,
-        5: 8,
-        6: 8,
-        8: 2,
-        9: 4,
-        10: 4,
-        11: 4,
-        12: 4,
-        15: 3,
-        16: 2,
-        17: 4,
-        18: 4,
-        19: 2,
-        20: 2,
-    }
-    pool_index = 1
-    while pool_index < constant_count:
-        tag = reader.num(1)
-        if tag == 1:
-            encoded = reader.take(reader.num()).replace(b"\xc0\x80", b"\0")
-            text_by_index[pool_index] = encoded.decode("utf-8", "surrogatepass")
-        elif tag == 7:
-            name_index_by_class[pool_index] = reader.num()
-        else:
-            reader.take(width_bytes_by_tag[tag])
-        pool_index += 2 if tag in (5, 6) else 1
+    text_by_index, name_index_by_class, _ = constant_pool(reader, reader.num())
     reader.take(6)
     reader.take(2 * reader.num())
     for _ in range(reader.num()):
@@ -332,9 +368,12 @@ def read_class(path: pathlib.Path, root: pathlib.Path) -> ClassFile:
     lines_by_method = {}
     empty_methods = set()
     has_generic_locals = False
+    lambda_methods = set()
     for _ in range(reader.num()):
-        reader.take(2)
+        flags = reader.num()
         method = text_by_index[reader.num()], text_by_index[reader.num()]
+        if flags & 0x1000 and method[0].startswith("lambda$"):
+            lambda_methods.add(method)
         code = reader.attributes(text_by_index).get("Code")
         if code is None:
             continue
@@ -376,6 +415,7 @@ def read_class(path: pathlib.Path, root: pathlib.Path) -> ClassFile:
         empty_methods,
         has_generic_locals,
         member_by_binary_name,
+        lambda_methods,
     )
 
 

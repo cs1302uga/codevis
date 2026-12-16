@@ -150,6 +150,31 @@ class, as in `Links.kept`. An object reachable only through a static field
 still counts toward the heap limit. A limit that interrupts inspection
 discards the unfinished step and preserves earlier steps.
 
+### Lambdas and method references
+
+For a single-line expression such as `points -> points + bonus` assigned
+to an `IntUnaryOperator`, the tracer can reconstruct the interface method
+`int applyAsInt(int points) { return points + bonus; }`. The method text
+is a display aid. The name `bonus` gives no evidence of its current value.
+The [lambda record](java-results.md) leaves the fields unreported. A
+native save containing this record requires `java.lambda`.
+
+On Temurin 21 and 25 the tracer checks the generated class against its
+submitted host, the compiler's synthetic method and a unique source
+expression. Reconstruction currently requires primitive parameters
+(or none) and a primitive return type. Block bodies, ambiguous source lines
+and missing analysis leave the implementation unavailable. Aliases still
+share an object ID.
+
+For a direct method reference such as `title::length`, the tracer reads
+the receiver field from the suspended object. An unbound reference such
+as `String::length` has an empty field set. These ordinary field records
+use the runtime interface name with a `λ` suffix. They require no lambda
+feature on their own. Each reported field counts toward `max_elements`.
+If the JVM cannot provide the generated class's constant pool, the
+tracer keeps the object ID and reports its contents as unavailable.
+Guest execution can continue without this metadata.
+
 ### Linked collections and boxed primitives
 
 With the default `inspection="TRUSTED"`, the tracer records
@@ -243,8 +268,9 @@ budgets and `result.context.counters` for measured usage.
 ### Declaration workers
 
 After compilation, the session runs JavaParser Core in a separate Python
-process for files with potentially final variables or generic local
-variable signatures, including generic parameters. Each worker uses
+process for files with potentially final variables, generic local
+variable signatures (including parameters) or compiler-generated lambda
+methods. Each worker uses
 the selected JDK and a 512 MiB heap by default (`worker_heap_mib`).
 It receives only the source text needed for analysis. Each guest still
 runs in a fresh JVM.
@@ -265,6 +291,8 @@ Each analysis gets a fresh five-second allowance by default
 The tracing deadline keeps running and wins a tie. If only the worker
 times out or fails, the session discards it and the guest can still run
 with debugger types. Modifiers that need source analysis become unknown.
+Lambda method text also becomes unavailable. A resolved analysis can still
+leave an individual expression ambiguous.
 Check `result.label_quality` and `result.diagnostics` for the reason.
 
 ## Verification

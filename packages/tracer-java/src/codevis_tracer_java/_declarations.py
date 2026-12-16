@@ -1,4 +1,4 @@
-"""Read Java modifiers in an isolated session worker with a private JVM."""
+"""Read Java declarations and lambda expressions in an isolated JVM."""
 
 import hashlib
 import json
@@ -30,8 +30,8 @@ def _method_name(method: Any) -> str:
     )
 
 
-def _declarations(parser: Any, ast: Any, source: str) -> list[tuple] | None:
-    """Collects parameter and local modifiers from one complete parse.
+def _declarations(parser: Any, ast: Any, source: str) -> list | None:
+    """Collects local modifiers and expression lambdas from one complete parse.
 
     Args:
         parser: JavaParser instance in this process.
@@ -39,8 +39,7 @@ def _declarations(parser: Any, ast: Any, source: str) -> list[tuple] | None:
         source: Compiled submission text.
 
     Returns:
-        Method, binding, parameter flag, line range and finality per
-        declaration, or None for an unsupported compilation unit.
+        Modifier and expression rows, or None for an unsupported unit.
     """
     parsed = parser.parse(source)
     if not parsed.isSuccessful():
@@ -98,7 +97,32 @@ def _declarations(parser: Any, ast: Any, source: str) -> list[tuple] | None:
                     is_final,
                 )
             )
-    return declarations
+    # A method reference can also compile to a synthetic lambda helper.
+    # Never choose between functional expressions on the same source line.
+    expressions = []
+    occupied_lines = set()
+    ambiguous_lines = set()
+    for node_type in (ast.expr.LambdaExpr, ast.expr.MethodReferenceExpr):
+        for node in unit.findAll(node_type.class_):
+            first_line = node.getBegin().get().line
+            last_line = node.getEnd().get().line
+            for line in range(first_line, last_line + 1):
+                if line in occupied_lines:
+                    ambiguous_lines.add(line)
+                occupied_lines.add(line)
+            if first_line != last_line or not node.isLambdaExpr():
+                continue
+            body = node.getExpressionBody()
+            if body.isPresent():
+                names = [
+                    parameter.getNameAsString()
+                    for parameter in node.getParameters()
+                ]
+                expressions.append((first_line, names, str(body.get())))
+    return [
+        declarations,
+        [row for row in expressions if row[0] not in ambiguous_lines],
+    ]
 
 
 def _main() -> None:

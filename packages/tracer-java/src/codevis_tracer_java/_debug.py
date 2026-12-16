@@ -83,24 +83,6 @@ class Recording:
         if self._opts["timeout_ms"] is None and self.exit_due_seconds is None:
             self.exit_due_seconds = time.monotonic() + 30
 
-    def _methods(self, type_id: int) -> dict[int, tuple[str, str]]:
-        """Reads method names and signatures for one prepared type.
-
-        Args:
-            type_id: Runtime type ID.
-
-        Returns:
-            Name and descriptor pairs keyed by method ID.
-        """
-        vm = self._vm
-        reply = vm.command(2, 5, _wire.integer(type_id, vm.type_id_bytes))
-        method_by_id = {}
-        for _ in range(reply.num(4)):
-            method_id = reply.num(vm.method_id_bytes)
-            method_by_id[method_id] = _frames.text(reply), _frames.text(reply)
-            reply.take(4)
-        return method_by_id
-
     def _prepare(self, event: _wire.Event) -> None:
         """Installs the first matching instruction for each selected line.
 
@@ -117,13 +99,13 @@ class Recording:
             self._loader = loader
         if loader != self._loader or class_id in self._frames.classes:
             return
-        self._frames.prepare(class_id, source)
+        self._frames.prepare(class_id, source, loader)
         encoded_type_id = _wire.integer(class_id, vm.type_id_bytes)
         vm.watch(40, b"\x04" + encoded_type_id)
         if source is self._program.main:
             vm.watch(41, b"\x04" + encoded_type_id)
         method_id_by_key = {}
-        for method_id, key in self._methods(class_id).items():
+        for method_id, key in self._frames.declared_methods(class_id).items():
             self._frames.methods[class_id, method_id] = key
             method_id_by_key[key] = method_id
         bound_lines = set()
@@ -379,7 +361,9 @@ class Recording:
         if not self._stream_id:
             return
         if not self._reader_method_by_id:
-            self._reader_method_by_id = self._methods(event.type_id)
+            self._reader_method_by_id = self._frames.declared_methods(
+                event.type_id
+            )
         name, signature = self._reader_method_by_id[event.method]
         if name not in ("<init>", "readLine", "read", "skip", "reset"):
             return
@@ -449,7 +433,9 @@ class Recording:
         elif event.kind == 40 and event.type_id in self._frames.classes:
             self._frames.enter(thread_id, key)
         elif event.kind == 40:
-            if self._methods(event.type_id).get(event.method) == (
+            if self._frames.declared_methods(event.type_id).get(
+                event.method
+            ) == (
                 "exit",
                 "(I)V",
             ):
