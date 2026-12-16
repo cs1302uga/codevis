@@ -7,8 +7,10 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from typing import Any
 from unittest import mock
 
 import codevis_tracer_java as java
@@ -287,6 +289,161 @@ class Live(unittest.TestCase):
         )
         self.assertEqual(result.guest_exit_code, 0)
 
+    def test_worker_retirement(self) -> None:
+        """Counts analyzed jobs and preserves the last worker result."""
+        bundle = (
+            "// --- Scopes.java ---\n"
+            + _SCOPES
+            + "// --- Extra.java ---\nfinal class Extra {}"
+        )
+        first = java.Job.from_text(
+            bundle, options=java.TraceOptions(breakpoints=(6,))
+        )
+        changed = java.Job.from_text(
+            _SCOPES.replace(r"f\u0069nal Object", "Object"),
+            options=java.TraceOptions(breakpoints=(6,), compiler_heap_mib=256),
+        )
+        plain = java.Job.from_text(_SOURCE)
+        settings = java.SessionOptions(max_jvms=2, worker_max_requests=2)
+        workers = []
+        launch = subprocess.Popen
+
+        def observe(command: list, **options: Any) -> subprocess.Popen:
+            """Tracks the parser processes launched by this session.
+
+            Args:
+                command: Process arguments.
+                **options: Original launch settings.
+
+            Returns:
+                The live child process.
+            """
+            process = launch(command, **options)
+            if any(str(arg).endswith("_declarations.py") for arg in command):
+                workers.append(process)
+            return process
+
+        with (
+            mock.patch.object(subprocess, "Popen", observe),
+            java.Session(settings) as session,
+        ):
+            original = session.trace(first)
+            (worker,) = workers
+            self.assertIsNone(worker.poll())
+            self.assertTrue(session.breakpoints(java.Job.from_text(_SCOPES)))
+            self.assertEqual(session.trace(plain).status, "completed")
+            self.assertIsNone(worker.poll())
+            (updated,) = session.trace_all([changed])
+            self.assertEqual(workers, [worker])
+            self.assertIsNotNone(worker.returncode)
+            replacement = session.trace(first)
+            self.assertEqual(len(workers), 2)
+            self.assertIsNone(workers[1].poll())
+        self.assertIsNotNone(workers[1].returncode)
+        for result in (original, updated, replacement):
+            self.assertEqual(result.status, "completed", result.diagnostics)
+            self.assertEqual(result.label_quality, "resolved")
+            assert result.capture
+            (step,) = result.capture.steps
+            binding_by_name = step.threads[0][1][-1][2]
+            self.assertIs(binding_by_name["view"][2], result is not updated)
+            self.assertEqual("".join(result.capture.stdout[0]), "sharedshared")
+
+    def test_concurrent_workers(self) -> None:
+        """Each concurrent worker retires after its own second request."""
+        settings = java.SessionOptions(max_jvms=4, worker_max_requests=2)
+        job = java.Job.from_text(
+            _SCOPES, options=java.TraceOptions(breakpoints=(6,))
+        )
+        exchange = _run.DeclarationWorker._exchange
+        barrier = threading.Barrier(2, timeout=15)
+        processes = []
+
+        def overlap(worker: _run.DeclarationWorker, request: bytes) -> bytes:
+            """Holds both workers until each owns a different request.
+
+            Args:
+                worker: Parser assigned to this request.
+                request: Encoded source map.
+
+            Returns:
+                The actual worker response.
+            """
+            processes.append(worker._process)
+            barrier.wait()
+            return exchange(worker, request)
+
+        with (
+            java.Session(settings) as session,
+            mock.patch.object(_run.DeclarationWorker, "_exchange", overlap),
+        ):
+            first = session.trace_all([job, job])
+            self.assertEqual(len(set(processes)), 2)
+            self.assertTrue(all(child.poll() is None for child in processes))
+            second = session.trace_all([job, job])
+            self.assertCountEqual(processes[:2], processes[2:])
+            self.assertTrue(
+                all(child.returncode is not None for child in processes)
+            )
+        for result in (*first, *second):
+            self.assertEqual(result.status, "completed", result.diagnostics)
+            self.assertEqual(result.label_quality, "resolved")
+
+    def test_worker_timeout_recovery(self) -> None:
+        """A blocked reply cannot leak into the next analysis."""
+        settings = java.SessionOptions(max_jvms=2)
+        job = java.Job.from_text(
+            _SCOPES, options=java.TraceOptions(breakpoints=(6,))
+        )
+        limited = java.Job.from_text(
+            _SCOPES,
+            options=java.TraceOptions(
+                breakpoints=(6,), analysis_timeout_ms=100
+            ),
+        )
+        with java.Session(settings) as session:
+            original = session.trace(job)
+            (worker,) = session._idle_workers
+            # Withhold the request. The real pipe read blocks until cleanup.
+            replies = worker._process.stdout
+            assert replies
+            with mock.patch.object(
+                worker, "_exchange", side_effect=lambda _: replies.readline()
+            ) as exchange:
+                fallback = session.trace(limited)
+            exchange.assert_called_once()
+            self.assertIsNotNone(worker._process.returncode)
+            self.assertFalse(session._idle_workers)
+            replacement = session.trace(job)
+            self.assertEqual(len(session._idle_workers), 1)
+            self.assertIsNot(session._idle_workers[0], worker)
+        self.assertTrue(fallback.diagnostics)
+        for result in (original, fallback, replacement):
+            self.assertEqual(result.status, "completed", result.diagnostics)
+            self.assertEqual(result.guest_exit_code, 0)
+            is_fallback = result is fallback
+            self.assertEqual(
+                result.label_quality, "timeout" if is_fallback else "resolved"
+            )
+            assert result.capture
+            (step,) = result.capture.steps
+            self.assertIs(
+                step.threads[0][1][-1][2]["view"][2],
+                None if is_fallback else True,
+            )
+            self.assertEqual("".join(result.capture.stdout[0]), "sharedshared")
+
+    def test_worker_batch_interrupt(self) -> None:
+        """A batch interrupted during preparation releases idle workers."""
+        jobs = mock.MagicMock()
+        jobs.__iter__.side_effect = KeyboardInterrupt
+        with java.Session(java.SessionOptions(max_jvms=2)) as session:
+            session.trace(java.Job.from_text(_SCOPES))
+            (worker,) = session._idle_workers
+            with self.assertRaises(KeyboardInterrupt):
+                session.trace_all(jobs)
+            self.assertIsNotNone(worker._process.returncode)
+
     def test_local_declarations(self) -> None:
         """Matches reused slots to their own declaration in each block."""
         job = java.Job.from_text(
@@ -418,6 +575,18 @@ class Live(unittest.TestCase):
             bindings["view"],
             ("declared", "Object", None, bindings["text"][3]),
         )
+
+    def test_worker_early_exit(self) -> None:
+        """An unavailable parser can exit while a large request is in flight."""
+        # Python exits with status 2 when the worker script is missing.
+        with tempfile.TemporaryDirectory() as directory:
+            module_path = pathlib.Path(directory) / "_run.py"
+            with mock.patch.object(_run, "__file__", str(module_path)):
+                result = java.trace(_SCOPES + "/*" + "x" * 300_000 + "*/")
+        self.assertEqual(result.status, "completed", result.diagnostics)
+        self.assertEqual(result.label_quality, "unavailable")
+        assert result.capture
+        self.assertEqual("".join(result.capture.stdout[0]), "sharedshared")
 
     def test_caught(self) -> None:
         """A caught throw ends a call even when its caller has no line hit."""

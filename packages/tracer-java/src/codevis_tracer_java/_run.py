@@ -1,6 +1,7 @@
-"""Own compiler and guest processes for a single standalone request."""
+"""Own compiler, parser and guest processes for standalone tracing."""
 
 import codecs
+import concurrent.futures
 import contextlib
 import json
 import os
@@ -127,20 +128,173 @@ def compile_java(
     return output
 
 
+class DeclarationWorker:
+    """Owns one private parser JVM and exchanges one request at a time.
+
+    Attributes:
+        completed: Number of jobs successfully answered by this process.
+    """
+
+    def __init__(self, java: pathlib.Path, heap_mib: int) -> None:
+        """Starts an isolated worker outside the guest workspace.
+
+        Args:
+            java: Selected JDK bin directory.
+            heap_mib: Maximum Java heap in MiB.
+
+        Raises:
+            FileNotFoundError: The JVM library is unavailable.
+            OSError: The worker could not start.
+        """
+        library = next(
+            (
+                java.parent / path
+                for path in _JVM_PATHS
+                if (java.parent / path).is_file()
+            ),
+            None,
+        )
+        if library is None:
+            raise FileNotFoundError("Missing JVM library")
+        environment = os.environ.copy()
+        for name in (
+            "CLASSPATH",
+            "JAVA_TOOL_OPTIONS",
+            "_JAVA_OPTIONS",
+            "JDK_JAVA_OPTIONS",
+        ):
+            environment.pop(name, None)
+        command = [
+            sys.executable,
+            "-IB",
+            pathlib.Path(__file__).with_name("_declarations.py"),
+            library,
+            str(heap_mib),
+        ]
+        self.completed = 0
+        with contextlib.ExitStack() as resources:
+            directory = resources.enter_context(
+                tempfile.TemporaryDirectory(prefix="codevis-parser-")
+            )
+            self._exchange_thread = resources.enter_context(
+                concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            )
+            self._process = resources.enter_context(
+                subprocess.Popen(
+                    command,
+                    cwd=directory,
+                    env=environment,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=os.name != "nt",
+                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP
+                    if os.name == "nt"
+                    else 0,
+                )
+            )
+            # Kill before joining so a blocked pipe write or read can finish.
+            resources.callback(_finish, self._process)
+            self._resources = resources.pop_all()
+
+    def close(self) -> None:
+        """Reaps the worker, joins its I/O thread and removes its directory."""
+        # Closing stdin may retry a buffered write after the worker exited.
+        with contextlib.suppress(BrokenPipeError):
+            self._resources.close()
+
+    def is_alive(self) -> bool:
+        """Checks for a worker that exited between requests.
+
+        Returns:
+            Whether the worker process is still running.
+        """
+        return self._process.poll() is None
+
+    def _exchange(self, request: bytes) -> bytes:
+        """Writes a complete request and reads its single reply.
+
+        Args:
+            request: One newline-terminated JSON source map.
+
+        Returns:
+            The declaration map encoded by the worker.
+
+        Raises:
+            OSError: The worker rejected its parser or pipe I/O failed.
+            EOFError: The worker exited without a complete response.
+        """
+        process = self._process
+        assert process.stdin and process.stdout
+        # A failed parser check can close stdin before a large request fits.
+        # Still read the exit status to distinguish it from a worker crash.
+        with contextlib.suppress(BrokenPipeError):
+            process.stdin.write(request)
+            process.stdin.flush()
+        reply = process.stdout.readline()
+        if not reply.endswith(b"\n"):
+            if process.wait() == 2:
+                raise OSError("Parser unavailable")
+            raise EOFError
+        return reply
+
+    def analyze(
+        self,
+        sources: dict[str, str],
+        due_seconds: float,
+        checkpoint: Callable[[], None],
+    ) -> dict[str, list | None]:
+        """Analyzes a job within the allowance remaining after startup.
+
+        Args:
+            sources: Source text by submitted path.
+            due_seconds: Absolute monotonic deadline for this request.
+            checkpoint: Checks cancellation and the original trace deadline.
+
+        Returns:
+            Declaration rows by source path, or None for an unsupported unit.
+
+        Raises:
+            StopError: The job was cancelled or tracing time expired.
+            TimeoutError: The optional analysis allowance expired.
+            OSError: Communication failed.
+            EOFError: The worker exited early.
+            ValueError: The worker response was invalid.
+        """
+        request = json.dumps(sources).encode() + b"\n"
+        reply = self._exchange_thread.submit(self._exchange, request)
+        while True:
+            checkpoint()
+            remaining_seconds = due_seconds - time.monotonic()
+            if remaining_seconds <= 0:
+                raise TimeoutError
+            if reply.done():
+                break
+            concurrent.futures.wait(
+                [reply], timeout=min(remaining_seconds, 0.05)
+            )
+        declarations = json.loads(reply.result())
+        if (
+            not isinstance(declarations, dict)
+            or declarations.keys() != sources.keys()
+        ):
+            raise ValueError("Unexpected declaration response")
+        self.completed += 1
+        return declarations
+
+
 def analyze_locals(
-    sub: _source.Submission,
+    submission: _source.Submission,
     program: _source.Program,
-    work: pathlib.Path,
-    java: pathlib.Path,
+    acquire: Callable[[], contextlib.AbstractContextManager[DeclarationWorker]],
     checkpoint: Callable[[], None],
 ) -> str | None:
     """Attaches source modifiers while the compiler's JVM slot is free.
 
     Args:
-        sub: Frozen inputs and job settings.
+        submission: Frozen inputs and job settings.
         program: Compiled submitted classes to annotate.
-        work: Private job directory.
-        java: Selected JDK bin directory.
+        acquire: Leases a session worker for one source map.
         checkpoint: Enforces cancellation and the original tracing deadline.
 
     Returns:
@@ -153,75 +307,22 @@ def analyze_locals(
     # no explicit modifier, resource variable or multi-catch parameter.
     sources = {
         path: source
-        for path, source in sub.sources.items()
+        for path, source in submission.sources.items()
         if any(token in source for token in ("final", "\\u", "try"))
     }
     for compiled in program.classes.values():
         compiled.is_plain = compiled.source_path not in sources
     if not sources:
         return None
-    environment = os.environ.copy()
-    for key in (
-        "CLASSPATH",
-        "JAVA_TOOL_OPTIONS",
-        "_JAVA_OPTIONS",
-        "JDK_JAVA_OPTIONS",
-    ):
-        environment.pop(key, None)
-    library = next(
-        (
-            java.parent / path
-            for path in _JVM_PATHS
-            if (java.parent / path).is_file()
-        ),
-        None,
-    )
-    if library is None:
-        return "unavailable"
-    command = [
-        sys.executable,
-        "-IB",
-        pathlib.Path(__file__).with_name("_declarations.py"),
-        library,
-        str(sub.options["worker_heap_mib"]),
-    ]
+    timeout_ms = submission.options["analysis_timeout_ms"]
+    due_seconds = time.monotonic() + timeout_ms / 1000
     try:
-        with tempfile.TemporaryFile(dir=work) as request:
-            request.write(json.dumps(sources).encode())
-            request.seek(0)
-            due = time.monotonic() + sub.options["analysis_timeout_ms"] / 1000
-            with subprocess.Popen(
-                command,
-                cwd=work,
-                env=environment,
-                stdin=request,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                start_new_session=os.name != "nt",
-                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP
-                if os.name == "nt"
-                else 0,
-            ) as worker:
-                try:
-                    while True:
-                        checkpoint()
-                        remaining = due - time.monotonic()
-                        if remaining <= 0:
-                            return "timeout"
-                        try:
-                            output, _ = worker.communicate(
-                                timeout=min(remaining, 0.05)
-                            )
-                            break
-                        except subprocess.TimeoutExpired:
-                            continue
-                finally:
-                    _finish(worker)
-                if time.monotonic() >= due:
-                    return "timeout"
-                if worker.returncode:
-                    return "unavailable" if worker.returncode == 2 else "crash"
-        declarations = json.loads(output)
+        with acquire() as worker:
+            declarations = worker.analyze(sources, due_seconds, checkpoint)
+    except TimeoutError:
+        return "timeout"
+    except EOFError, BrokenPipeError:
+        return "crash"
     except OSError, ValueError:
         return "unavailable"
     quality = "resolved"
@@ -229,14 +330,14 @@ def analyze_locals(
         if rows is None:
             quality = "unsupported"
             continue
-        modifiers = {}
+        modifiers_by_binding = {}
         for method, name, is_parameter, first, last, is_final in rows:
-            modifiers.setdefault((method, name, is_parameter), []).append(
-                (first, last, is_final)
-            )
+            modifiers_by_binding.setdefault(
+                (method, name, is_parameter), []
+            ).append((first, last, is_final))
         for compiled in program.classes.values():
             if compiled.source_path == path:
-                compiled.modifiers = modifiers
+                compiled.modifiers = modifiers_by_binding
     return quality
 
 

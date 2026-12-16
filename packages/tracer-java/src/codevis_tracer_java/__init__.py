@@ -1,6 +1,7 @@
 """Discover breakpoints and trace trusted Java programs in fresh guest JVMs."""
 
 import concurrent.futures
+import contextlib
 import os
 import pathlib
 import shutil
@@ -8,7 +9,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Generator, Iterable
 from typing import Any, Self
 
 from codevis_tracer_java import _model, _run, _source
@@ -169,6 +170,9 @@ class Session:
         self._closed = threading.Event()
         self._condition = threading.Condition()
         self._active = 0
+        self._idle_workers: list[_run.DeclarationWorker] = []
+        self._worker_heap_mib = defaults["worker_heap_mib"]
+        self._worker_max_requests = defaults["worker_max_requests"]
 
     def __enter__(self) -> Self:
         """Returns this session.
@@ -200,7 +204,43 @@ class Session:
         """Rejects new work and waits for all owned processes to be reaped."""
         with self._condition:
             self._closed.set()
+            while self._idle_workers:
+                self._idle_workers.pop().close()
             self._condition.wait_for(lambda: self._active == 0)
+
+    @contextlib.contextmanager
+    def _worker(self) -> Generator[_run.DeclarationWorker]:
+        """Uses the active job's slot for one analysis request.
+
+        Yields:
+            An exclusive parser. Only a successful request can return it
+            to the session, and only if the guest still has a slot.
+
+        Raises:
+            StopError: The session closed before worker acquisition.
+            OSError: The worker could not start.
+        """
+        with self._condition:
+            if self._closed.is_set():
+                raise _model.StopError("cancelled")
+            while self._idle_workers and not self._idle_workers[-1].is_alive():
+                self._idle_workers.pop().close()
+            worker = self._idle_workers.pop() if self._idle_workers else None
+        if worker is None:
+            worker = _run.DeclarationWorker(self._java, self._worker_heap_mib)
+        try:
+            yield worker
+            with self._condition:
+                if (
+                    not self._closed.is_set()
+                    and worker.completed < self._worker_max_requests
+                    and self._active + len(self._idle_workers) < self._max
+                ):
+                    self._idle_workers.append(worker)
+                    worker = None
+        finally:
+            if worker is not None:
+                worker.close()
 
     def _prepare(self, job: Job) -> _source.Submission | Result:
         """Freezes source inputs and converts content errors to job results.
@@ -228,34 +268,42 @@ class Session:
             return _failure(exc, _context(job, opts))
 
     def _execute(
-        self, sub: _source.Submission | Result, is_discovery: bool = False
+        self,
+        submission: _source.Submission | Result,
+        is_discovery: bool = False,
     ) -> Result | tuple[Location, ...]:
         """Compiles and optionally runs one validated request under one slot.
 
         Args:
-            sub: Frozen sources or their admission failure.
+            submission: Frozen sources or their admission failure.
             is_discovery: Stop after reading executable lines.
 
         Returns:
             Discovery locations or the typed result.
         """
-        if isinstance(sub, Result):
-            return sub
-        context = _context(sub.job, sub.options)
+        if isinstance(submission, Result):
+            return submission
+        context = _context(submission.job, submission.options)
         with self._slots:
             with self._condition:
                 if self._closed.is_set():
                     return _failure(_model.StopError("cancelled"), context)
+                # Each active job reserves one slot from javac through exit.
+                # Reap under the lock before another compiler can start.
+                if self._active + len(self._idle_workers) == self._max:
+                    self._idle_workers.pop().close()
                 self._active += 1
             try:
                 with tempfile.TemporaryDirectory(prefix="codevis-") as folder:
                     work = pathlib.Path(folder)
-                    output = _run.compile_java(
-                        sub, work, self._java, self._closed
+                    classes_dir = _run.compile_java(
+                        submission, work, self._java, self._closed
                     )
                     start_seconds = time.monotonic()
                     timeout_ms = (
-                        None if is_discovery else sub.options["timeout_ms"]
+                        None
+                        if is_discovery
+                        else submission.options["timeout_ms"]
                     )
 
                     def checkpoint() -> None:
@@ -273,24 +321,26 @@ class Session:
                         )
                         if elapsed_ms >= timeout_ms:
                             context.counters["elapsedMillis"] = elapsed_ms
-                            count = len(sub.files)
-                            unit = "unit" if count == 1 else "units"
+                            unit_count = len(submission.files)
+                            unit_label = "unit" if unit_count == 1 else "units"
                             raise _model.StopError(
                                 "source_analysis_timeout",
                                 f"Tracing deadline reached while analyzing "
-                                f"{count} compilation {unit}.",
+                                f"{unit_count} compilation {unit_label}.",
                             )
 
-                    compiled = _source.program(sub, output, checkpoint)
+                    compiled = _source.program(
+                        submission, classes_dir, checkpoint
+                    )
                     if is_discovery:
                         return compiled.locations()
                     checkpoint()
                     quality = _run.analyze_locals(
-                        sub, compiled, work, self._java, checkpoint
+                        submission, compiled, self._worker, checkpoint
                     )
                     checkpoint()
                     result = _run.Guest(
-                        sub, compiled, self._closed, start_seconds
+                        submission, compiled, self._closed, start_seconds
                     ).run(work, self._java, context)
                     diagnostics = result.diagnostics
                     if quality not in (None, "resolved"):
@@ -302,8 +352,8 @@ class Session:
                     return result._replace(
                         label_quality=quality, diagnostics=diagnostics
                     )
-            except _model.StopError as exc:
-                return _failure(exc, context)
+            except _model.StopError as stop:
+                return _failure(stop, context)
             finally:
                 with self._condition:
                     self._active -= 1
@@ -389,14 +439,14 @@ class Session:
             KeyboardInterrupt: Interrupted after cancellation and cleanup.
         """
         self._check()
-        inputs = [self._prepare(job) for job in jobs]
         with concurrent.futures.ThreadPoolExecutor(
             max_workers=self._max
         ) as pool:
             try:
+                inputs = [self._prepare(job) for job in jobs]
                 return tuple(pool.map(self._one, inputs))
             except KeyboardInterrupt:
-                self._closed.set()
+                self.close()
                 raise
 
 

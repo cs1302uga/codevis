@@ -1,7 +1,8 @@
-"""Read Java modifiers in a disposable Python process with a private JVM."""
+"""Read Java modifiers in an isolated session worker with a private JVM."""
 
 import hashlib
 import json
+import os
 import pathlib
 import sys
 from typing import Any
@@ -103,7 +104,7 @@ def _declarations(parser: Any, ast: Any, source: str) -> list[tuple] | None:
 def _main() -> None:
     """Checks the bundled parser and analyzes only the submitted text.
 
-    Reads a JSON source map on stdin and writes declaration rows on stdout.
+    Reads one JSON source map per line and returns one line per job.
     Exit before starting the JVM if the parser does not match its pin.
     """
     if (
@@ -111,6 +112,9 @@ def _main() -> None:
         or hashlib.sha256(_PARSER.read_bytes()).hexdigest() != _DIGEST
     ):
         sys.exit(2)
+    # Keep JVM diagnostics out of the reply pipe.
+    replies = os.fdopen(os.dup(sys.stdout.fileno()), "wb")
+    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     jpype.startJVM(
         sys.argv[1],
         f"-Xmx{sys.argv[2]}m",
@@ -124,14 +128,15 @@ def _main() -> None:
     )
     settings.setPreprocessUnicodeEscapes(True)
     parser = library.JavaParser(settings)
-    sources = json.load(sys.stdin.buffer)
-    json.dump(
-        {
-            path: _declarations(parser, library.ast, source)
-            for path, source in sources.items()
-        },
-        sys.stdout,
-    )
+    with replies:
+        for request in sys.stdin.buffer:
+            declarations_by_path = {
+                path: _declarations(parser, library.ast, source)
+                for path, source in json.loads(request).items()
+            }
+            replies.write(json.dumps(declarations_by_path).encode() + b"\n")
+            replies.flush()
+            del request, declarations_by_path
 
 
 if __name__ == "__main__":
