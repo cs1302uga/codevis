@@ -23,9 +23,9 @@ class ContributorChecks(unittest.TestCase):
 
     def setUp(self) -> None:
         """Creates a fresh directory and schedules cleanup after the test."""
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.work = pathlib.Path(temp.name)
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.work = pathlib.Path(temp_dir.name)
 
     def test_registry_detects_unlogged_and_missing_license(self) -> None:
         """Requires a registry entry and a license for an external asset."""
@@ -54,8 +54,8 @@ class ContributorChecks(unittest.TestCase):
         registry.write_text("\n".join(header) + "\n")
         (agents / "example.md").write_text("example")
         self.assertIn("Unregistered", audit().stderr)
-        with registry.open("a") as file:
-            file.write(
+        with registry.open("a") as registry_stream:
+            registry_stream.write(
                 "| example | .agents/example.md | https://example.org/source "
                 "v1 | A | MIT | .agents/licenses/example.LICENSE | None |\n"
             )
