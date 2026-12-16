@@ -191,9 +191,15 @@ tracer checks the reader chain and requires the entire input to fit
 in the observed character buffer before using its index as an absolute
 position. If the buffer holds only part of the input, the reader mixes
 line reads with `read`, `skip` or `reset`, or the layout is unfamiliar,
-the tracer uses stream evidence. An interrupted trace also uses it for
-`final_input` because a pending return event could change the position.
-Earlier steps keep their own measurements.
+the tracer uses stream evidence.
+
+At a line breakpoint, the tracer can recheck a reader visible in the
+suspended frames. If its buffer position still matches the last completed
+line read and capture stops before the step commits, `final_input` can
+keep that exact position. A lost connection can let the guest resume.
+In that case, or if the tracer stops during a read or before confirming
+its position, it uses the byte bound or reports unknown. Earlier steps
+keep their own measurements.
 
 ## Jobs and resources
 
