@@ -186,6 +186,9 @@ type State = (
 )
 type Call = tuple[str, str, Fields, str | None, int | None]
 type Stack = tuple[str, tuple[Call, ...]]
+type ThreadState = Literal[
+    "NEW", "RUNNABLE", "SLEEPING", "BLOCKED", "WAITING", "TERMINATED", "UNKNOWN"
+]
 type Cause = (
     tuple[
         Literal[
@@ -210,6 +213,8 @@ class Step(Protocol):
 
     Producers supply a Cause tuple in cause when they observe the stop.
     Older producers can omit this attribute for an unknown cause.
+    Multithread steps also provide triggering_thread_id and a thread_details
+    mapping from each thread ID to its (name, ThreadState) pair.
     """
 
     @property
@@ -239,7 +244,11 @@ class Step(Protocol):
 
 
 class Capture(Protocol):
-    """Facts about a recording, including output after its last valid step."""
+    """Facts about a recording, including output after its last valid step.
+
+    Set multithread to True for Java thread context, even with no steps.
+    Earlier producers that omit this flag supply no such context.
+    """
 
     @property
     def steps(self) -> tuple[Step, ...]:
@@ -450,6 +459,9 @@ def _steps(source: Capture) -> tuple[core.Snapshot, ...]:
 
     Returns:
         Validated snapshots without references to producer tables.
+
+    Raises:
+        ValueError: Thread details are invalid or disagree with the stacks.
     """
     result = []
     previous: Mapping[str, State] = {}
@@ -463,16 +475,37 @@ def _steps(source: Capture) -> tuple[core.Snapshot, ...]:
             for key, raw in objects.items()
         }
         previous = objects
-        threads = tuple(
-            core.Thread(thread, tuple(map(_frame, stack)))
-            for thread, stack in step.threads
-        )
+        details = getattr(step, "thread_details", None)
+        stacks = step.threads
+        if details is not None and (
+            not isinstance(details, Mapping)
+            or not details
+            or details.keys() != {key for key, _ in stacks}
+        ):
+            raise ValueError(
+                "Expected details for exactly the observed threads"
+            )
+        threads = []
+        for key, stack in stacks:
+            name = state = None
+            if details is not None:
+                pair = details[key]
+                if not isinstance(pair, tuple) or len(pair) != 2:
+                    raise ValueError("Expected a thread name and state pair")
+                name, state = pair
+                if name is None or state is None:
+                    raise ValueError("Missing thread name or state")
+            threads.append(
+                core.Thread(
+                    key, tuple(map(_frame, stack)), name=name, state=state
+                )
+            )
         statics, declarations = _fields(step.statics)
         kind, position, unit = step.input
         stdout, stderr = step.visible_chunks
         result.append(
             core.Snapshot(
-                threads,
+                tuple(threads),
                 converted,
                 statics,
                 capture.InputCursor(kind, position, unit),
@@ -480,6 +513,9 @@ def _steps(source: Capture) -> tuple[core.Snapshot, ...]:
                 stderr,
                 declarations=declarations,
                 cause=getattr(step, "cause", ("unknown",)),
+                triggering_thread_id=getattr(
+                    step, "triggering_thread_id", None
+                ),
             )
         )
     return tuple(result)
@@ -535,5 +571,6 @@ def adapt(result: Result) -> AdaptedResult:
             stop_reason=source.stop_reason,
             guest_outcome=outcome,
             provenance=source.provenance,
+            multithread=getattr(source, "multithread", False),
         )
     return AdaptedResult(trace, messages, quality, outcome)

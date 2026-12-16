@@ -3,7 +3,7 @@
 import dataclasses
 import types
 from collections.abc import Iterable, Mapping
-from typing import Literal
+from typing import Literal, get_args
 
 from codevis_core import capture, java, python
 
@@ -283,22 +283,35 @@ class Thread:
     Attributes:
         id: Trace-wide thread ID.
         frames: Calls in stack order, oldest first.
+        name: Observed Java thread name, possibly empty, or None if absent.
+        state: Observed Java state, including UNKNOWN, or None if absent.
     """
 
     id: str
     frames: tuple[Frame, ...]
+    name: str | None = dataclasses.field(default=None, kw_only=True)
+    state: java.ThreadState | None = dataclasses.field(
+        default=None, kw_only=True
+    )
 
     def __post_init__(self) -> None:
         """Checks the thread ID and stack.
 
         Raises:
-            ValueError: The ID or frame sequence is invalid.
+            ValueError: The ID, frames or Java thread details are invalid.
         """
         _name(self.id)
         if not isinstance(self.frames, tuple) or not all(
             isinstance(f, Frame) for f in self.frames
         ):
             raise ValueError("Expected a tuple of frames")
+        if self.name is not None or self.state is not None:
+            if not isinstance(self.name, str) or self.state not in get_args(
+                java.ThreadState.__value__
+            ):
+                raise ValueError("Expected a Java thread name and state")
+            if self.state == "TERMINATED" and self.frames:
+                raise ValueError("A terminated thread cannot have active calls")
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -314,6 +327,7 @@ class Snapshot:
         stderr_chunks: Number of retained stderr chunks visible at this step.
         declarations: Java types and modifiers recorded for statics.
         cause: Observed Java stop, or ("unknown",) without evidence.
+        triggering_thread_id: Observed trigger in Java multithread mode.
     """
 
     threads: tuple[Thread, ...]
@@ -324,6 +338,9 @@ class Snapshot:
     )
     stdout_chunks: int = 0
     stderr_chunks: int = 0
+    triggering_thread_id: str | None = dataclasses.field(
+        default=None, kw_only=True
+    )
     cause: java.Cause = dataclasses.field(default=("unknown",), kw_only=True)
     declarations: Declarations = dataclasses.field(
         default_factory=dict, kw_only=True
@@ -352,8 +369,23 @@ class Snapshot:
             isinstance(t, Thread) for t in self.threads
         ):
             raise ValueError("Expected a tuple of threads")
-        if len({t.id for t in self.threads}) != len(self.threads):
+        by_id = {t.id: t for t in self.threads}
+        if len(by_id) != len(self.threads):
             raise ValueError("Duplicate thread ID")
+        trigger = self.triggering_thread_id
+        if any(
+            (t.name is not None) != (trigger is not None) for t in self.threads
+        ):
+            raise ValueError("Thread details and trigger must occur together")
+        if trigger is not None:
+            _name(trigger)
+            if trigger not in by_id:
+                raise ValueError("Missing triggering thread")
+            if (
+                self.cause == ("thread_death",)
+                and by_id[trigger].state != "TERMINATED"
+            ):
+                raise ValueError("Thread death requires a terminated trigger")
         frames = [f for t in self.threads for f in t.frames]
         if len({f.id for f in frames}) != len(frames):
             raise ValueError("Duplicate invocation ID")
@@ -365,7 +397,9 @@ class Snapshot:
                 raise ValueError("Expected a return ID and boolean entry flag")
             _name(cause[1])
             if not any(
-                t.frames and t.frames[-1].id == cause[1] for t in self.threads
+                t.frames and t.frames[-1].id == cause[1]
+                for t in self.threads
+                if trigger is None or t.id == trigger
             ):
                 raise ValueError("Return must identify a current top frame")
         elif len(cause) != 1 or cause[0] not in (
@@ -461,6 +495,7 @@ class Trace:
         stop_reason: Known cause of interruption, if any.
         guest_outcome: Independently observed guest termination.
         provenance: Original execution metadata as named text values.
+        multithread: Whether Java thread context was recorded, even if empty.
     """
 
     language: Literal["java", "python"]
@@ -483,6 +518,7 @@ class Trace:
     )
 
     provenance: Mapping[str, str] = dataclasses.field(default_factory=dict)
+    multithread: bool = dataclasses.field(default=False, kw_only=True)
     # Retain compatible input bytes and a digest of the understood fields
     # across dataclasses.replace edits. Normal 1.0 traces need neither.
     _native_source: tuple[bytes, bytes] | None = dataclasses.field(
@@ -505,6 +541,10 @@ class Trace:
         object.__setattr__(self, "provenance", types.MappingProxyType(metadata))
         if self.language not in ("java", "python"):
             raise ValueError("Unsupported language")
+        if type(self.multithread) is not bool or (
+            self.multithread and self.language != "java"
+        ):
+            raise ValueError("Invalid Java multithread mode")
         if not isinstance(self.steps, tuple):
             raise TypeError("Expected a tuple of snapshots")
         if not (
@@ -525,18 +565,24 @@ class Trace:
         stdout = stderr = 0
         calls: dict[str, tuple[str, str | None, str]] = {}
         active: dict[str, set[str]] = {}
+        dead: set[str] = set()
         entry_returned = False
         for step in self.steps:
             if not isinstance(step, Snapshot):
                 raise TypeError("Expected a snapshot")
             if self.language != "java" and step.cause != ("unknown",):
                 raise ValueError("Snapshot causes require a Java trace")
+            trigger = step.triggering_thread_id
+            if self.multithread != (trigger is not None):
+                raise ValueError("Thread context disagrees with capture mode")
             if not stdout <= step.stdout_chunks <= len(self.stdout.chunks):
                 raise ValueError("Invalid stdout boundary")
             if not stderr <= step.stderr_chunks <= len(self.stderr.chunks):
                 raise ValueError("Invalid stderr boundary")
             stdout, stderr = step.stdout_chunks, step.stderr_chunks
             for thread in step.threads:
+                if thread.id in dead:
+                    raise ValueError("Thread reappeared after death")
                 previous = active.get(thread.id, set())
                 parent = None
                 for frame in thread.frames:
@@ -548,6 +594,8 @@ class Trace:
                     calls[frame.id] = call
                     parent = frame.id
                 active[thread.id] = {f.id for f in thread.frames}
+            if trigger is not None and step.cause == ("thread_death",):
+                dead.add(trigger)
             if step.cause[0] == "method_exit":
                 _, call_id, is_entry = step.cause
                 # The exiting frame is visible here, but never active again.

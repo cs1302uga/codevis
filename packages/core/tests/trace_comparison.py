@@ -28,7 +28,8 @@ def inspect_pair(
 def observations(trace: core.Trace) -> tuple:
     """Numbers opaque identities in first-observation order for comparison.
 
-    The three ID spaces are independent and persist across every step.
+    IDs persist across steps. Java multithread captures share thread and
+    object IDs. Other captures keep all three ID spaces independent.
     Visit roots before their targets so table insertion order does not
     change comparisons of reachable objects. For disconnected objects
     without any observed root, fixtures supply a consistent table order.
@@ -39,9 +40,9 @@ def observations(trace: core.Trace) -> tuple:
     Returns:
         Comparable capture facts and ordered public observations.
     """
-    threads: dict[str, int] = {}
     calls: dict[str, int] = {}
     objects: dict[str, int] = {}
+    threads: dict[str, int] = objects if trace.multithread else {}
 
     def inspect(step: core.Snapshot) -> tuple:
         """Compares one state using IDs shared across the recording.
@@ -106,7 +107,8 @@ def observations(trace: core.Trace) -> tuple:
                 )
                 for f in thread.frames
             )
-            stacks.append((threads.setdefault(thread.id, len(threads)), frames))
+            ordinal = threads.setdefault(thread.id, len(threads))
+            stacks.append((ordinal, thread.name, thread.state, frames))
         cause = step.cause
         if cause[0] == "method_exit":
             cause = (cause[0], calls[cause[1]], cause[2])
@@ -134,6 +136,9 @@ def observations(trace: core.Trace) -> tuple:
                 )
         return (
             cause,
+            threads.get(step.triggering_thread_id)
+            if step.triggering_thread_id is not None
+            else None,
             step.input,
             step.stdout_chunks,
             step.stderr_chunks,

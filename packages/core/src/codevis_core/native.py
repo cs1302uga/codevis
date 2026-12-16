@@ -19,6 +19,7 @@ from codevis_core import _json, capture, java, python, snapshots
 _FORMAT = "codevis.trace"
 _LAMBDA = "java.lambda"
 _STEP_CAUSE = "java.step_cause"
+_MULTITHREAD = "java.multithread"
 _EXIT_CODE = "guest.exit_code"
 _NONZERO_EXIT = "guest.nonzero_exit"
 type _Record = dict[str, Any]
@@ -200,7 +201,10 @@ def _step(
             if frame.line is not None:
                 entry["line"] = frame.line
             frames.append(entry)
-        threads.append({"id": thread.id, "frames": frames})
+        thread_record: _Record = {"id": thread.id, "frames": frames}
+        if step.triggering_thread_id is not None:
+            thread_record.update(name=thread.name, state=thread.state)
+        threads.append(thread_record)
     record: _Record = {
         "input": _cursor(step.input),
         "visible_chunks": {
@@ -213,6 +217,8 @@ def _step(
             key: _state(state, language) for key, state in step.objects.items()
         },
     }
+    if step.triggering_thread_id is not None:
+        record["triggering_thread_id"] = step.triggering_thread_id
     if include_cause:
         cause = step.cause
         record["cause"] = {"kind": cause[0]}
@@ -240,6 +246,8 @@ def _features(trace: snapshots.Trace, guest: _Record) -> list[str]:
         for state in step.objects.values()
     ):
         required.append(_LAMBDA)
+    if trace.multithread:
+        required.append(_MULTITHREAD)
     if any(step.cause != ("unknown",) for step in trace.steps):
         required.append(_STEP_CAUSE)
     if "exit_code" in guest:
@@ -274,6 +282,8 @@ def _encode(trace: snapshots.Trace) -> bytes:
     }
     if trace.stop_reason is not None:
         facts["stop_reason"] = trace.stop_reason
+    if trace.multithread:
+        facts["multithread"] = True
     features = _features(trace, guest)
     document = {
         "format": _FORMAT,
@@ -570,12 +580,12 @@ class _Reader:
             name, contents, declarations=declarations, lambda_method=method
         )
 
-    def _step(self, raw: Any, *, require_cause: bool) -> snapshots.Snapshot:
+    def _step(self, raw: Any, *, features: list[str]) -> snapshots.Snapshot:
         """Builds one snapshot without consulting another step.
 
         Args:
             raw: A step from the ordered steps array.
-            require_cause: Whether the recording declares snapshot causes.
+            features: Required features declared by the recording.
 
         Returns:
             An independently validated snapshot.
@@ -584,11 +594,13 @@ class _Reader:
             ValueError: A step is malformed or contains a dangling reference.
         """
         required = "input visible_chunks threads objects"
-        if require_cause:
+        if _STEP_CAUSE in features:
             required += " cause"
+        if _MULTITHREAD in features:
+            required += " triggering_thread_id"
         item = self._record(raw, required, "statics")
         cause: java.Cause = ("unknown",)
-        if require_cause:
+        if _STEP_CAUSE in features:
             event = _json.record(item["cause"])
             if event.get("kind") == "method_exit":
                 self._record(event, "kind call_id is_entry_invocation")
@@ -603,7 +615,12 @@ class _Reader:
         counts = self._record(item["visible_chunks"], "stdout stderr")
         threads = []
         for thread in _json.array(item["threads"]):
-            self._record(thread, "id frames")
+            self._record(
+                thread,
+                "id frames name state"
+                if _MULTITHREAD in features
+                else "id frames",
+            )
             frames = []
             for frame in _json.array(thread["frames"]):
                 self._record(frame, "id method locals", "file line")
@@ -618,7 +635,14 @@ class _Reader:
                         declarations=declarations,
                     )
                 )
-            threads.append(snapshots.Thread(thread["id"], tuple(frames)))
+            threads.append(
+                snapshots.Thread(
+                    thread["id"],
+                    tuple(frames),
+                    name=thread.get("name"),
+                    state=thread.get("state"),
+                )
+            )
         statics, declarations = self._bindings(item.get("statics", {}))
         return snapshots.Snapshot(
             tuple(threads),
@@ -632,6 +656,7 @@ class _Reader:
             stdout_chunks=counts["stdout"],
             stderr_chunks=counts["stderr"],
             cause=cause,
+            triggering_thread_id=item.get("triggering_thread_id"),
         )
 
     def _stream(self, raw: Any) -> capture.OutputStream:
@@ -681,7 +706,14 @@ class _Reader:
         if any(not isinstance(f, str) or not f for f in features):
             raise ValueError("Invalid required feature")
         if any(
-            f not in (_LAMBDA, _STEP_CAUSE, _EXIT_CODE, _NONZERO_EXIT)
+            f
+            not in (
+                _LAMBDA,
+                _STEP_CAUSE,
+                _MULTITHREAD,
+                _EXIT_CODE,
+                _NONZERO_EXIT,
+            )
             for f in features
         ):
             raise UnsupportedTraceError(
@@ -693,22 +725,24 @@ class _Reader:
             "streams steps capture guest_outcome",
         )
         streams = self._record(doc["streams"], "stdout stderr")
-        facts = self._record(
-            doc["capture"], "completeness final_input", "stop_reason"
-        )
+        required = "completeness final_input"
+        if _MULTITHREAD in features:
+            required += " multithread"
+        facts = self._record(doc["capture"], required, "stop_reason")
         outcome = self._record(doc["guest_outcome"], "kind", "type exit_code")
         provenance = _json.record(doc["provenance"])
         self._take_extensions(provenance)
         trace = snapshots.Trace(
             doc["language"],
             tuple(
-                self._step(step, require_cause=_STEP_CAUSE in features)
+                self._step(step, features=features)
                 for step in _json.array(doc["steps"])
             ),
             stdout=self._stream(streams["stdout"]),
             stderr=self._stream(streams["stderr"]),
             final_input=self._cursor(facts["final_input"]),
             completeness=facts["completeness"],
+            multithread=facts.get("multithread", False),
             stop_reason=facts.get("stop_reason"),
             guest_outcome=capture.GuestOutcome(
                 outcome["kind"], outcome.get("type"), outcome.get("exit_code")

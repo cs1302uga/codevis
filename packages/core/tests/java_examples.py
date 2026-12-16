@@ -28,6 +28,8 @@ class Step(NamedTuple):
         input: Input observation when the step committed.
         visible_chunks: Number of visible chunks on each output stream.
         cause: Observed reason for this snapshot, including any return ID.
+        triggering_thread_id: Thread that triggered a multithread snapshot.
+        thread_details: Name and state keyed by observed thread ID.
     """
 
     objects: Heap
@@ -36,6 +38,8 @@ class Step(NamedTuple):
     input: Cursor = ("unknown", None, None)
     visible_chunks: tuple[int, int] = (0, 0)
     cause: tuple = ("unknown",)
+    triggering_thread_id: str | None = None
+    thread_details: Mapping[str, tuple[str, str]] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -50,6 +54,7 @@ class Recording:
         completeness: Whether capture completed.
         stop_reason: Cause of interruption.
         provenance: Recorded execution metadata.
+        multithread: Whether the producer recorded Java thread context.
     """
 
     steps: tuple[Step, ...]
@@ -59,6 +64,7 @@ class Recording:
     completeness: Literal["complete", "incomplete"] = "complete"
     stop_reason: Literal["deadline"] | None = None
     provenance: Mapping[str, str] = dataclasses.field(default_factory=dict)
+    multithread: bool = False
 
 
 class TupleResult(NamedTuple):
