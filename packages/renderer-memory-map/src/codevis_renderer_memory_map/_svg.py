@@ -212,16 +212,17 @@ class Canvas:
         if parts:
             self.path(" ".join(parts), self.edge, 1.5)
 
-    def arrows(self, paths: dict[str, list[Arrow]]) -> None:
+    def arrows(self, paths: dict[str, list[Arrow]], *, wide: bool) -> None:
         """Draws bridges between unrelated routes and one dot per source.
 
         Args:
             paths: Orthogonal arrows grouped by destination.
+            wide: Leave extra clearance where collection routes cross.
         """
         tips = {"left": "l-8 -4v8Z", "right": "l8 -4v8Z", "top": "l-4 -8h8Z"}
         for group in paths.values():
             for arrow in group:
-                self.path(arrow.path, self.paper, 5)
+                self.path(arrow.path, self.paper, 7 if wide else 5)
             for arrow in group:
                 self.path(arrow.path, self.blue, 1.8)
             for x, y, side in dict.fromkeys(
