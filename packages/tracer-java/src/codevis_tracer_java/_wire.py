@@ -183,7 +183,8 @@ class Connection:
             Reader positioned at the first response field.
 
         Raises:
-            StopError: Reply exceeds the snapshot allowance. Close the socket.
+            StopError: Reply exceeds the snapshot allowance. Reap the guest
+                before closing the socket with the unread reply.
             ProtocolError: Invalid reply or failed command.
         """
         self._request_id += 1

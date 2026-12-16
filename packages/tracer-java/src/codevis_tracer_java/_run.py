@@ -1,6 +1,7 @@
 """Own compiler and guest processes for a single standalone request."""
 
 import codecs
+import contextlib
 import json
 import os
 import pathlib
@@ -394,11 +395,14 @@ class Guest:
         self.poll()
         return len(self.stdout.chunks), len(self.stderr.chunks)
 
-    def _listen(self, server: socket.socket) -> None:
+    def _listen(
+        self, server: socket.socket, socket_scope: contextlib.ExitStack
+    ) -> None:
         """Accepts the private debugger connection and waits for guest exit.
 
         Args:
             server: Local listening socket.
+            socket_scope: Owns the accepted socket until VM death or cleanup.
 
         Raises:
             StopError: Startup failed or no exit status could be collected.
@@ -407,16 +411,18 @@ class Guest:
         while True:
             self.poll()
             try:
-                sock, _ = server.accept()
+                guest_socket, _ = server.accept()
                 break
             except TimeoutError:
                 if self.process.poll() is not None:
                     raise _model.StopError(
                         "tracer_error", "Guest failed before JDWP startup"
                     ) from None
+        # Disconnecting can resume a suspended guest. Reap it first.
+        socket_scope.enter_context(guest_socket)
         server.close()
-        with sock:
-            self.recording.run(_wire.Connection(sock, self.poll))
+        self.recording.run(_wire.Connection(guest_socket, self.poll))
+        socket_scope.close()  # Normal return means the VM has died.
         while self.process.poll() is None:
             self.poll()
             time.sleep(0.005)
@@ -442,7 +448,11 @@ class Guest:
         flags = [] if heap == "jvm-default" else [f"-Xmx{heap}m"]
         reason = None
         messages = ()
-        with socket.socket() as server, tempfile.TemporaryFile() as stdin:
+        with (
+            socket.socket() as server,
+            tempfile.TemporaryFile() as stdin,
+            contextlib.ExitStack() as socket_scope,
+        ):
             server.bind(("127.0.0.1", 0))
             server.listen(1)
             port = server.getsockname()[1]
@@ -474,7 +484,7 @@ class Guest:
                 try:
                     os.set_blocking(process.stdout.fileno(), False)
                     os.set_blocking(process.stderr.fileno(), False)
-                    self._listen(server)
+                    self._listen(server, socket_scope)
                 except _model.StopError as stop:
                     reason = stop.args[0]
                     messages = (str(stop.args[-1]),)
