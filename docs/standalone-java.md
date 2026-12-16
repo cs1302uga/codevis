@@ -157,10 +157,23 @@ save containing a set or map requires the existing
 [`java.collections` feature](native-traces.md#java-collections).
 
 Other library object bodies remain unavailable. Generic type labels,
-other logical collection views, input cursors and standalone JSON writers remain
-under development. Input text is sent as UTF-8. An unknown cursor gives
-no evidence of consumption. Use the [core adapter](java-results.md)
+other logical collection views, exact reader positions and standalone
+JSON writers remain under development. Use the [core adapter](java-results.md)
 separately for native trace conversion.
+
+## Standard input
+
+The tracer supplies UTF-8 bytes to each guest. For sequential reads,
+each step records the input file position as a byte upper bound.
+For example, reading just `a` from `a😀` can fetch all five bytes.
+The cursor `("upper_bound", 5, "byte")` leaves open how many of those
+bytes the program used. The tracer samples `final_input` separately
+after the guest exits, even if no step recorded the last read.
+
+An unavailable measurement gives `("unknown", None, None)`. If a sampled
+position moves backward or exceeds the input size, it and later positions
+are unknown. Programs that reposition the input file are outside this
+sequential model. A seek between observations can go undetected.
 
 ## Jobs and resources
 

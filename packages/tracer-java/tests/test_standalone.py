@@ -61,6 +61,21 @@ _SCOPES = r"""public class Scopes {
 class Admission(unittest.TestCase):
     """Checks validation and control flow without starting a JVM."""
 
+    def test_input_bound_unavailable(self) -> None:
+        """Reports missing evidence and rejects nonsequential offsets."""
+        submission = mock.Mock(options=java.SessionOptions().resolve(None))
+        for invalid_offset_bytes in (1, 6):
+            guest = _run.Guest(submission, mock.Mock(), mock.Mock(), 0.0)
+            stream = mock.Mock()
+            stream.tell.side_effect = [2, OSError(), 3, invalid_offset_bytes, 5]
+            guest._stdin = stream
+            guest._stdin_size_bytes = 5
+            self.assertEqual(guest._input_cursor(), ("upper_bound", 2, "byte"))
+            self.assertEqual(guest._input_cursor(), ("unknown", None, None))
+            self.assertEqual(guest._input_cursor(), ("upper_bound", 3, "byte"))
+            self.assertEqual(guest._input_cursor(), ("unknown", None, None))
+            self.assertEqual(guest._input_cursor(), ("unknown", None, None))
+
     def test_incomplete_map(self) -> None:
         """An inconsistent entry chain retains no members or slot charges."""
         connection = mock.Mock(
@@ -1137,6 +1152,59 @@ public class Gap {
         self.assertEqual(absent.phase, "source")
         self.assertEqual(truncated.capture.stdout, (("2",), True))
         self.assertEqual(truncated.reason, "output_limit")
+
+    def test_input_bound(self) -> None:
+        """Keeps buffered byte bounds separate from logical reads."""
+        source = """public class Fetch {
+    public static void main(String[] args) throws Exception {
+        new java.io.StringReader("unused").read();
+        var direct = new java.io.FileInputStream(java.io.FileDescriptor.in);
+        int first = direct.read();
+        int second = System.in.read();
+        System.out.print(first + "," + second);
+    }
+}
+"""
+        jobs = [
+            java.Job.from_text(
+                source,
+                stdin="ab😀\nB\nC",
+                options=java.TraceOptions(breakpoints=lines),
+            )
+            for lines in ((5, 6, 7), (5, 6))
+        ]
+        with java.Session() as session:
+            single_results = [session.trace(job) for job in jobs]
+            batch_results = session.trace_all(jobs)
+
+        # The direct read fetches 'a'. System.in fetches the remaining
+        # nine bytes even though the program only asks for 'b'.
+        before_read = ("upper_bound", 0, "byte")
+        after_direct = ("upper_bound", 1, "byte")
+        after_buffered = ("upper_bound", 10, "byte")
+        expected_cursors = (before_read, after_direct, after_buffered)
+        for results in (single_results, batch_results):
+            for result, cursors in zip(
+                results, (expected_cursors, expected_cursors[:2]), strict=True
+            ):
+                self.assertEqual(result.status, "completed", result.diagnostics)
+                assert result.capture
+                self.assertEqual(
+                    tuple(step.input for step in result.capture.steps), cursors
+                )
+                self.assertEqual(result.capture.final_input, after_buffered)
+                self.assertEqual("".join(result.capture.stdout[0]), "97,98")
+
+        stopped = java.trace(
+            source,
+            stdin=jobs[0].stdin,
+            options=java.TraceOptions(breakpoints=(6, 7), max_snapshots=1),
+        )
+        self.assertEqual(stopped.reason, "snapshot_limit")
+        assert stopped.capture
+        (retained,) = stopped.capture.steps
+        self.assertEqual(retained.input, after_direct)
+        self.assertEqual(stopped.capture.final_input, after_buffered)
 
     def test_stop_before_disconnect(self) -> None:
         """Keeps the debugger connected until the stopped guest is reaped."""

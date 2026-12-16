@@ -34,6 +34,7 @@ class Recording:
         program: _source.Program,
         options: dict[str, Any],
         visible: Callable[[], tuple[int, int]],
+        input_cursor: Callable[[], _model.Cursor],
     ) -> None:
         """Creates an initially empty recording.
 
@@ -41,10 +42,12 @@ class Recording:
             program: Compiled submitted code.
             options: Effective settings.
             visible: Measures retained output before each commit.
+            input_cursor: Measures standard input while the guest is suspended.
         """
         self._program = program
         self._opts = options
         self._visible = visible
+        self._input_cursor = input_cursor
         self._multi = options["multithread"]
         self._chrono = options["all_breakpoints"]
         self._selectors = options["breakpoints"]
@@ -257,7 +260,7 @@ class Recording:
             tuple(threads),
             frames.statics(),
             frames.objects,
-            _model.UNKNOWN,
+            self._input_cursor(),
             self._visible(),
             cause,
             str(triggering_thread_id) if self._multi else None,

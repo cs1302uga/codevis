@@ -75,6 +75,8 @@ A `Capture` has the following attributes.
   the steps. A cursor is `(kind, position, unit)`. For example,
   `("exact", 5, "byte")` records five bytes consumed.
   `("upper_bound", 5, "byte")` records at most five bytes.
+  The [standalone tracer](standalone-java.md#standard-input) uses byte
+  bounds for sequential reads because the JVM can buffer unread input.
   Use `("unknown", None, None)` without reliable evidence.
 - `completeness` is `"complete"`, `"incomplete"` or `"unknown"`.
   `stop_reason` is `None`, `"deadline"`, `"limit"`, `"cancelled"` or
