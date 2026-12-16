@@ -32,7 +32,7 @@ def audit(root: pathlib.Path) -> list[str]:
     registry = agents / "licenses/ATTRIBUTIONS.md"
     lines = registry.read_text(encoding="utf-8").splitlines()
     rows = [
-        [value.strip().strip("`") for value in line.strip("|").split("|")]
+        [cell.strip().strip("`") for cell in line.strip("|").split("|")]
         for line in lines
         if line.startswith("|")
     ]

@@ -11,8 +11,6 @@ from typing import Literal, TypedDict, Unpack
 import codevis_renderer_memory_map as maps
 
 from codevis import _cache, _jobs, _preview, _visualize
-from codevis._jobs import CacheMode, Job, PathInput, Tracer, TraceResult
-from codevis._visualize import Renderer, VisualizationResult
 
 # Only tracers with a global stop switch need exclusive access. Use identity
 # so caller-owned adapters need neither hashing nor equality semantics.
@@ -55,11 +53,11 @@ class Session(contextlib.AbstractContextManager["Session"]):
     def __init__(
         self,
         *,
-        tracer: Tracer | None = None,
+        tracer: _jobs.Tracer | None = None,
         jvm_limit: int | None = None,
-        renderer: Renderer = maps,
-        cache: CacheMode = "off",
-        cache_dir: PathInput | None = None,
+        renderer: _visualize.Renderer = maps,
+        cache: _jobs.CacheMode = "off",
+        cache_dir: _jobs.PathInput | None = None,
     ) -> None:
         """Configures tracing without launching Java or touching storage.
 
@@ -119,7 +117,7 @@ class Session(contextlib.AbstractContextManager["Session"]):
             if self._owns_tracer and self._cancel_all is not None:
                 self._cancel_all()
 
-    def breakpoints(self, job: Job) -> _jobs.BreakpointResult:
+    def breakpoints(self, job: _jobs.Job) -> _jobs.BreakpointResult:
         """Discovers executable lines without running or caching a guest.
 
         Args:
@@ -159,7 +157,7 @@ class Session(contextlib.AbstractContextManager["Session"]):
             self.close()
             raise
 
-    def trace(self, job: Job) -> TraceResult:
+    def trace(self, job: _jobs.Job) -> _jobs.TraceResult:
         """Traces one job with this session's settings.
 
         Args:
@@ -178,7 +176,9 @@ class Session(contextlib.AbstractContextManager["Session"]):
         """
         return self.trace_all((job,))[0]
 
-    def trace_all(self, jobs: Sequence[Job]) -> tuple[TraceResult, ...]:
+    def trace_all(
+        self, jobs: Sequence[_jobs.Job]
+    ) -> tuple[_jobs.TraceResult, ...]:
         """Selects all hits before executing every miss independently.
 
         The preview runs serially. Supplied tracers can run concurrently.
@@ -206,8 +206,8 @@ class Session(contextlib.AbstractContextManager["Session"]):
             raise
 
     def visualize(
-        self, job: Job, **options: Unpack[_Display]
-    ) -> VisualizationResult:
+        self, job: _jobs.Job, **options: Unpack[_Display]
+    ) -> _visualize.VisualizationResult:
         """Captures and draws one job under this session's reuse policy.
 
         Args:
@@ -230,14 +230,14 @@ class Session(contextlib.AbstractContextManager["Session"]):
 
     def visualize_all(
         self,
-        jobs: Sequence[Job],
+        jobs: Sequence[_jobs.Job],
         *,
         step: int = 1,
         theme: Literal["light", "dark"] = "light",
         layout: Literal["desktop", "compact"] = "desktop",
         width: int | None = None,
         allow_incomplete: bool = False,
-    ) -> tuple[VisualizationResult, ...]:
+    ) -> tuple[_visualize.VisualizationResult, ...]:
         """Captures independent jobs and draws their traces in input order.
 
         Args:
@@ -271,7 +271,7 @@ class Session(contextlib.AbstractContextManager["Session"]):
                 allow_incomplete=allow_incomplete,
             )
             if not self._renderer.supports("java"):
-                refusal = VisualizationResult(
+                refusal = _visualize.VisualizationResult(
                     None, _visualize._unsupported("java")
                 )
                 return (refusal,) * len(batch)
@@ -283,7 +283,7 @@ class Session(contextlib.AbstractContextManager["Session"]):
                     drawings.append(self._draw(request.result, options))
             results = _cache.finalize(requests)
             return tuple(
-                VisualizationResult(result, drawing)
+                _visualize.VisualizationResult(result, drawing)
                 for result, drawing in zip(results, drawings, strict=True)
             )
         except KeyboardInterrupt:
@@ -291,7 +291,7 @@ class Session(contextlib.AbstractContextManager["Session"]):
             raise
 
     def _draw(
-        self, result: TraceResult, options: _Display
+        self, result: _jobs.TraceResult, options: _Display
     ) -> maps.RenderResult | None:
         """Preserves completed drawings and stops unfinished rendering.
 
@@ -324,7 +324,7 @@ class Session(contextlib.AbstractContextManager["Session"]):
         )
         return maps.RenderResult("skipped", decision, reason=reason)
 
-    def _validate(self, jobs: Sequence[Job]) -> tuple[Job, ...]:
+    def _validate(self, jobs: Sequence[_jobs.Job]) -> tuple[_jobs.Job, ...]:
         """Validates every position before lookup or execution.
 
         Args:
@@ -341,7 +341,7 @@ class Session(contextlib.AbstractContextManager["Session"]):
             raise RuntimeError("Session is closed")
         batch = tuple(jobs)
         if isinstance(jobs, (str, bytes)) or not all(
-            isinstance(job, Job) for job in batch
+            isinstance(job, _jobs.Job) for job in batch
         ):
             raise TypeError("Expected a sequence of Job instances")
         return batch
@@ -390,7 +390,7 @@ class Session(contextlib.AbstractContextManager["Session"]):
                 with self._budget.reserve() as failure:
                     yield failure
 
-    def _execute(self, request: _cache.Request) -> TraceResult:
+    def _execute(self, request: _cache.Request) -> _jobs.TraceResult:
         """Checks cancellation on the worker thread before and after capture.
 
         Args:
@@ -401,13 +401,13 @@ class Session(contextlib.AbstractContextManager["Session"]):
         """
         with self._admit() as failure:
             if failure:
-                return TraceResult(None, (_diagnostic(failure),), failure)
+                return _jobs.TraceResult(None, (_diagnostic(failure),), failure)
             result = request.execute()
         if self._closed.is_set():
             return dataclasses.replace(result, failure="cancelled")
         return result
 
-    def _capture(self, batch: tuple[Job, ...]) -> list[_cache.Request]:
+    def _capture(self, batch: tuple[_jobs.Job, ...]) -> list[_cache.Request]:
         """Selects hits and runs misses without publishing pending writes.
 
         Args:

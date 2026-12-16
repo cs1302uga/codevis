@@ -58,9 +58,7 @@ trace = core.Trace(
     "java",
     (
         core.Snapshot((core.Thread("t", (before,)),), {"A": array}),
-        core.Snapshot(
-            (core.Thread("t", (after,)),), {"A": array, "B": array}
-        ),
+        core.Snapshot((core.Thread("t", (after,)),), {"A": array, "B": array}),
     ),
 )
 step = trace.snapshot(2)

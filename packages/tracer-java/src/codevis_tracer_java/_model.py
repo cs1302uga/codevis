@@ -1,10 +1,10 @@
 """Inputs and observations for one independent Java execution."""
 
+import dataclasses
 import os
+import pathlib
+import types
 from collections.abc import Mapping
-from dataclasses import dataclass
-from pathlib import Path
-from types import MappingProxyType
 from typing import Any, NamedTuple
 
 LIMITS = {
@@ -42,59 +42,59 @@ _TRACE = {
     "type_style": "fqn",
     "remove_main_args": False,
 }
-type PathLike = str | Path
+type PathLike = str | pathlib.Path
 type Stream = tuple[tuple[str, ...], bool]
 type Call = tuple[str, str, dict[str, tuple], str, int | None]
 type Cursor = tuple[str, int | None, str | None]
 UNKNOWN: Cursor = ("unknown", None, None)
 
 
-def _validate(name: str, value: Any, default: Any) -> None:
+def _validate(name: str, setting: Any, default: Any) -> None:
     """Checks one explicit setting before any process starts.
 
     Args:
         name: Option key.
-        value: Explicit value.
+        setting: Explicit value.
         default: Built-in value indicating its type.
 
     Raises:
         TypeError: Wrong argument type.
         ValueError: Invalid selection or nonpositive number.
     """
-    if name in LIMITS and value is None:
+    if name in LIMITS and setting is None:
         return
-    if name == "guest_heap_mib" and value == "jvm-default":
+    if name == "guest_heap_mib" and setting == "jvm-default":
         return
     if name == "jdk_home":
-        if not isinstance(value, str | Path):
+        if not isinstance(setting, str | pathlib.Path):
             raise TypeError(name)
         return
-    if type(value) is not type(default):
+    if type(setting) is not type(default):
         raise TypeError(name)
-    if type(default) is int and value <= 0:
+    if type(default) is int and setting <= 0:
         raise ValueError(name)
-    if name == "inspection" and value not in ("TRUSTED", "FIELDS"):
+    if name == "inspection" and setting not in ("TRUSTED", "FIELDS"):
         raise ValueError(name)
-    if name == "type_style" and value not in ("simple", "fqn"):
+    if name == "type_style" and setting not in ("simple", "fqn"):
         raise ValueError(name)
     if name in ("source_roots", "class_path") and not all(
-        isinstance(x, str | Path) for x in value
+        isinstance(x, str | pathlib.Path) for x in setting
     ):
         raise TypeError(name)
     if name == "breakpoints":
-        for item in value:
-            if type(item) is int:
-                if item <= 0:
+        for selector in setting:
+            if type(selector) is int:
+                if selector <= 0:
                     raise ValueError(name)
-            elif isinstance(item, str):
-                file, _, line = item.rpartition(":")
-                if not file or not line.isdecimal() or int(line) <= 0:
+            elif isinstance(selector, str):
+                source_file, _, line = selector.rpartition(":")
+                if not source_file or not line.isdecimal() or int(line) <= 0:
                     raise ValueError(name)
             else:
                 raise TypeError(name)
 
 
-@dataclass(frozen=True, init=False, slots=True)
+@dataclasses.dataclass(frozen=True, init=False, slots=True)
 class _Options:
     """Keeps explicit overrides separate from inherited limits.
 
@@ -119,15 +119,15 @@ class _Options:
             | _RESOURCE
             | (_SESSION if isinstance(self, SessionOptions) else _TRACE)
         )
-        for name, value in kwargs.items():
+        for name, setting in kwargs.items():
             if name == "heap_mib":
                 raise TypeError(
                     "Use guest_heap_mib, compiler_heap_mib or worker_heap_mib"
                 )
             if name not in allowed:
                 raise TypeError(f"Unsupported option {name}")
-            _validate(name, value, allowed[name])
-        object.__setattr__(self, "values", MappingProxyType(kwargs))
+            _validate(name, setting, allowed[name])
+        object.__setattr__(self, "values", types.MappingProxyType(kwargs))
 
 
 class TraceOptions(_Options):
@@ -154,7 +154,7 @@ class SessionOptions(_Options):
         return settings
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class Job:
     """An immutable request. File inputs are read at submission time.
 
@@ -184,7 +184,7 @@ class Job:
         if self.source is not None and not isinstance(self.source, str):
             raise TypeError("source")
         if not isinstance(self.paths, tuple) or not all(
-            isinstance(x, str | Path) for x in self.paths
+            isinstance(x, str | pathlib.Path) for x in self.paths
         ):
             raise TypeError("paths")
         if (self.source is None) != bool(self.paths):

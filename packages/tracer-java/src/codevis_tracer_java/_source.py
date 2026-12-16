@@ -1,15 +1,15 @@
 """Prepare submitted sources and read executable locations from javac output."""
 
+import dataclasses
+import io
 import os
+import pathlib
 import posixpath
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
-from io import BytesIO
-from pathlib import Path
 from typing import Any
 
-from ._model import Job, Location, StopError
+from codevis_tracer_java import _model
 
 _MARK = re.compile(
     r"(?:\A|(?<=[\r\n\x85\u2028\u2029]))//[ \t]*[-=]{3,}[ \t]*"
@@ -28,7 +28,7 @@ _DECL = re.compile(
 _MAIN = {"([Ljava/lang/String;)V", "()V"}
 
 
-@dataclass
+@dataclasses.dataclass
 class Submission:
     """Source bytes fixed for one submission.
 
@@ -40,7 +40,7 @@ class Submission:
         sources: Text indexed by package-relative debug path.
     """
 
-    job: Job
+    job: _model.Job
     options: dict[str, Any]
     code: str
     files: dict[str, str]
@@ -61,18 +61,20 @@ def _public(text: str) -> str:
     """
     depth = 0
     names = []
-    for m in _DECL.finditer(text):
-        if m[1]:
+    for declaration in _DECL.finditer(text):
+        if declaration[1]:
             if not depth:
-                names.append(m[1])
+                names.append(declaration[1])
         else:
-            depth += 1 if m[0] == "{" else -1
+            depth += 1 if declaration[0] == "{" else -1
     if len(names) != 1:
-        raise StopError("compile_error", "Expected one public top-level type")
+        raise _model.StopError(
+            "compile_error", "Expected one public top-level type"
+        )
     return names[0] + ".java"
 
 
-def prepare(job: Job, options: dict[str, Any]) -> Submission:
+def prepare(job: _model.Job, options: dict[str, Any]) -> Submission:
     """Reads inputs and normalizes source paths before creating a workspace.
 
     Args:
@@ -87,23 +89,29 @@ def prepare(job: Job, options: dict[str, Any]) -> Submission:
         StopError: A source limit or content error prevents compilation.
     """
     for key in ("source_roots", "class_path"):
-        options[key] = tuple(Path(p).resolve() for p in options[key])
+        options[key] = tuple(pathlib.Path(p).resolve() for p in options[key])
     cap = options["max_source_bytes"]
     items = []
-    size = 0
+    total_bytes = 0
     if job.source is not None:
         items.append(("", job.source))
-        size = len(job.source.encode())
+        total_bytes = len(job.source.encode())
     else:
         for path in job.paths:
-            with Path(path).open("rb") as f:
-                data = f.read() if cap is None else f.read(cap - size + 1)
-            size += len(data)
-            if cap and size > cap:
-                raise StopError("source_limit")
-            items.append((Path(path).name, data.decode("utf-8")))
-    if cap and size > cap:
-        raise StopError("source_limit")
+            with pathlib.Path(path).open("rb") as source_stream:
+                source_bytes = (
+                    source_stream.read()
+                    if cap is None
+                    else source_stream.read(cap - total_bytes + 1)
+                )
+            total_bytes += len(source_bytes)
+            if cap and total_bytes > cap:
+                raise _model.StopError("source_limit")
+            items.append(
+                (pathlib.Path(path).name, source_bytes.decode("utf-8"))
+            )
+    if cap and total_bytes > cap:
+        raise _model.StopError("source_limit")
     code = items[0][1]
     if len(items) == 1:
         markers = list(_MARK.finditer(code))
@@ -122,7 +130,7 @@ def prepare(job: Job, options: dict[str, Any]) -> Submission:
     else:
         code = "".join(f"// --- {name} ---\n{body}" for name, body in items)
     if options["max_source_files"] and len(items) > options["max_source_files"]:
-        raise StopError("source_file_limit")
+        raise _model.StopError("source_file_limit")
     files = {}
     sources = {}
     for name, body in items:
@@ -145,7 +153,7 @@ def prepare(job: Job, options: dict[str, Any]) -> Submission:
             or path in files
             or debug in sources
         ):
-            raise StopError(
+            raise _model.StopError(
                 "compile_error", f"Invalid or duplicate source path {name}"
             )
         files[path] = body
@@ -153,14 +161,14 @@ def prepare(job: Job, options: dict[str, Any]) -> Submission:
     return Submission(job, options, code, files, sources)
 
 
-class Reader(BytesIO):
+class Reader(io.BytesIO):
     """Big-endian reader shared by class file and debugger messages."""
 
-    def take(self, n: int) -> bytes:
+    def take(self, byte_count: int) -> bytes:
         """Reads one fixed-size field.
 
         Args:
-            n: Required byte count.
+            byte_count: Required byte count.
 
         Returns:
             The complete field.
@@ -168,21 +176,21 @@ class Reader(BytesIO):
         Raises:
             ValueError: Truncated data.
         """
-        b = self.read(n)
-        if len(b) != n:
+        chunk = self.read(byte_count)
+        if len(chunk) != byte_count:
             raise ValueError("Truncated Java data")
-        return b
+        return chunk
 
-    def num(self, n: int = 2) -> int:
+    def num(self, byte_count: int = 2) -> int:
         """Reads a big-endian unsigned field.
 
         Args:
-            n: Byte width.
+            byte_count: Byte width.
 
         Returns:
             The decoded number.
         """
-        return int.from_bytes(self.take(n), "big")
+        return int.from_bytes(self.take(byte_count), "big")
 
     def attributes(self, pool: dict[int, str]) -> dict[str, Reader]:
         """Reads length-delimited class file attributes.
@@ -200,13 +208,13 @@ class Reader(BytesIO):
         return result
 
 
-@dataclass
+@dataclasses.dataclass
 class ClassFile:
     """Compiled class metadata in declaration order.
 
     Attributes:
         name: Binary class name.
-        file: Debug path relative to its package root.
+        source_path: Debug path relative to its package root.
         methods: Line and bytecode offset pairs by name and descriptor.
         empty: Methods whose only instruction is a void return.
         modifiers: Source ranges and finality by method, name and parameter
@@ -215,7 +223,7 @@ class ClassFile:
     """
 
     name: str
-    file: str
+    source_path: str
     methods: dict[tuple[str, str], list[tuple[int, int]]]
     empty: set[tuple[str, str]]
     modifiers: (
@@ -263,7 +271,7 @@ class ClassFile:
         return candidates.pop() if len(candidates) == 1 else None
 
 
-def read_class(path: Path, root: Path) -> ClassFile:
+def read_class(path: pathlib.Path, root: pathlib.Path) -> ClassFile:
     """Decodes SourceFile and Code.LineNumberTable without loading a class.
 
     Args:
@@ -276,11 +284,11 @@ def read_class(path: Path, root: Path) -> ClassFile:
     Raises:
         ValueError: Invalid class header or truncated data.
     """
-    r = Reader(path.read_bytes())
-    if r.num(4) != 0xCAFEBABE:
+    reader = Reader(path.read_bytes())
+    if reader.num(4) != 0xCAFEBABE:
         raise ValueError("Invalid class file")
-    r.take(4)
-    count = r.num()
+    reader.take(4)
+    count = reader.num()
     pool = {}
     widths = {
         3: 4,
@@ -300,26 +308,26 @@ def read_class(path: Path, root: Path) -> ClassFile:
         19: 2,
         20: 2,
     }
-    i = 1
-    while i < count:
-        tag = r.num(1)
+    pool_index = 1
+    while pool_index < count:
+        tag = reader.num(1)
         if tag == 1:
-            raw = r.take(r.num()).replace(b"\xc0\x80", b"\0")
-            pool[i] = raw.decode("utf-8", "surrogatepass")
+            raw = reader.take(reader.num()).replace(b"\xc0\x80", b"\0")
+            pool[pool_index] = raw.decode("utf-8", "surrogatepass")
         else:
-            r.take(widths[tag])
-        i += 2 if tag in (5, 6) else 1
-    r.take(6)
-    r.take(2 * r.num())
-    for _ in range(r.num()):
-        r.take(6)
-        r.attributes(pool)
+            reader.take(widths[tag])
+        pool_index += 2 if tag in (5, 6) else 1
+    reader.take(6)
+    reader.take(2 * reader.num())
+    for _ in range(reader.num()):
+        reader.take(6)
+        reader.attributes(pool)
     methods = {}
     empty = set()
-    for _ in range(r.num()):
-        r.take(2)
-        key = pool[r.num()], pool[r.num()]
-        code = r.attributes(pool).get("Code")
+    for _ in range(reader.num()):
+        reader.take(2)
+        key = pool[reader.num()], pool[reader.num()]
+        code = reader.attributes(pool).get("Code")
         if code is None:
             continue
         code.take(4)
@@ -333,12 +341,12 @@ def read_class(path: Path, root: Path) -> ClassFile:
                 offset = lines.num()
                 rows.append((lines.num(), offset))
     name = path.relative_to(root).with_suffix("").as_posix()
-    source = pool[r.attributes(pool)["SourceFile"].num()]
-    file = posixpath.join(posixpath.dirname(name), source)
-    return ClassFile(name.replace("/", "."), file, methods, empty)
+    source = pool[reader.attributes(pool)["SourceFile"].num()]
+    source_path = posixpath.join(posixpath.dirname(name), source)
+    return ClassFile(name.replace("/", "."), source_path, methods, empty)
 
 
-@dataclass
+@dataclasses.dataclass
 class Program:
     """Class files for the entry and submitted code only.
 
@@ -352,7 +360,7 @@ class Program:
     main: ClassFile
     descriptor: str
 
-    def locations(self) -> tuple[Location, ...]:
+    def locations(self) -> tuple[_model.Location, ...]:
         """Lists the executable lines of each submitted class.
 
         Returns:
@@ -361,7 +369,7 @@ class Program:
         return tuple(
             sorted(
                 {
-                    Location(c.file, line)
+                    _model.Location(c.source_path, line)
                     for c in self.classes.values()
                     for rows in c.methods.values()
                     for line, _ in rows
@@ -371,7 +379,7 @@ class Program:
 
 
 def program(
-    sub: Submission, root: Path, checkpoint: Callable[[], None]
+    sub: Submission, root: pathlib.Path, checkpoint: Callable[[], None]
 ) -> Program:
     """Selects an entry point in the first eligible submitted file.
 
@@ -388,30 +396,32 @@ def program(
     """
     classes = {}
     for path in sorted(root.rglob("*.class")):
-        c = read_class(path, root)
+        compiled_class = read_class(path, root)
         checkpoint()
-        if c.file in sub.sources:
-            classes[c.name] = c
-    for file in sub.sources:
+        if compiled_class.source_path in sub.sources:
+            classes[compiled_class.name] = compiled_class
+    for source_path in sub.sources:
         entries = [
-            (c, sig)
-            for c in classes.values()
-            if c.file == file
-            and not re.search(r"\$\d", c.name)
-            and sub.job.main_class in (None, c.name)
-            for name, sig in c.methods
-            if name == "main" and sig in _MAIN
+            (candidate, signature)
+            for candidate in classes.values()
+            if candidate.source_path == source_path
+            and not re.search(r"\$\d", candidate.name)
+            and sub.job.main_class in (None, candidate.name)
+            for name, signature in candidate.methods
+            if name == "main" and signature in _MAIN
         ]
         if len(entries) == 1:
             return Program(classes, *entries[0])
         if entries:
-            raise StopError("compile_error", f"Ambiguous main in {file}")
-    raise StopError(
+            raise _model.StopError(
+                "compile_error", f"Ambiguous main in {source_path}"
+            )
+    raise _model.StopError(
         "compile_error", "No matching main method in submitted sources"
     )
 
 
-def classpath(sub: Submission, output: Path) -> str:
+def classpath(sub: Submission, output: pathlib.Path) -> str:
     """Builds a class lookup path independent of host CLASSPATH.
 
     Args:

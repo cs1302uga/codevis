@@ -75,8 +75,8 @@ def check(base: str | None) -> list[str]:
         if name not in DIGESTS or mode != "100644" or stage != "0":
             errors.append(f"{name}: expected a regular document")
             continue
-        data = subprocess.check_output(["git", "cat-file", "blob", oid])
-        if hashlib.sha256(data).hexdigest() != DIGESTS[name]:
+        blob_bytes = subprocess.check_output(["git", "cat-file", "blob", oid])
+        if hashlib.sha256(blob_bytes).hexdigest() != DIGESTS[name]:
             errors.append(f"{name}: frozen document changed")
     return errors
 

@@ -3,6 +3,7 @@
 import codecs
 import json
 import os
+import pathlib
 import socket
 import subprocess
 import sys
@@ -10,13 +11,9 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from pathlib import Path
 from typing import IO
 
-from ._debug import Recording
-from ._model import UNKNOWN, Capture, Context, Result, StopError, Stream
-from ._source import Program, Submission, classpath
-from ._wire import Connection, ProtocolError
+from codevis_tracer_java import _debug, _model, _source, _wire
 
 _JVM_PATHS = (
     "lib/server/libjvm.dylib",
@@ -37,8 +34,11 @@ def _finish(proc: subprocess.Popen) -> None:
 
 
 def compile_java(
-    sub: Submission, work: Path, java: Path, closed: threading.Event
-) -> Path:
+    sub: _source.Submission,
+    work: pathlib.Path,
+    java: pathlib.Path,
+    closed: threading.Event,
+) -> pathlib.Path:
     """Runs javac with private output and disabled annotation processing.
 
     Args:
@@ -73,7 +73,7 @@ def compile_java(
         "-processorpath",
         "",
         "-classpath",
-        classpath(sub, output),
+        _source.classpath(sub, output),
         "-sourcepath",
         roots,
         "-Xprefer:source",
@@ -87,20 +87,22 @@ def compile_java(
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-    ) as p:
+    ) as compiler:
         try:
             while True:
                 if closed.is_set():
-                    raise StopError("cancelled")
+                    raise _model.StopError("cancelled")
                 try:
-                    data = p.communicate(timeout=0.1)[0]
+                    compiler_output = compiler.communicate(timeout=0.1)[0]
                     break
                 except subprocess.TimeoutExpired:
                     continue
         finally:
-            _finish(p)
-    if p.returncode:
-        message = data.decode("utf-8", "replace").replace(str(src) + os.sep, "")
+            _finish(compiler)
+    if compiler.returncode:
+        message = compiler_output.decode("utf-8", "replace").replace(
+            str(src) + os.sep, ""
+        )
         lines = message.splitlines()
         exhaustion = "java.lang.OutOfMemoryError: Java heap space"
         if (
@@ -111,23 +113,24 @@ def compile_java(
             and any(line.startswith("\tat jdk.compiler/") for line in lines)
             and "error:" not in message
         ):
-            raise StopError(
+            raise _model.StopError(
                 "compiler_heap_limit",
                 f"Compiler heap limit {heap} MiB reached before "
                 "source validity could be established.",
             )
-        raise StopError(
+        raise _model.StopError(
             "compile_error",
-            message.strip() or f"javac exited with status {p.returncode}",
+            message.strip()
+            or f"javac exited with status {compiler.returncode}",
         )
     return output
 
 
 def analyze_locals(
-    sub: Submission,
-    program: Program,
-    work: Path,
-    java: Path,
+    sub: _source.Submission,
+    program: _source.Program,
+    work: pathlib.Path,
+    java: pathlib.Path,
     checkpoint: Callable[[], None],
 ) -> str | None:
     """Attaches source modifiers while the compiler's JVM slot is free.
@@ -153,7 +156,7 @@ def analyze_locals(
         if any(token in source for token in ("final", "\\u", "try"))
     }
     for compiled in program.classes.values():
-        compiled.is_plain = compiled.file not in sources
+        compiled.is_plain = compiled.source_path not in sources
     if not sources:
         return None
     environment = os.environ.copy()
@@ -177,7 +180,7 @@ def analyze_locals(
     command = [
         sys.executable,
         "-IB",
-        Path(__file__).with_name("_declarations.py"),
+        pathlib.Path(__file__).with_name("_declarations.py"),
         library,
         str(sub.options["worker_heap_mib"]),
     ]
@@ -231,13 +234,20 @@ def analyze_locals(
                 (first, last, is_final)
             )
         for compiled in program.classes.values():
-            if compiled.file == path:
+            if compiled.source_path == path:
                 compiled.modifiers = modifiers
     return quality
 
 
 class _Output:
-    """Collects a bounded stream as text chunks without newline translation."""
+    """Collects a bounded stream as text chunks without newline translation.
+
+    Attributes:
+        limit_bytes: Maximum raw bytes to retain, or None for no limit.
+        chunks: Decoded text in arrival order.
+        byte_count: Number of retained bytes before decoding.
+        is_truncated: Whether the stream exceeded its byte limit.
+    """
 
     def __init__(self, limit: int | None) -> None:
         """Creates an empty stream.
@@ -245,45 +255,52 @@ class _Output:
         Args:
             limit: Maximum retained raw bytes or None.
         """
-        self.limit = limit
+        self.limit_bytes = limit
         self.chunks: list[str] = []
-        self.count = 0
-        self.truncated = False
+        self.byte_count = 0
+        self.is_truncated = False
         self._decode = codecs.getincrementaldecoder("utf-8")("replace")
 
-    def drain(self, pipe: IO[bytes], *, startup: bool = False) -> None:
+    def drain(self, pipe: IO[bytes], *, is_startup: bool = False) -> None:
         """Consumes currently available bytes without waiting on the guest.
 
         Args:
             pipe: Nonblocking stdout or stderr.
-            startup: Verify JVM option notices before the VM can run user code.
+            is_startup: Check JVM option notices before guest code runs.
         """
         for _ in range(32):
-            data = pipe.read(65536)
-            if not data:
+            chunk_bytes = pipe.read(65536)
+            if not chunk_bytes:
                 break
-            if startup:
+            if is_startup:
                 for name in (
                     "JDK_JAVA_OPTIONS",
                     "JAVA_TOOL_OPTIONS",
                     "_JAVA_OPTIONS",
                 ):
-                    value = os.environ.get(name)
-                    if value is not None:
+                    option_text = os.environ.get(name)
+                    if option_text is not None:
                         prefix = "NOTE: " if name == "JDK_JAVA_OPTIONS" else ""
-                        notice = f"{prefix}Picked up {name}: {value}".encode()
+                        notice = (
+                            f"{prefix}Picked up {name}: {option_text}".encode()
+                        )
                         for ending in (b"\r\n", b"\n"):
-                            data = data.removeprefix(notice + ending)
-            if self.limit is not None and self.count + len(data) > self.limit:
-                self.truncated = True
-                data = data[: self.limit - self.count]
-            self.count += len(data)
-            if chunk := self._decode.decode(data):
+                            chunk_bytes = chunk_bytes.removeprefix(
+                                notice + ending
+                            )
+            if (
+                self.limit_bytes is not None
+                and self.byte_count + len(chunk_bytes) > self.limit_bytes
+            ):
+                self.is_truncated = True
+                chunk_bytes = chunk_bytes[: self.limit_bytes - self.byte_count]
+            self.byte_count += len(chunk_bytes)
+            if chunk := self._decode.decode(chunk_bytes):
                 self.chunks.append(chunk)
-            if self.truncated:
+            if self.is_truncated:
                 break
 
-    def finish(self) -> Stream:
+    def finish(self) -> _model.Stream:
         """Flushes a possible incomplete final UTF-8 character.
 
         Returns:
@@ -291,18 +308,31 @@ class _Output:
         """
         if tail := self._decode.decode(b"", final=True):
             self.chunks.append(tail)
-        return tuple(self.chunks), self.truncated
+        return tuple(self.chunks), self.is_truncated
 
 
 class Guest:
-    """Coordinates the event loop with deadlines, streams and cleanup."""
+    """Coordinates the event loop with deadlines, streams and cleanup.
+
+    Attributes:
+        submission: Inputs fixed before compilation.
+        program: Compiled classes and selected entry point.
+        closed: Shared session cancellation signal.
+        start_seconds: Monotonic clock reading at trace entry.
+        timeout_ms: Tracing deadline interval, or None when disabled.
+        stdout: Bounded output from the guest.
+        stderr: Bounded error stream from the guest.
+        recording: Observations collected by the debugger.
+        process: Guest process available after launch and cleaned up by run.
+        exit_code: Observed process exit status, or None if unknown.
+    """
 
     def __init__(
         self,
-        sub: Submission,
-        compiled: Program,
+        sub: _source.Submission,
+        compiled: _source.Program,
         closed: threading.Event,
-        start: float,
+        start_seconds: float,
     ) -> None:
         """Initializes the tracing clock and recording.
 
@@ -310,19 +340,19 @@ class Guest:
             sub: Fixed request.
             compiled: Submitted classes and entry.
             closed: Session cancellation flag.
-            start: Monotonic trace phase start.
+            start_seconds: Monotonic trace phase start.
         """
-        self.sub = sub
+        self.submission = sub
         self.program = compiled
         self.closed = closed
-        self.start = start
+        self.start_seconds = start_seconds
         opts = sub.options
-        self.timeout = opts["timeout_ms"]
-        self.out = _Output(opts["max_output_bytes"])
-        self.err = _Output(opts["max_output_bytes"])
-        self.rec = Recording(compiled, opts, self.visible)
+        self.timeout_ms = opts["timeout_ms"]
+        self.stdout = _Output(opts["max_output_bytes"])
+        self.stderr = _Output(opts["max_output_bytes"])
+        self.recording = _debug.Recording(compiled, opts, self.visible)
         self.process: subprocess.Popen[bytes]
-        self.code: int | None = None
+        self.exit_code: int | None = None
 
     def poll(self) -> None:
         """Services both pipes and checks for an interrupted request.
@@ -330,19 +360,28 @@ class Guest:
         Raises:
             StopError: Cancellation, timeout or excess output.
         """
-        p = self.process
-        assert p.stdout and p.stderr
-        self.out.drain(p.stdout)
-        self.err.drain(p.stderr, startup=not self.rec.started)
+        process = self.process
+        assert process.stdout and process.stderr
+        self.stdout.drain(process.stdout)
+        self.stderr.drain(
+            process.stderr, is_startup=not self.recording.has_started
+        )
         if self.closed.is_set():
-            raise StopError("cancelled")
-        if self.out.truncated or self.err.truncated:
-            raise StopError("output_limit")
-        now = time.monotonic()
-        if self.timeout and (now - self.start) * 1000 >= self.timeout:
-            raise StopError("timeout")
-        if self.rec.exit_due and now >= self.rec.exit_due and p.poll() is None:
-            raise StopError(
+            raise _model.StopError("cancelled")
+        if self.stdout.is_truncated or self.stderr.is_truncated:
+            raise _model.StopError("output_limit")
+        now_seconds = time.monotonic()
+        if (
+            self.timeout_ms
+            and (now_seconds - self.start_seconds) * 1000 >= self.timeout_ms
+        ):
+            raise _model.StopError("timeout")
+        if (
+            self.recording.exit_due_seconds
+            and now_seconds >= self.recording.exit_due_seconds
+            and process.poll() is None
+        ):
+            raise _model.StopError(
                 "guest_exit", "Guest exit status unavailable after 30 s"
             )
 
@@ -353,7 +392,7 @@ class Guest:
             Visible chunk counts for both streams.
         """
         self.poll()
-        return len(self.out.chunks), len(self.err.chunks)
+        return len(self.stdout.chunks), len(self.stderr.chunks)
 
     def _listen(self, server: socket.socket) -> None:
         """Accepts the private debugger connection and waits for guest exit.
@@ -372,19 +411,21 @@ class Guest:
                 break
             except TimeoutError:
                 if self.process.poll() is not None:
-                    raise StopError(
+                    raise _model.StopError(
                         "tracer_error", "Guest failed before JDWP startup"
                     ) from None
         server.close()
         with sock:
-            self.rec.run(Connection(sock, self.poll))
+            self.recording.run(_wire.Connection(sock, self.poll))
         while self.process.poll() is None:
             self.poll()
             time.sleep(0.005)
-        self.code = self.process.returncode
+        self.exit_code = self.process.returncode
         self.poll()
 
-    def run(self, work: Path, java: Path, context: Context) -> Result:
+    def run(
+        self, work: pathlib.Path, java: pathlib.Path, context: _model.Context
+    ) -> _model.Result:
         """Starts one dedicated guest and returns only fully committed steps.
 
         Args:
@@ -395,8 +436,8 @@ class Guest:
         Returns:
             Typed success, stop or failure after process cleanup.
         """
-        opts = self.sub.options
-        job = self.sub.job
+        opts = self.submission.options
+        job = self.submission.job
         heap = opts["guest_heap_mib"]
         flags = [] if heap == "jvm-default" else [f"-Xmx{heap}m"]
         reason = None
@@ -416,7 +457,7 @@ class Guest:
                 *flags,
                 debug,
                 "-cp",
-                classpath(self.sub, work / "classes"),
+                _source.classpath(self.submission, work / "classes"),
                 self.program.main.name,
                 *job.args,
             ]
@@ -427,39 +468,44 @@ class Guest:
                 stderr=subprocess.PIPE,
                 cwd=work,
                 bufsize=0,
-            ) as p:
-                self.process = p
-                assert p.stdout and p.stderr
+            ) as process:
+                self.process = process
+                assert process.stdout and process.stderr
                 try:
-                    os.set_blocking(p.stdout.fileno(), False)
-                    os.set_blocking(p.stderr.fileno(), False)
+                    os.set_blocking(process.stdout.fileno(), False)
+                    os.set_blocking(process.stderr.fileno(), False)
                     self._listen(server)
-                except StopError as stop:
+                except _model.StopError as stop:
                     reason = stop.args[0]
                     messages = (str(stop.args[-1]),)
                 except (
                     EOFError,
-                    ProtocolError,
+                    _wire.ProtocolError,
                     ConnectionError,
                     TimeoutError,
                 ) as exc:
                     reason = "tracer_error"
                     messages = (f"Debugger disconnected or failed ({exc!r})",)
                 finally:
-                    elapsed = int((time.monotonic() - self.start) * 1000)
-                    _finish(p)
-                    self.out.drain(p.stdout)
-                    self.err.drain(p.stderr)
-        stdout = self.out.finish()
-        stderr = self.err.finish()
-        rec = self.rec
+                    elapsed_ms = int(
+                        (time.monotonic() - self.start_seconds) * 1000
+                    )
+                    _finish(process)
+                    self.stdout.drain(process.stdout)
+                    self.stderr.drain(process.stderr)
+        stdout = self.stdout.finish()
+        stderr = self.stderr.finish()
+        rec = self.recording
         status = "completed"
         stop_tag = None
-        outcome = ("unknown", None) if rec.started else None
+        outcome = ("unknown", None) if rec.has_started else None
         if rec.exception:
             outcome = ("uncaught_exception", rec.exception)
-        elif self.code is not None:
-            outcome = ("success" if self.code == 0 else "nonzero_exit", None)
+        elif self.exit_code is not None:
+            outcome = (
+                "success" if self.exit_code == 0 else "nonzero_exit",
+                None,
+            )
         if reason == "cancelled":
             status = stop_tag = "cancelled"
         elif reason == "tracer_error":
@@ -469,16 +515,16 @@ class Guest:
             stop_tag = "deadline" if reason == "timeout" else "limit"
         elif rec.exception:
             status, reason = "failed", "guest_exception"
-        elif self.code != 0:
+        elif self.exit_code != 0:
             status, reason = "failed", "guest_exit"
         counts = context.counters
         counts.update(
-            elapsedMillis=elapsed,
+            elapsedMillis=elapsed_ms,
             snapshotsCaptured=rec.captured,
             snapshotsRetained=len(rec.steps),
             retainedBytes=rec.retained,
-            stdoutBytes=self.out.count,
-            stderrBytes=self.err.count,
+            stdoutBytes=self.stdout.byte_count,
+            stderrBytes=self.stderr.byte_count,
         )
         if reason in (
             "snapshot_byte_limit",
@@ -490,21 +536,21 @@ class Guest:
         ):
             counts["droppedSnapshots"] = 1
         capture = None
-        if rec.started:
-            capture = Capture(
+        if rec.has_started:
+            capture = _model.Capture(
                 tuple(rec.steps.values()),
                 stdout,
                 stderr,
-                UNKNOWN,
+                _model.UNKNOWN,
                 "complete" if status == "completed" else "incomplete",
                 stop_tag,
                 {"engine": "codevis-tracer-java"},
                 opts["multithread"],
             )
             context = context._replace(
-                code=self.sub.code,
-                sources=self.sub.sources,
-                entry_file=self.program.main.file,
+                code=self.submission.code,
+                sources=self.submission.sources,
+                entry_file=self.program.main.source_path,
                 stdin=job.stdin,
                 uncaptured_output=None,
             )
@@ -512,7 +558,7 @@ class Guest:
             context = context._replace(
                 uncaptured_output=("".join(stdout[0]), "".join(stderr[0]))
             )
-        return Result(
+        return _model.Result(
             status,
             reason,
             "trace",
@@ -520,6 +566,6 @@ class Guest:
             messages,
             None,
             outcome,
-            self.code,
+            self.exit_code,
             context,
         )

@@ -26,16 +26,18 @@ tuple shapes and allowed tags. Supply all four attributes of `Result`.
 For example, a compilation error leaves the caller with diagnostics.
 
 ```python
-from types import SimpleNamespace
+import types
 
 from codevis_core import java
 
-result = java.adapt(SimpleNamespace(
-    capture=None,
-    diagnostics=("Main.java:3: cannot find symbol",),
-    label_quality=None,
-    guest_outcome=None,
-))
+result = java.adapt(
+    types.SimpleNamespace(
+        capture=None,
+        diagnostics=("Main.java:3: cannot find symbol",),
+        label_quality=None,
+        guest_outcome=None,
+    )
+)
 assert result.trace is None
 assert result.diagnostics == ("Main.java:3: cannot find symbol",)
 ```
@@ -217,10 +219,14 @@ first map value below refer to the same boxed integer.
 ```python
 objects = {
     "s": ("set", "LinkedHashSet", (("ref", "v"),)),
-    "m": ("map", "LinkedHashMap", (
-        (("ref", "k"), ("ref", "v")),
-        (("null", "String"), ("null", "Integer")),
-    )),
+    "m": (
+        "map",
+        "LinkedHashMap",
+        (
+            (("ref", "k"), ("ref", "v")),
+            (("null", "String"), ("null", "Integer")),
+        ),
+    ),
     "k": ("string", "String", "first"),
     "v": ("box", "Integer", 17),
 }
