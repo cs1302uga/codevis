@@ -181,6 +181,7 @@ class Recording:
         frames = self._frames
         frames.objects = {}
         frames.elements = 0
+        frames.string_bytes = 0
         details = {}
         threads = []
         trigger = ()
@@ -237,10 +238,9 @@ class Recording:
             details if self._multi else None,
         )
         # Count internal data only. Output chunks are shared by prefix.
-        units = 256 + 128 * len(frames.objects) + 64 * frames.elements
         raw = json.dumps(step, ensure_ascii=False, separators=(",", ":"))
         chars = len(raw.encode("utf-16-le", "surrogatepass")) // 2
-        size = max(units, 3 * chars)
+        size = max(frames.minimum_bytes, 3 * chars)
         check(self._opts, "max_snapshot_bytes", size, "snapshot_byte_limit")
         key = None
         if not self._chrono and not (
