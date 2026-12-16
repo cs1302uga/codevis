@@ -370,13 +370,13 @@ def _fingerprint(paths: list[pathlib.Path]) -> str:
 
 
 def prepare(
-    job: _jobs.Job, *, identify: bool = True
+    job: _jobs.Job, *, should_identify: bool = True
 ) -> tuple[_jobs.CacheIdentity | None, Callable[[], _jobs.TraceResult]]:
     """Binds lookup and execution to the same in-memory source bundle.
 
     Args:
         job: One validated tracing request.
-        identify: Check the toolchain for explicit reuse or refresh.
+        should_identify: Check the toolchain for explicit reuse or refresh.
 
     Returns:
         Optional build and input evidence and a single-use execution.
@@ -393,7 +393,7 @@ def prepare(
     engine = _engine(job.options)
     java, jar, roots, env, _ = engine
     # Discovered sources can be absent from the engine's source inventory.
-    initial = jar.stat() if identify and not roots else None
+    initial = jar.stat() if should_identify and not roots else None
     with jar.open("rb") as jar_stream:
         # Check identity by handle, but compare timestamps only path to path.
         if initial is not None and not os.path.samestat(

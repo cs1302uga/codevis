@@ -273,7 +273,9 @@ def _prepare(
     """
     notices = []
     if tracer is None:
-        identity, execute = _preview.prepare(job, identify=root is not None)
+        identity, execute = _preview.prepare(
+            job, should_identify=root is not None
+        )
     else:
         execute = functools.partial(tracer, job)
         if root is None:
