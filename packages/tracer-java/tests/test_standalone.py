@@ -16,7 +16,7 @@ from typing import Any
 from unittest import mock
 
 import codevis_tracer_java as java
-from codevis_tracer_java import _frames, _model, _run, _source, _wire
+from codevis_tracer_java import _debug, _frames, _model, _run, _source, _wire
 
 _SOURCE = """public class Demo {
     static int twice(int value) {
@@ -2029,6 +2029,145 @@ public class Gap {
         )
         self.assertEqual(capture.steps[-1].visible_chunks[1], 0)
         self.assertIn("IllegalStateException", "".join(capture.stderr[0]))
+
+    def test_exit_wait(self) -> None:
+        """Keeps the first exit wait and any earlier uncaught exception."""
+        source = """public class Linger extends Thread {
+    Thread owner;
+    public void run() {
+        try {
+            if (owner != null) {
+                owner.join();
+                System.out.println("later");
+                System.exit(0);
+            }
+            System.out.println("held");
+            Thread.sleep(60000);
+        } catch (InterruptedException e) { throw new AssertionError(e); }
+    }
+    public static void main(String[] args) {
+        Runtime.getRuntime().addShutdownHook(new Linger());
+        System.out.println("start");
+        if (args[0].equals("exit")) System.exit(0);
+        Linger worker = new Linger();
+        worker.owner = Thread.currentThread();
+        worker.start();
+        if (args[0].equals("throw")) throw new IllegalStateException("entry");
+    }
+}
+"""
+        original_poll = _run.Guest.poll
+
+        def poll(guest: _run.Guest) -> None:
+            """Advances trace time at guest markers while the JVM is alive.
+
+            Args:
+                guest: Process under observation.
+
+            Raises:
+                _model.StopError: The real poll detected expiry.
+            """
+            start_seconds = guest.start_seconds
+            self.assertLess(time.monotonic() - start_seconds, 30)
+            original_poll(guest)
+            markers = "".join(guest.stdout.chunks).splitlines()
+            if not markers:
+                return
+            if markers[-1] == "start":
+                clock.monotonic.return_value = start_seconds + 5
+            elif markers[-1] == "later":
+                self.assertEqual(
+                    guest.recording.exit_due_seconds, start_seconds + 35
+                )
+                clock.monotonic.return_value = start_seconds + 15
+            elif markers[-1] == "held":
+                self.assertEqual(
+                    guest.recording.exit_due_seconds,
+                    start_seconds + 35 if guest.timeout_ms is None else None,
+                )
+                clock.monotonic.return_value = start_seconds + 34.999
+                self.assertIsNone(guest.process.poll())
+                original_poll(guest)
+                clock.monotonic.return_value = start_seconds + 35
+                self.assertIsNone(guest.process.poll())
+                original_poll(guest)
+                self.assertEqual(guest.timeout_ms, 45_000)
+                clock.monotonic.return_value = start_seconds + 45
+                original_poll(guest)
+                self.fail("The tracing deadline did not stop the guest")
+
+        for mode, timeout_ms, reason, expected_lines in (
+            ("return", None, "guest_exit", [17, 22, 8, 10]),
+            ("filtered", None, "guest_exit", [17, 8, 10]),
+            ("throw", None, "guest_exception", [17, 21, 8, 10]),
+            ("exit", None, "guest_exit", [17, 10]),
+            ("exit", 45_000, "timeout", [17, 10]),
+        ):
+            with self.subTest(mode=mode, timeout_ms=timeout_ms):
+                clock = mock.Mock(wraps=time)
+                with (
+                    mock.patch.object(java, "time", wraps=time) as trace_clock,
+                    mock.patch.object(_run, "time", clock),
+                    mock.patch.object(_debug, "time", clock),
+                    mock.patch.object(_run.Guest, "poll", poll),
+                ):
+                    # Keep elapsed milliseconds exact across clock boundaries.
+                    trace_clock.monotonic.side_effect = lambda: int(
+                        time.monotonic()
+                    )
+                    result = java.trace(
+                        source,
+                        args=(mode,),
+                        options=java.TraceOptions(
+                            breakpoints=(17, 8, 10),
+                            all_breakpoints=mode != "filtered",
+                            timeout_ms=timeout_ms,
+                        ),
+                    )
+                self.assertEqual(result.reason, reason, result.diagnostics)
+                self.assertEqual(result.phase, "trace")
+                self.assertEqual(
+                    result.status, "stopped" if timeout_ms else "failed"
+                )
+                self.assertIsNone(result.guest_exit_code)
+                self.assertEqual(
+                    result.guest_outcome,
+                    ("uncaught_exception", "java.lang.IllegalStateException")
+                    if mode == "throw"
+                    else ("unknown", None),
+                )
+                self.assertEqual(
+                    result.context.counters["elapsedMillis"],
+                    timeout_ms or 35_000,
+                )
+                if timeout_ms is None:
+                    self.assertIn(
+                        "Guest exit status unavailable after 30 s",
+                        result.diagnostics,
+                    )
+                capture = result.capture
+                assert capture is not None
+                self.assertEqual(capture.completeness, "incomplete")
+                self.assertEqual(
+                    capture.stop_reason, "deadline" if timeout_ms else None
+                )
+                self.assertEqual(
+                    [step.threads[0][1][-1][4] for step in capture.steps],
+                    expected_lines,
+                )
+                if mode == "return":
+                    entry_id = capture.steps[0].threads[0][1][-1][0]
+                    self.assertEqual(
+                        capture.steps[1].cause, ("method_exit", entry_id, True)
+                    )
+                elif mode == "throw":
+                    self.assertEqual(capture.steps[1].cause, ("exception",))
+                self.assertEqual(
+                    "".join(capture.stdout[0]).splitlines(),
+                    ["start", "held"]
+                    if mode == "exit"
+                    else ["start", "later", "held"],
+                )
 
     def test_outcomes(self) -> None:
         """Distinguishes return, exit, throw and a neighbor's compile error."""
