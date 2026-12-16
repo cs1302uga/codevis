@@ -113,11 +113,27 @@ bindings = {
 ```
 
 The reference values share one object ID. The declared type and modifier
-belong to each variable. The type comes from the debugger's descriptor,
-so generic arguments are erased. The tracer matches the start of the
+belong to each variable. The tracer matches the start of the
 variable's live range to the source declaration. If the match is ambiguous
 or unavailable, `is_final` is `None`. A value that stays constant across
 steps gives no evidence of a `final` declaration.
+
+### Generic declarations
+
+For locals, parameters and submitted instance fields, the tracer reads
+generic signatures from the compiled program. A variable declared as
+`List<String>` shows `java.util.List<java.lang.String>` by default and
+`List<String>` with `type_style="simple"`. An `Object` alias keeps its
+own declared type. A typed `null` carries the same label as its binding.
+These labels remain available when the declaration worker times out.
+
+Raw declarations and static fields keep their erased types. A local
+type variable such as `T` stays symbolic. For a nested class such as
+`Owner<String>.Member<Integer>`, the label keeps the member's arguments
+as `Owner.Member<java.lang.Integer>` or `Member<Integer>`.
+Instance fields that require an owner's type arguments use the erased
+type. The tracer does not
+infer a type argument from the object currently stored in a variable.
 
 ### Fields
 
@@ -156,7 +172,7 @@ Each set element, map key, map value and boxed payload counts once toward
 save containing a set or map requires the existing
 [`java.collections` feature](native-traces.md#java-collections).
 
-Other library object bodies remain unavailable. Generic type labels,
+Other library object bodies remain unavailable. Generic heap labels,
 other logical collection views and standalone JSON writers remain
 under development. Use the [core adapter](java-results.md) separately
 for native trace conversion.
@@ -226,8 +242,9 @@ budgets and `result.context.counters` for measured usage.
 
 ### Declaration workers
 
-For sources that may contain final variables, the session runs JavaParser
-Core in a separate Python process after compilation. Each worker uses
+After compilation, the session runs JavaParser Core in a separate Python
+process for files with potentially final variables or generic local
+variable signatures, including generic parameters. Each worker uses
 the selected JDK and a 512 MiB heap by default (`worker_heap_mib`).
 It receives only the source text needed for analysis. Each guest still
 runs in a fresh JVM.
@@ -247,8 +264,8 @@ Each analysis gets a fresh five-second allowance by default
 (`analysis_timeout_ms=5000`), including startup for a new worker.
 The tracing deadline keeps running and wins a tie. If only the worker
 times out or fails, the session discards it and the guest can still run
-with debugger types and unknown modifiers. Check `result.label_quality`
-and `result.diagnostics` for the reason.
+with debugger types. Modifiers that need source analysis become unknown.
+Check `result.label_quality` and `result.diagnostics` for the reason.
 
 ## Verification
 

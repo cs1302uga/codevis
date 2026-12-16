@@ -656,6 +656,206 @@ final class Extra {}
                 session.trace_all(jobs)
             self.assertIsNotNone(worker._process.returncode)
 
+    def test_generic_declarations(self) -> None:
+        """Signatures survive aliases, worker reuse and missing analysis."""
+        source = """import java.util.*;
+public class Labels {
+    static List<String> shared;
+    final Iterable<String> alias = shared;
+    Map<String, List<? super Long[]>> nested;
+    List<? extends Number>[] rows;
+    static void show(final List<String> names) {
+        Object view = names;
+        List raw = names;
+        List<?> any = names;
+        Map.Entry<String, Integer> pair = null;
+        Labels holder = new Labels();
+        System.out.println(names.get(0));
+    }
+    public static void main(String[] args) {
+        final List<String> names = List.of("paper");
+        shared = names;
+        show(names);
+    }
+}
+"""
+        settings = java.SessionOptions(max_jvms=2)
+        qualified = java.Job.from_text(
+            source, options=java.TraceOptions(breakpoints=(13,))
+        )
+        simple = java.Job.from_text(
+            source,
+            options=java.TraceOptions(breakpoints=(13,), type_style="simple"),
+        )
+        with java.Session(settings) as session:
+            cold = session.trace(qualified)
+            (worker,) = session._idle_workers
+            (reused,) = session.trace_all([simple])
+            self.assertEqual(worker.completed, 2)
+        with (
+            java.Session(settings) as session,
+            mock.patch.object(sys, "executable", "missing-worker-python"),
+        ):
+            fallback = session.trace(qualified)
+        for result in (cold, reused, fallback):
+            is_simple = result is reused
+            is_fallback = result is fallback
+            self.assertEqual(result.status, "completed", result.diagnostics)
+            self.assertEqual(result.guest_exit_code, 0)
+            self.assertEqual(
+                result.label_quality,
+                "unavailable" if is_fallback else "resolved",
+            )
+            assert result.capture
+            self.assertEqual(
+                "".join(result.capture.stdout[0]), "paper" + os.linesep
+            )
+            (step,) = result.capture.steps
+            caller, callee = step.threads[0][1]
+            locals_by_name = callee[2]
+            reference = caller[2]["names"][3]
+            self.assertEqual(reference[0], "ref")
+            util_prefix = "" if is_simple else "java.util."
+            lang_prefix = "" if is_simple else "java.lang."
+            list_type = f"{util_prefix}List<{lang_prefix}String>"
+            for frame in (caller, callee):
+                self.assertEqual(
+                    frame[2]["names"],
+                    (
+                        "declared",
+                        list_type,
+                        None if is_fallback else True,
+                        reference,
+                    ),
+                )
+            for name, label in (
+                ("view", f"{lang_prefix}Object"),
+                ("raw", f"{util_prefix}List"),
+                ("any", f"{util_prefix}List<?>"),
+            ):
+                self.assertEqual(
+                    locals_by_name[name],
+                    (
+                        "declared",
+                        label,
+                        None if is_fallback else False,
+                        reference,
+                    ),
+                )
+            self.assertEqual(
+                step.statics["Labels.shared"],
+                ("declared", f"{util_prefix}List", False, reference),
+            )
+            holder_id = locals_by_name["holder"][3][1]
+            self.assertNotEqual(reference[1], holder_id)
+            fields_by_name = step.objects[holder_id][2]
+            self.assertEqual(
+                fields_by_name["alias"],
+                (
+                    "declared",
+                    f"{lang_prefix}Iterable<{lang_prefix}String>",
+                    True,
+                    reference,
+                ),
+            )
+            entry_type = "Entry" if is_simple else "java.util.Map.Entry"
+            lower_bound = f"{util_prefix}List<? super {lang_prefix}Long[]>"
+            for binding, label in (
+                (
+                    locals_by_name["pair"],
+                    f"{entry_type}<{lang_prefix}String, {lang_prefix}Integer>",
+                ),
+                (
+                    fields_by_name["nested"],
+                    f"{util_prefix}Map<{lang_prefix}String, {lower_bound}>",
+                ),
+                (
+                    fields_by_name["rows"],
+                    f"{util_prefix}List<? extends {lang_prefix}Number>[]",
+                ),
+            ):
+                self.assertEqual(binding[1], label)
+                self.assertEqual(binding[3], ("null", label))
+
+    def test_generic_scopes(self) -> None:
+        """Separates member classes, literal dollars and type variables."""
+        source = """import java.util.List;
+class Dollar$Sign<T> {}
+public class Owner<T> {
+    class Member<U> {}
+    List<T> unknown;
+    static <V> void inspect(List<V> names, V[] values) {
+        Dollar$Sign<String> cost = null;
+        Owner<String>.Member<Integer> member = null;
+        Owner raw = new Owner();
+        List<int[][]> grids = null;
+        System.out.println(names.get(0));
+    }
+    public static void main(String[] args) {
+        List<String> names = List.of("ink");
+        inspect(names, null);
+        inspect(List.of(42), null);
+    }
+}
+"""
+        with java.Session(java.SessionOptions(max_jvms=2)) as session:
+            for style in ("fqn", "simple"):
+                options = java.TraceOptions(breakpoints=(11,), type_style=style)
+                result = session.trace(
+                    java.Job.from_text(source, options=options)
+                )
+                self.assertEqual(result.status, "completed", result.diagnostics)
+                self.assertEqual(result.label_quality, "resolved")
+                assert result.capture
+                (step,) = result.capture.steps
+                locals_by_name = step.threads[0][1][-1][2]
+                list_type = "List" if style == "simple" else "java.util.List"
+                lang_prefix = "" if style == "simple" else "java.lang."
+                member_type = "Member" if style == "simple" else "Owner.Member"
+                self.assertEqual(locals_by_name["names"][1], f"{list_type}<V>")
+                for name, label in (
+                    ("values", "V[]"),
+                    ("cost", f"Dollar$Sign<{lang_prefix}String>"),
+                    ("member", f"{member_type}<{lang_prefix}Integer>"),
+                    ("grids", f"{list_type}<int[][]>"),
+                ):
+                    self.assertEqual(
+                        locals_by_name[name],
+                        ("declared", label, False, ("null", label)),
+                    )
+                owner_id = locals_by_name["raw"][3][1]
+                self.assertEqual(
+                    step.objects[owner_id][2]["unknown"],
+                    ("declared", list_type, False, ("null", list_type)),
+                )
+
+    def test_generic_fallback(self) -> None:
+        """The letters in Entry do not introduce a try statement."""
+        source = """public class Pairs {
+    public static void main(String[] args) {
+        java.util.Map.Entry<String, Integer> pair = null;
+        System.out.println(pair);
+    }
+}
+"""
+        with mock.patch.object(sys, "executable", "missing-worker-python"):
+            result = java.trace(
+                source, options=java.TraceOptions(breakpoints=(4,))
+            )
+        self.assertEqual(result.status, "completed", result.diagnostics)
+        self.assertEqual(result.label_quality, "unavailable")
+        self.assertIn(
+            "analysis reported unavailable. Using compiled declaration types.",
+            " ".join(result.diagnostics),
+        )
+        assert result.capture
+        (step,) = result.capture.steps
+        label = "java.util.Map.Entry<java.lang.String, java.lang.Integer>"
+        self.assertEqual(
+            step.threads[0][1][-1][2]["pair"],
+            ("declared", label, False, ("null", label)),
+        )
+
     def test_local_declarations(self) -> None:
         """Matches reused slots to their own declaration in each block."""
         job = java.Job.from_text(

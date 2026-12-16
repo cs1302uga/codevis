@@ -346,7 +346,7 @@ class Session:
                     if quality not in (None, "resolved"):
                         notice = (
                             f"Local declaration analysis reported {quality}. "
-                            "Some final modifiers are unknown."
+                            "Using compiled declaration types."
                         )
                         diagnostics += (notice,)
                     return result._replace(
