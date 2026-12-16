@@ -2,6 +2,14 @@
 name = "codevis-core"
 version = "0.0.0"
 description = "Trace model and file formats for Codevis"
+authors = [
+    { name = "Michael E. Cotterell", email = "mepcotterell@gmail.com" },
+]
+maintainers = [
+    { name = "Michael E. Cotterell", email = "mepcotterell@gmail.com" },
+]
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.14"
 dependencies = []
 

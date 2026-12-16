@@ -24,6 +24,21 @@ _IMPORTS = {
 class InstalledWheel(unittest.TestCase):
     """Checks imports, dependency boundaries and CLI ownership."""
 
+    def test_project_metadata(self) -> None:
+        """Verifies the contact details and MIT license in each wheel."""
+        distribution = importlib.metadata.distribution(sys.argv[1])
+        metadata = distribution.metadata
+        contact = "Michael E. Cotterell <mepcotterell@gmail.com>"
+        self.assertEqual(metadata["Author-email"], contact)
+        self.assertEqual(metadata["Maintainer-email"], contact)
+        self.assertEqual(metadata["License-Expression"], "MIT")
+        self.assertEqual(metadata["License-File"], "LICENSE")
+        license_path = pathlib.Path(__file__).resolve().parents[2] / "LICENSE"
+        self.assertEqual(
+            distribution.read_text("licenses/LICENSE"),
+            license_path.read_text(encoding="utf-8"),
+        )
+
     def test_installation(self) -> None:
         """Checks only the expected libraries and root command are present."""
         name = sys.argv[1]
