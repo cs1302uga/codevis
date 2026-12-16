@@ -55,8 +55,11 @@ for name in ("TupleResult", "RecordResult"):
     if len(rows) != 13 or rows[-1].get("verdict") != "pass":
         raise SystemExit(f"Missing or unsuccessful result for {name}")
     for index, row in enumerate(rows[:-1]):
-        if (row["pair"] != index or row["warmup"] != (index < 2)
-                or set(row["samples"]) != {name, "direct"}):
+        if (
+            row["pair"] != index
+            or row["warmup"] != (index < 2)
+            or set(row["samples"]) != {name, "direct"}
+        ):
             raise SystemExit(f"Invalid pair {index} for {name}")
 PYTHON
 shasum -a 256 host.txt runner.txt samples.jsonl run.log > SHA256SUMS

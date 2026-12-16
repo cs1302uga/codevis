@@ -13,14 +13,16 @@ Two reference variables, the local variable `greeting` and the person's
 `name` field, store the same reference value. Both refer to one string.
 
 ```python
-from pathlib import Path
+import pathlib
 
 import codevis_core as core
-from codevis_renderer_memory_map import render
+import codevis_renderer_memory_map as maps
 
-path = Path("legacy/cs1302-pycodevis/tests/fixtures/modern_person_087ff44.json")
+path = pathlib.Path(
+    "legacy/cs1302-pycodevis/tests/fixtures/modern_person_087ff44.json"
+)
 trace = core.load(path)
-result = render(trace, step=7, theme="light")
+result = maps.render(trace, step=7, theme="light")
 if result.image is None:
     raise RuntimeError(result.reason)
 for limitation in result.limitations:
@@ -203,12 +205,12 @@ program state. Rendering skips the run by default. Check the decision
 before retrying with the same trace and explicit permission.
 
 ```python
-from codevis_core import RenderDecision
-from codevis_renderer_memory_map import render
+import codevis_core as core
+import codevis_renderer_memory_map as maps
 
-result = render(trace, step=1)
-if result.decision is RenderDecision.NEEDS_PERMISSION:
-    result = render(trace, step=1, allow_incomplete=True)
+result = maps.render(trace, step=1)
+if result.decision is core.RenderDecision.NEEDS_PERMISSION:
+    result = maps.render(trace, step=1, allow_incomplete=True)
 ```
 
 The retry never runs the program. It also works for an uncaught exception

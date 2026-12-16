@@ -11,12 +11,12 @@ store the same reference value. Both refer to the `String` containing
 `"Alice"`.
 
 ```python
-from pathlib import Path
+import pathlib
 
 import codevis_core as core
 from codevis_core import java
 
-fixtures = Path("legacy/cs1302-pycodevis/tests/fixtures")
+fixtures = pathlib.Path("legacy/cs1302-pycodevis/tests/fixtures")
 trace = core.load(fixtures / "modern_person_087ff44.json")
 receiver = trace.snapshot(2).threads[0].frames[1].locals["this"]
 last = trace.snapshot(7)
