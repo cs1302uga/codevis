@@ -17,7 +17,7 @@ _MARK = re.compile(
     r"(?:\r\n|[\r\n\x85\u2028\u2029]|\Z)"
 )
 _SKIP = re.compile(
-    r'//[^\r\n]*|/\*.*?\*/|""".*?"""|"(?:\\.|[^"\\])*"|'
+    r'//[^\r\n]*|/\*.*?\*/|"""(?:\\.|[^\\])*?"""|"(?:\\.|[^"\\])*"|'
     r"'(?:\\.|[^'\\])*'",
     re.DOTALL,
 )
@@ -133,8 +133,8 @@ def prepare(job: Job, options: dict[str, Any]) -> Submission:
             body,
         )
         text = _SKIP.sub(" ", decoded)
-        pkg = re.search(r"\bpackage\s+([\w$.]+)\s*;", text)
-        prefix = pkg[1].replace(".", "/") + "/" if pkg else ""
+        pkg = re.search(r"\bpackage\s+([\w$]+(?:\s*\.\s*[\w$]+)*)\s*;", text)
+        prefix = "".join(pkg[1].split()).replace(".", "/") + "/" if pkg else ""
         name = (name or _public(text)).replace("\\", "/")
         path = posixpath.normpath(name if "/" in name else prefix + name)
         debug = prefix + posixpath.basename(path)

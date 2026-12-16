@@ -695,6 +695,31 @@ class Live(unittest.TestCase):
                 self.assertIsNone(result.guest_outcome)
                 self.assertEqual(launch.call_count, 1)
 
+    def test_package_tokens(self) -> None:
+        """Only a package declaration outside a literal sets the debug path."""
+        block = r'''public class Demo {
+    public static void main(String[] args) {
+        String text = """
+            \"""
+            package fake.pkg;
+            """;
+        System.out.print(text.length());
+    }
+}
+'''
+        qualified = "package a /* comment */ .\n b;\n" + _SOURCE
+        with Session() as session:
+            for source, file, line in (
+                (block, "Demo.java", 7),
+                (qualified, "a/b/Demo.java", 9),
+            ):
+                job = Job.from_text(source)
+                self.assertIn((file, line), session.breakpoints(job))
+                result = session.trace(job)
+                self.assertEqual(result.status, "completed", result.diagnostics)
+                self.assertEqual(result.context.entry_file, file)
+                self.assertEqual(result.context.sources, {file: source})
+
     def test_unicode_source(self) -> None:
         """Resolves escaped Java keywords without rewriting the source."""
         source = r"""public cl\u0061ss Name {
