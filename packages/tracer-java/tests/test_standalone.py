@@ -887,8 +887,8 @@ public class Gap {
             self.assertEqual(
                 set(step.thread_details), dict(step.threads).keys()
             )
-            for tid, (name, _) in step.thread_details.items():
-                names.setdefault(tid, set()).add(name)
+            for thread_id, (name, _) in step.thread_details.items():
+                names.setdefault(thread_id, set()).add(name)
         (child,) = [k for k, v in names.items() if {"main", "second"} <= v]
         self.assertTrue(
             any(
