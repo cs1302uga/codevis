@@ -16,6 +16,8 @@ _PRIMITIVES = {
     "F": ("float", 4),
     "D": ("double", 8),
 }
+type Field = tuple[int, str, str, bool]
+type Pending = list[tuple[int, int, str]]
 type Method = tuple[int, int]
 type Frame = tuple[int, int, int, int]
 
@@ -94,6 +96,9 @@ class Frames:
         self._options = options
         self.classes: dict[int, ClassFile] = {}
         self.methods: dict[Method, tuple[str, str]] = {}
+        self._statics: dict[int, list[Field]] = {}
+        self._instances: dict[int, list[Field]] = {}
+        self._layouts: dict[int, list[Field]] = {}
         self._variables: dict[Method, list[tuple[int, int, str, str, int]]] = {}
         self._active: dict[int, list[tuple[Method, str]]] = {}
         self._next = 0
@@ -169,19 +174,83 @@ class Frames:
                 frames.append((frame, cls, mid, offset))
         return frames[::-1]
 
-    def signature(self, oid: int) -> str:
+    def prepare(self, class_id: int, source: ClassFile) -> None:
+        """Records the submitted class and its fields in declaration order.
+
+        Args:
+            class_id: Prepared reference type in the submitted loader.
+            source: Compiled class metadata.
+        """
+        self.classes[class_id] = source
+        vm = self._vm
+        reply = vm.command(2, 4, integer(class_id, vm.ref))
+        self._statics[class_id] = []
+        self._instances[class_id] = []
+        for _ in range(reply.num(4)):
+            field_id = reply.num(vm.field)
+            name, descriptor = text(reply), text(reply)
+            flags = reply.num(4)
+            if flags & 0x0008:
+                fields = self._statics[class_id]
+                name = f"{source.name}.{name}"
+            else:
+                fields = self._instances[class_id]
+            fields.append((field_id, name, descriptor, bool(flags & 0x0010)))
+
+    def _instance_fields(self, class_id: int) -> list[Field]:
+        """Lists submitted fields subclass first, qualifying hidden names.
+
+        Args:
+            class_id: Runtime class of the observed instance.
+
+        Returns:
+            Ordered fields with unique binding names for this class.
+        """
+        if class_id not in self._layouts:
+            vm = self._vm
+            fields = []
+            seen = set()
+            owner = class_id
+            while owner in self.classes:
+                for field_id, name, descriptor, is_final in self._instances[
+                    owner
+                ]:
+                    if name in seen:
+                        name = f"{self.classes[owner].name}.{name}"
+                    seen.add(name)
+                    fields.append((field_id, name, descriptor, is_final))
+                owner = vm.command(3, 1, integer(owner, vm.ref)).num(vm.ref)
+            self._layouts[class_id] = fields
+        return self._layouts[class_id]
+
+    def reference_type(self, object_id: int) -> tuple[int, str]:
         """Looks up an object's actual type, including exceptions.
 
         Args:
-            oid: Non-null guest ID.
+            object_id: Non-null guest ID.
 
         Returns:
-            JVM reference signature.
+            VM type ID and JVM reference signature.
         """
         vm = self._vm
-        r = vm.command(9, 1, integer(oid, vm.obj))
-        r.take(1)
-        return text(vm.command(2, 1, r.take(vm.ref)))
+        reply = vm.command(9, 1, integer(object_id, vm.obj))
+        reply.take(1)
+        class_id = reply.num(vm.ref)
+        return class_id, text(vm.command(2, 1, integer(class_id, vm.ref)))
+
+    def _type_name(self, descriptor: str) -> str:
+        """Formats a type without changing the identity of its declaring class.
+
+        Args:
+            descriptor: JVM descriptor of a field, local or heap object.
+
+        Returns:
+            Type label in the requested style.
+        """
+        name = typename(descriptor)
+        if self._options["type_style"] == "simple":
+            return name.rsplit(".", 1)[-1]
+        return name
 
     def _charge(self, n: int) -> None:
         """Reserves elements before fetching their payloads.
@@ -198,16 +267,14 @@ class Frames:
             "snapshot_byte_limit",
         )
 
-    def _value(
-        self, r: Reader, tag: str, sig: str, arrays: list[tuple[int, str]]
-    ) -> tuple:
-        """Reads a value, reserving each new array before queuing its contents.
+    def _value(self, r: Reader, tag: str, sig: str, pending: Pending) -> tuple:
+        """Reads a value, reserving each new ID before following its edges.
 
         Args:
             r: Response positioned after the value tag.
             tag: JDWP type character.
             sig: Declared descriptor used for null.
-            arrays: Unread arrays for this stack, by object ID and descriptor.
+            pending: Unread objects with their runtime type IDs and descriptors.
 
         Returns:
             Typed slot. Unsupported object bodies remain unavailable.
@@ -226,7 +293,7 @@ class Frames:
         vm = self._vm
         oid = r.num(vm.obj)
         if not oid:
-            return ("null", typename(sig))
+            return ("null", self._type_name(sig))
         key = str(oid)
         if key not in self.objects:
             check(
@@ -235,8 +302,8 @@ class Frames:
                 len(self.objects) + 1,
                 "heap_limit",
             )
-            actual = self.signature(oid)
-            kind = typename(actual)
+            class_id, actual = self.reference_type(oid)
+            kind = self._type_name(actual)
             self.objects[key] = ("unavailable", kind)
             limit_bytes = self._options["max_snapshot_bytes"]
             if actual == "Ljava/lang/String;":
@@ -252,8 +319,8 @@ class Frames:
                 )
                 self.string_bytes += reply.getbuffer().nbytes - 4
                 self.objects[key] = ("string", kind, text(reply))
-            elif actual.startswith("["):
-                arrays.append((oid, actual))
+            elif actual.startswith("[") or class_id in self.classes:
+                pending.append((oid, class_id, actual))
         return ("ref", key)
 
     def _table(
@@ -303,7 +370,7 @@ class Frames:
         """
         vm = self._vm
         calls = []
-        arrays: list[tuple[int, str]] = []
+        pending: Pending = []
         for cid, (frame, cls, mid, off) in zip(
             self.identify(thread, stack), stack, strict=True
         ):
@@ -332,21 +399,121 @@ class Frames:
                 r = vm.command(16, 1, data)
                 r.take(4)
                 for var, desc, _ in visible:
-                    bindings[var] = self._value(r, chr(r.num(1)), desc, arrays)
+                    bindings[var] = self._value(r, chr(r.num(1)), desc, pending)
             calls.append((cid, name, bindings, source.file, line))
-        while arrays:
-            oid, actual = arrays.pop()
-            arg = integer(oid, vm.obj)
-            n = vm.command(13, 1, arg).num(4)
-            self._charge(n)
-            items = []
-            if n:
-                data = vm.command(13, 2, arg + integer(0) + integer(n))
-                element = chr(data.num(1))
-                for _ in range(data.num(4)):
-                    code = (
-                        element if element in _PRIMITIVES else chr(data.num(1))
-                    )
-                    items.append(self._value(data, code, actual[1:], arrays))
-            self.objects[str(oid)] = ("array", typename(actual), tuple(items))
+        self._expand(pending)
         return tuple(calls)
+
+    def _bindings(
+        self,
+        owner_id: int,
+        fields: list[Field],
+        pending: Pending,
+        *,
+        is_static: bool,
+    ) -> dict[str, tuple]:
+        """Reads one group of fields directly without invoking guest methods.
+
+        Args:
+            owner_id: VM class or object ID.
+            fields: Fields in the order requested.
+            pending: Newly reached objects to inspect.
+            is_static: Whether the owner is a class.
+
+        Returns:
+            Ordered bindings with declared types and finality.
+
+        Raises:
+            ProtocolError: The VM returned an inconsistent field count.
+        """
+        if not fields:
+            return {}
+        self._charge(len(fields))
+        vm = self._vm
+        request = integer(owner_id, vm.ref if is_static else vm.obj)
+        request += integer(len(fields)) + b"".join(
+            integer(field_id, vm.field) for field_id, _, _, _ in fields
+        )
+        reply = (
+            vm.command(2, 6, request)
+            if is_static
+            else vm.command(9, 2, request)
+        )
+        if reply.num(4) != len(fields):
+            raise ProtocolError("Wrong number of field values")
+        bindings = {}
+        for _, name, descriptor, is_final in fields:
+            slot = self._value(reply, chr(reply.num(1)), descriptor, pending)
+            bindings[name] = (
+                "declared",
+                self._type_name(descriptor),
+                is_final,
+                slot,
+            )
+        return bindings
+
+    def statics(self) -> dict[str, tuple]:
+        """Reads prepared classes in binary name order, including static roots.
+
+        Returns:
+            Class-qualified static bindings for this snapshot.
+        """
+        pending: Pending = []
+        bindings = {}
+        for class_id in sorted(
+            self.classes,
+            key=lambda key: self.classes[key].name.encode("utf-16-be"),
+        ):
+            bindings.update(
+                self._bindings(
+                    class_id, self._statics[class_id], pending, is_static=True
+                )
+            )
+        self._expand(pending)
+        return bindings
+
+    def _expand(self, pending: Pending) -> None:
+        """Follows object and array edges once per ID without recursion.
+
+        Args:
+            pending: Objects reserved in this snapshot but not yet inspected.
+        """
+        vm = self._vm
+        while pending:
+            object_id, class_id, descriptor = pending.pop()
+            if class_id in self.classes:
+                fields = self._bindings(
+                    object_id,
+                    self._instance_fields(class_id),
+                    pending,
+                    is_static=False,
+                )
+                self.objects[str(object_id)] = (
+                    "fields",
+                    self._type_name(descriptor),
+                    fields,
+                )
+                continue
+            array_id = integer(object_id, vm.obj)
+            length = vm.command(13, 1, array_id).num(4)
+            self._charge(length)
+            elements = []
+            if length:
+                reply = vm.command(
+                    13, 2, array_id + integer(0) + integer(length)
+                )
+                element_tag = chr(reply.num(1))
+                for _ in range(reply.num(4)):
+                    tag = (
+                        element_tag
+                        if element_tag in _PRIMITIVES
+                        else chr(reply.num(1))
+                    )
+                    elements.append(
+                        self._value(reply, tag, descriptor[1:], pending)
+                    )
+            self.objects[str(object_id)] = (
+                "array",
+                self._type_name(descriptor),
+                tuple(elements),
+            )
