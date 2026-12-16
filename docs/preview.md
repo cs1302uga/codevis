@@ -540,5 +540,5 @@ no capture leaves nothing to recover.
   the replacement tracer. Verify discovery against consumed bytes.
   Repeat session cancellation and worker cleanup with the replacement
   tracer and check edited Java exports.
-  Keep the migration adapter, original engine and private evidence outside
-  the clean-room handoff.
+  Verify that the [standalone tracer](../CONTRIBUTING.md#java-tracer-development)
+  runs without the migration adapter or the original engine.
