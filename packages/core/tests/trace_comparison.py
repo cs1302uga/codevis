@@ -22,8 +22,12 @@ def inspect_pair(
     """
     snapshot = trace.snapshot(step)
     names = snapshot.threads[0].frames[-1].locals
-    a, b = names["a"], names["b"]
-    return snapshot.aliases(a, b), snapshot.resolve(a), snapshot.resolve(b)
+    first_ref, second_ref = names["a"], names["b"]
+    return (
+        snapshot.aliases(first_ref, second_ref),
+        snapshot.resolve(first_ref),
+        snapshot.resolve(second_ref),
+    )
 
 
 def observations(trace: core.Trace) -> tuple:
@@ -71,18 +75,18 @@ def observations(trace: core.Trace) -> tuple:
                 pending.append(key)
             return objects.setdefault(key, len(objects))
 
-        def value(item: core.Value) -> object:
+        def value(binding: core.Value) -> object:
             """Replaces references with their trace-wide ordinals.
 
             Args:
-                item: One local, field or element.
+                binding: One local, field or element.
 
             Returns:
                 A reference ordinal or the original typed observation.
             """
-            if isinstance(item, core.Reference):
-                return identify(item.object_id)
-            return item
+            if isinstance(binding, core.Reference):
+                return identify(binding.object_id)
+            return binding
 
         def bindings(slots: Mapping[str, core.Value]) -> tuple:
             """Preserves name order and the alias relationships of bindings.
@@ -93,7 +97,9 @@ def observations(trace: core.Trace) -> tuple:
             Returns:
                 Ordered pairs with normalized reference targets.
             """
-            return tuple((name, value(item)) for name, item in slots.items())
+            return tuple(
+                (name, value(binding)) for name, binding in slots.items()
+            )
 
         stacks = []
         for thread in step.threads:

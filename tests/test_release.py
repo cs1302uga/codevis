@@ -67,12 +67,12 @@ class ReleaseVersions(unittest.TestCase):
             json.dumps({".": version})
         )
 
-    def _run(self, *args: str, success: bool = True) -> str:
+    def _run(self, *args: str, should_succeed: bool = True) -> str:
         """Runs the contributor command without workspace imports.
 
         Args:
             *args: Command options.
-            success: Whether the command should succeed.
+            should_succeed: Whether the command should succeed.
 
         Returns:
             Combined diagnostics from the command.
@@ -91,7 +91,7 @@ class ReleaseVersions(unittest.TestCase):
             check=False,
         )
         output = result.stdout + result.stderr
-        self.assertEqual(result.returncode == 0, success, output)
+        self.assertEqual(result.returncode == 0, should_succeed, output)
         return output
 
     def test_patch_and_minor(self) -> None:
@@ -139,7 +139,7 @@ class ReleaseVersions(unittest.TestCase):
         self._run("--write")
         old_lock = (self.root / "uv.lock").read_bytes()
         self._propose("0.1.2")
-        self.assertIn("pyproject.toml", self._run(success=False))
+        self.assertIn("pyproject.toml", self._run(should_succeed=False))
         self._run("--write")
         path = self.root / _RENDERER
         current = path.read_text()
@@ -147,18 +147,18 @@ class ReleaseVersions(unittest.TestCase):
         subprocess.run(
             ["uv", "lock", "--check", "--offline"], cwd=self.root, check=True
         )
-        self.assertIn(_RENDERER, self._run(success=False))
+        self.assertIn(_RENDERER, self._run(should_succeed=False))
         self.assertIn(">=0.1.1", path.read_text())
         path.write_text(current)
         (self.root / "uv.lock").write_bytes(old_lock)
-        self.assertIn("lock", self._run(success=False))
+        self.assertIn("lock", self._run(should_succeed=False))
 
     def test_mismatched_proposal(self) -> None:
         """Refuses to change any file when the proposal disagrees."""
         self._propose("0.1.1")
         (self.root / "version.txt").write_text("0.1.2\n")
         before = (self.root / "pyproject.toml").read_bytes()
-        self.assertIn("manifest", self._run("--write", success=False))
+        self.assertIn("manifest", self._run("--write", should_succeed=False))
         self.assertEqual(before, (self.root / "pyproject.toml").read_bytes())
 
     def test_first_changelog_and_branch(self) -> None:
