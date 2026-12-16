@@ -217,6 +217,9 @@ class ClassFile:
         source_path: Debug path relative to its package root.
         methods: Line and bytecode offset pairs by name and descriptor.
         empty: Methods whose only instruction is a void return.
+        has_generic_locals: The compiler emitted a local variable type table.
+        member_by_binary_name: Enclosing class and simple name for each
+            named member class, using JVM internal names.
         modifiers: Source ranges and finality by method, name and parameter
             flag, or None when analysis was unavailable.
         is_plain: Source rules out final declarations without parsing.
@@ -226,6 +229,8 @@ class ClassFile:
     source_path: str
     methods: dict[tuple[str, str], list[tuple[int, int]]]
     empty: set[tuple[str, str]]
+    has_generic_locals: bool
+    member_by_binary_name: dict[str, tuple[str, str]]
     modifiers: (
         dict[tuple[str, str, bool], list[tuple[int, int, bool]]] | None
     ) = None
@@ -272,7 +277,7 @@ class ClassFile:
 
 
 def read_class(path: pathlib.Path, root: pathlib.Path) -> ClassFile:
-    """Decodes SourceFile and Code.LineNumberTable without loading a class.
+    """Reads locations and declaration metadata without loading a class.
 
     Args:
         path: Class file emitted by javac.
@@ -288,14 +293,14 @@ def read_class(path: pathlib.Path, root: pathlib.Path) -> ClassFile:
     if reader.num(4) != 0xCAFEBABE:
         raise ValueError("Invalid class file")
     reader.take(4)
-    count = reader.num()
-    pool = {}
-    widths = {
+    constant_count = reader.num()
+    text_by_index = {}
+    name_index_by_class = {}
+    width_bytes_by_tag = {
         3: 4,
         4: 4,
         5: 8,
         6: 8,
-        7: 2,
         8: 2,
         9: 4,
         10: 4,
@@ -309,41 +314,69 @@ def read_class(path: pathlib.Path, root: pathlib.Path) -> ClassFile:
         20: 2,
     }
     pool_index = 1
-    while pool_index < count:
+    while pool_index < constant_count:
         tag = reader.num(1)
         if tag == 1:
-            raw = reader.take(reader.num()).replace(b"\xc0\x80", b"\0")
-            pool[pool_index] = raw.decode("utf-8", "surrogatepass")
+            encoded = reader.take(reader.num()).replace(b"\xc0\x80", b"\0")
+            text_by_index[pool_index] = encoded.decode("utf-8", "surrogatepass")
+        elif tag == 7:
+            name_index_by_class[pool_index] = reader.num()
         else:
-            reader.take(widths[tag])
+            reader.take(width_bytes_by_tag[tag])
         pool_index += 2 if tag in (5, 6) else 1
     reader.take(6)
     reader.take(2 * reader.num())
     for _ in range(reader.num()):
         reader.take(6)
-        reader.attributes(pool)
-    methods = {}
-    empty = set()
+        reader.attributes(text_by_index)
+    lines_by_method = {}
+    empty_methods = set()
+    has_generic_locals = False
     for _ in range(reader.num()):
         reader.take(2)
-        key = pool[reader.num()], pool[reader.num()]
-        code = reader.attributes(pool).get("Code")
+        method = text_by_index[reader.num()], text_by_index[reader.num()]
+        code = reader.attributes(text_by_index).get("Code")
         if code is None:
             continue
         code.take(4)
         if code.take(code.num(4)) == b"\xb1":
-            empty.add(key)
+            empty_methods.add(method)
         code.take(8 * code.num())
-        lines = code.attributes(pool).get("LineNumberTable")
-        rows = methods[key] = []
+        code_attributes = code.attributes(text_by_index)
+        if "LocalVariableTypeTable" in code_attributes:
+            has_generic_locals = True
+        lines = code_attributes.get("LineNumberTable")
+        rows = lines_by_method[method] = []
         if lines:
             for _ in range(lines.num()):
                 offset = lines.num()
                 rows.append((lines.num(), offset))
     name = path.relative_to(root).with_suffix("").as_posix()
-    source = pool[reader.attributes(pool)["SourceFile"].num()]
+    attributes = reader.attributes(text_by_index)
+    source = text_by_index[attributes["SourceFile"].num()]
     source_path = posixpath.join(posixpath.dirname(name), source)
-    return ClassFile(name.replace("/", "."), source_path, methods, empty)
+    member_by_binary_name = {}
+    inner_classes = attributes.get("InnerClasses")
+    if inner_classes:
+        for _ in range(inner_classes.num()):
+            inner_index = inner_classes.num()
+            outer_index = inner_classes.num()
+            simple_index = inner_classes.num()
+            inner_classes.take(2)
+            if outer_index and simple_index:
+                binary_name = text_by_index[name_index_by_class[inner_index]]
+                member_by_binary_name[binary_name] = (
+                    text_by_index[name_index_by_class[outer_index]],
+                    text_by_index[simple_index],
+                )
+    return ClassFile(
+        name.replace("/", "."),
+        source_path,
+        lines_by_method,
+        empty_methods,
+        has_generic_locals,
+        member_by_binary_name,
+    )
 
 
 @dataclasses.dataclass

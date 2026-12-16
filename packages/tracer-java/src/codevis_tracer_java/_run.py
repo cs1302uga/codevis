@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import pathlib
+import re
 import socket
 import subprocess
 import sys
@@ -305,13 +306,18 @@ def analyze_locals(
     """
     # Without a final keyword, Unicode escape or try construct there is
     # no explicit modifier, resource variable or multi-catch parameter.
-    sources = {
-        path: source
+    modifier_paths = {
+        path
         for path, source in submission.sources.items()
-        if any(token in source for token in ("final", "\\u", "try"))
+        if "\\u" in source
+        or re.search(r"(?<![\w$])(?:final|try)(?![\w$])", source)
     }
+    sources = {}
     for compiled in program.classes.values():
-        compiled.is_plain = compiled.source_path not in sources
+        path = compiled.source_path
+        compiled.is_plain = path not in modifier_paths
+        if not compiled.is_plain or compiled.has_generic_locals:
+            sources[path] = submission.sources[path]
     if not sources:
         return None
     timeout_ms = submission.options["analysis_timeout_ms"]

@@ -34,7 +34,7 @@ type Field = tuple[int, str, str, bool]
 type Pending = list[tuple[int, int, str]]
 type Method = tuple[int, int]
 type Frame = tuple[int, int, int, int]
-type Local = tuple[int, int, str, str, int, bool | None]
+type Local = tuple[int, int, str, str, str, int, bool | None]
 
 
 def text(reader: _source.Reader) -> str:
@@ -69,6 +69,95 @@ def typename(signature: str) -> str:
         else base[1:-1].replace("/", ".")
     )
     return name + "[]" * (len(signature) - len(base))
+
+
+def _generic_name(
+    signature: str,
+    source: _source.ClassFile,
+    *,
+    is_simple: bool,
+    is_field: bool,
+) -> str | None:
+    """Formats a JVM variable signature without guessing type arguments.
+
+    Args:
+        signature: Generic signature from the debugger, possibly empty.
+        source: Compiled class with member names for nested types.
+        is_simple: Shorten each class name separately.
+        is_field: Fall back when a field needs an owner's type bindings.
+
+    Returns:
+        The declaration label, or None to use the erased descriptor.
+    """
+    if not signature:
+        return None
+    position = 0
+
+    def read_type() -> str:
+        """Consumes one type or wildcard argument at the current position.
+
+        Returns:
+            The formatted type including its array dimensions.
+
+        Raises:
+            ValueError: A field depends on an unresolved type variable.
+        """
+        nonlocal position
+        marker = signature[position]
+        position += 1
+        if marker == "*":
+            return "?"
+        if marker in "+-":
+            bound = "extends" if marker == "+" else "super"
+            return f"? {bound} {read_type()}"
+        if marker == "[":
+            return read_type() + "[]"
+        if marker in _PRIMITIVES:
+            return _PRIMITIVES[marker][0]
+        if marker == "T":
+            if is_field:
+                raise ValueError
+            end = signature.index(";", position)
+            variable = signature[position:end]
+            position = end + 1
+            return variable
+        if marker != "L":
+            raise ValueError
+        names = []
+        while True:
+            start = position
+            while signature[position] not in "<.;":
+                position += 1
+            binary_name = signature[start:position]
+            # A dollar sign alone does not establish a nested class.
+            members = []
+            while binary_name in source.member_by_binary_name:
+                binary_name, member = source.member_by_binary_name[binary_name]
+                members.append(member)
+            names.append(binary_name.replace("/", "."))
+            names.extend(reversed(members))
+            arguments = []
+            if signature[position] == "<":
+                position += 1
+                while signature[position] != ">":
+                    arguments.append(read_type())
+                position += 1
+            separator = signature[position]
+            position += 1
+            if separator == ";":
+                break
+            if separator != ".":
+                raise ValueError
+        name = ".".join(names)
+        if is_simple:
+            name = name.rsplit(".", 1)[-1]
+        return f"{name}<{', '.join(arguments)}>" if arguments else name
+
+    try:
+        label = read_type()
+    except IndexError, ValueError, RecursionError:
+        return None
+    return label if position == len(signature) else None
 
 
 def check(options: dict[str, Any], name: str, count: int, reason: str) -> None:
@@ -198,20 +287,21 @@ class Frames:
 
     def _declared_fields(
         self, class_id: int
-    ) -> list[tuple[int, str, str, int]]:
+    ) -> list[tuple[int, str, str, str, int]]:
         """Reads field metadata declared directly by a class.
 
         Args:
             class_id: Prepared VM type ID.
 
         Returns:
-            Field IDs, names, descriptors and access flags in VM order.
+            IDs, names, descriptors, generic signatures and access flags.
         """
         vm = self._vm
-        reply = vm.command(2, 4, _wire.integer(class_id, vm.type_id_bytes))
+        reply = vm.command(2, 14, _wire.integer(class_id, vm.type_id_bytes))
         return [
             (
                 reply.num(vm.field_id_bytes),
+                text(reply),
                 text(reply),
                 text(reply),
                 reply.num(4),
@@ -229,15 +319,25 @@ class Frames:
         self.classes[class_id] = source
         self._statics[class_id] = []
         self._instances[class_id] = []
-        for field_id, name, descriptor, flags in self._declared_fields(
+        for field_id, name, descriptor, generic, flags in self._declared_fields(
             class_id
         ):
+            label = self._type_name(descriptor)
             if flags & 0x0008:
                 fields = self._statics[class_id]
                 name = f"{source.name}.{name}"
             else:
                 fields = self._instances[class_id]
-            fields.append((field_id, name, descriptor, bool(flags & 0x0010)))
+                label = (
+                    _generic_name(
+                        generic,
+                        source,
+                        is_simple=self._options["type_style"] == "simple",
+                        is_field=True,
+                    )
+                    or label
+                )
+            fields.append((field_id, name, label, bool(flags & 0x0010)))
 
     def _instance_fields(self, class_id: int) -> list[Field]:
         """Lists submitted fields subclass first, qualifying hidden names.
@@ -254,13 +354,11 @@ class Frames:
             seen = set()
             owner = class_id
             while owner in self.classes:
-                for field_id, name, descriptor, is_final in self._instances[
-                    owner
-                ]:
+                for field_id, name, label, is_final in self._instances[owner]:
                     if name in seen:
                         name = f"{self.classes[owner].name}.{name}"
                     seen.add(name)
-                    fields.append((field_id, name, descriptor, is_final))
+                    fields.append((field_id, name, label, is_final))
                 owner = vm.command(
                     3, 1, _wire.integer(owner, vm.type_id_bytes)
                 ).num(vm.type_id_bytes)
@@ -333,14 +431,14 @@ class Frames:
         self.elements += count
 
     def _value(
-        self, reader: _source.Reader, tag: str, signature: str, pending: Pending
+        self, reader: _source.Reader, tag: str, null_type: str, pending: Pending
     ) -> tuple:
         """Reads a value, reserving each new ID before following its edges.
 
         Args:
             reader: Response positioned after the value tag.
             tag: JDWP type character.
-            signature: Declared descriptor used for null.
+            null_type: Formatted type for a null reference.
             pending: Unread objects with their runtime type IDs and descriptors.
 
         Returns:
@@ -358,17 +456,17 @@ class Frames:
                 return ("primitive", name, raw.hex())
             return ("primitive", name, signed_number)
         return self._reference(
-            reader.num(self._vm.object_id_bytes), signature, pending
+            reader.num(self._vm.object_id_bytes), null_type, pending
         )
 
     def _reference(
-        self, object_id: int, signature: str, pending: Pending
+        self, object_id: int, null_type: str, pending: Pending
     ) -> tuple:
         """Reserves a referenced object once, including collection members.
 
         Args:
             object_id: Target ID or zero for null.
-            signature: Declared descriptor for null.
+            null_type: Formatted type for a null reference.
             pending: Objects awaiting inspection in this snapshot.
 
         Returns:
@@ -376,7 +474,7 @@ class Frames:
         """
         vm = self._vm
         if not object_id:
-            return ("null", self._type_name(signature))
+            return ("null", null_type)
         key = str(object_id)
         if key not in self.objects:
             check(
@@ -427,7 +525,7 @@ class Frames:
             method_id: Method ID.
 
         Returns:
-            Scope intervals, names, descriptors, slots and final modifiers.
+            Scope intervals, names, debugger tags, labels, slots and finality.
 
         Raises:
             ProtocolError: Debugger error other than absent debug data.
@@ -439,7 +537,7 @@ class Frames:
             try:
                 table_reply = vm.command(
                     6,
-                    2,
+                    5,
                     _wire.integer(class_id, vm.type_id_bytes)
                     + _wire.integer(method_id, vm.method_id_bytes),
                 )
@@ -450,7 +548,13 @@ class Frames:
                 table_reply.take(4)
                 for _ in range(table_reply.num(4)):
                     start = table_reply.num(8)
-                    name, signature = text(table_reply), text(table_reply)
+                    name, descriptor = text(table_reply), text(table_reply)
+                    label = _generic_name(
+                        text(table_reply),
+                        self.classes[class_id],
+                        is_simple=self._options["type_style"] == "simple",
+                        is_field=False,
+                    ) or self._type_name(descriptor)
                     is_final = self.classes[class_id].finality(
                         self.methods[key], name, start
                     )
@@ -459,7 +563,8 @@ class Frames:
                             start,
                             start + table_reply.num(4),
                             name,
-                            signature,
+                            descriptor[0],
+                            label,
                             table_reply.num(4),
                             is_final,
                         )
@@ -486,12 +591,18 @@ class Frames:
             name, signature = self.methods[class_id, method_id]
             source = self.classes[class_id]
             lines = source.methods[name, signature]
-            line = next((n for n, at in reversed(lines) if at <= offset), None)
+            line = next(
+                (
+                    number
+                    for number, start in reversed(lines)
+                    if start <= offset
+                ),
+                None,
+            )
+            scopes = self._table(class_id, method_id)
             visible = [
-                (var, desc, slot, is_final)
-                for start, end, var, desc, slot, is_final in self._table(
-                    class_id, method_id
-                )
+                (variable, tag, label, slot, is_final)
+                for start, end, variable, tag, label, slot, is_final in scopes
                 if start <= offset < end
                 and not (
                     name == "main"
@@ -500,35 +611,37 @@ class Frames:
                 )
             ]
             self._charge(1 + len(visible))
-            bindings = {}
+            binding_by_name = {}
             if visible:
                 request_bytes = _wire.integer(
                     thread, vm.object_id_bytes
                 ) + _wire.integer(frame, vm.frame_id_bytes)
                 request_bytes += _wire.integer(len(visible)) + b"".join(
-                    _wire.integer(slot) + desc[0].encode()
-                    for _, desc, slot, _ in visible
+                    _wire.integer(slot) + tag.encode()
+                    for _, tag, _, slot, _ in visible
                 )
                 locals_reply = vm.command(16, 1, request_bytes)
                 locals_reply.take(4)
-                for variable, descriptor, _, is_final in visible:
+                for variable, _, label, _, is_final in visible:
                     observed = self._value(
                         locals_reply,
                         chr(locals_reply.num(1)),
-                        descriptor,
+                        label,
                         pending,
                     )
-                    bindings[variable] = (
+                    binding_by_name[variable] = (
                         observed
                         if variable == "this"
                         else (
                             "declared",
-                            self._type_name(descriptor),
+                            label,
                             is_final,
                             observed,
                         )
                     )
-            calls.append((call_id, name, bindings, source.source_path, line))
+            calls.append(
+                (call_id, name, binding_by_name, source.source_path, line)
+            )
         self._expand(pending)
         return tuple(calls)
 
@@ -597,11 +710,11 @@ class Frames:
             owner_id, tuple(field[0] for field in fields), is_static=is_static
         )
         binding_by_name = {}
-        for _, name, descriptor, is_final in fields:
-            slot = self._value(reply, chr(reply.num(1)), descriptor, pending)
+        for _, name, label, is_final in fields:
+            slot = self._value(reply, chr(reply.num(1)), label, pending)
             binding_by_name[name] = (
                 "declared",
-                self._type_name(descriptor),
+                label,
                 is_final,
                 slot,
             )
@@ -639,7 +752,7 @@ class Frames:
             return 0
         classes.take(1)
         class_id = classes.num(vm.type_id_bytes)
-        for field_id, name, signature, _ in self._declared_fields(class_id):
+        for field_id, name, signature, _, _ in self._declared_fields(class_id):
             if (name, signature) == ("in", "Ljava/io/InputStream;"):
                 reply = self._field_values(
                     class_id, (field_id,), is_static=True
@@ -680,9 +793,13 @@ class Frames:
             field_by_signature = {}
             owner = class_id
             while owner:
-                for field_id, name, signature, flags in self._declared_fields(
-                    owner
-                ):
+                for (
+                    field_id,
+                    name,
+                    signature,
+                    _,
+                    flags,
+                ) in self._declared_fields(owner):
                     if not flags & 0x0008:
                         field_by_signature.setdefault(
                             (name, signature), field_id
@@ -866,8 +983,9 @@ class Frames:
         if node_id:
             return unavailable
         self.elements += slot_count
+        member_type = self._type_name(_OBJECT)
         slots = (
-            self._reference(member_id, _OBJECT, pending)
+            self._reference(member_id, member_type, pending)
             for member_id in member_ids
         )
         if is_set:
@@ -935,6 +1053,7 @@ class Frames:
                     13, 2, array_id + _wire.integer(0) + _wire.integer(length)
                 )
                 element_tag = chr(reply.num(1))
+                component_type = self._type_name(descriptor[1:])
                 for _ in range(reply.num(4)):
                     tag = (
                         element_tag
@@ -942,7 +1061,7 @@ class Frames:
                         else chr(reply.num(1))
                     )
                     elements.append(
-                        self._value(reply, tag, descriptor[1:], pending)
+                        self._value(reply, tag, component_type, pending)
                     )
             self.objects[str(object_id)] = (
                 "array",
