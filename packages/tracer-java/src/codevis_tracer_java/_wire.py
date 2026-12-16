@@ -1,13 +1,12 @@
 """Synchronous JDWP transport for a single suspended guest."""
 
+import collections
 import socket
 import struct
-from collections import deque
 from collections.abc import Callable
 from typing import NamedTuple
 
-from ._model import StopError
-from ._source import Reader
+from codevis_tracer_java import _model, _source
 
 
 def integer(number: int, width_bytes: int = 4) -> bytes:
@@ -48,14 +47,14 @@ class Event(NamedTuple):
         thread: Triggering thread ID.
         type_id: Prepared or executing type.
         method: Executing method ID.
-        data: Prepared signature or exception object ID.
+        payload: Prepared signature or exception object ID.
     """
 
     kind: int
     thread: int = 0
     type_id: int = 0
     method: int = 0
-    data: str | int = 0
+    payload: str | int = 0
 
 
 class Connection:
@@ -83,7 +82,7 @@ class Connection:
         """
         self._socket = guest_socket
         self._poll = poll
-        self._events: deque[Reader] = deque()
+        self._events: collections.deque[_source.Reader] = collections.deque()
         self._request_id = 0
         guest_socket.settimeout(0.03)
         guest_socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -126,7 +125,9 @@ class Connection:
             buffer.extend(chunk)
         return bytes(buffer)
 
-    def _packet(self, max_reply_bytes: int | None = None) -> Reader | None:
+    def _packet(
+        self, max_reply_bytes: int | None = None
+    ) -> _source.Reader | None:
         """Queues a VM event or returns a matching reply.
 
         Args:
@@ -149,10 +150,10 @@ class Connection:
             and code == 0
             and packet_size_bytes - 11 > max_reply_bytes
         ):
-            raise StopError("snapshot_byte_limit")
+            raise _model.StopError("snapshot_byte_limit")
         if not 11 <= packet_size_bytes <= 64 * 1024 * 1024:
             raise ProtocolError("Invalid packet length")
-        packet = Reader(self._receive(packet_size_bytes - 11))
+        packet = _source.Reader(self._receive(packet_size_bytes - 11))
         if flags == 0 and code == 0x4064:
             self._events.append(packet)
             return None
@@ -169,7 +170,7 @@ class Connection:
         payload: bytes = b"",
         *,
         max_reply_bytes: int | None = None,
-    ) -> Reader:
+    ) -> _source.Reader:
         """Sends a command and reads its reply.
 
         Args:
@@ -212,7 +213,7 @@ class Connection:
             15, 1, bytes([kind, 2]) + integer(int(bool(modifier))) + modifier
         )
 
-    def location(self, reader: Reader) -> tuple[int, int, int]:
+    def location(self, reader: _source.Reader) -> tuple[int, int, int]:
         """Reads a JDWP location, dropping the reference type tag.
 
         Args:
@@ -257,7 +258,9 @@ class Connection:
                 type_id = event_reader.num(self.type_id_bytes)
                 signature = event_reader.take(event_reader.num(4)).decode()
                 event_reader.take(4)
-                events.append(Event(kind, thread_id, type_id, data=signature))
+                events.append(
+                    Event(kind, thread_id, type_id, payload=signature)
+                )
             elif kind in (2, 4, 40, 41):
                 type_id, method_id, _ = self.location(event_reader)
                 exception_id = 0

@@ -2,9 +2,7 @@
 
 from typing import Any
 
-from ._model import Call, StopError
-from ._source import ClassFile, Reader
-from ._wire import Connection, ProtocolError, integer
+from codevis_tracer_java import _model, _source, _wire
 
 _PRIMITIVES = {
     "B": ("byte", 1),
@@ -23,7 +21,7 @@ type Frame = tuple[int, int, int, int]
 type Local = tuple[int, int, str, str, int, bool | None]
 
 
-def text(reader: Reader) -> str:
+def text(reader: _source.Reader) -> str:
     """Reads a length-prefixed VM string including modified UTF-8.
 
     Args:
@@ -71,7 +69,7 @@ def check(options: dict[str, Any], name: str, count: int, reason: str) -> None:
     """
     limit = options[name]
     if limit is not None and count > limit:
-        raise StopError(reason)
+        raise _model.StopError(reason)
 
 
 class Frames:
@@ -86,7 +84,7 @@ class Frames:
         minimum_bytes: Lower bound on the accounted size of the snapshot.
     """
 
-    def __init__(self, vm: Connection, options: dict[str, Any]) -> None:
+    def __init__(self, vm: _wire.Connection, options: dict[str, Any]) -> None:
         """Binds metadata and identity tracking to a single VM.
 
         Args:
@@ -95,7 +93,7 @@ class Frames:
         """
         self._vm = vm
         self._options = options
-        self.classes: dict[int, ClassFile] = {}
+        self.classes: dict[int, _source.ClassFile] = {}
         self.methods: dict[Method, tuple[str, str]] = {}
         self._statics: dict[int, list[Field]] = {}
         self._instances: dict[int, list[Field]] = {}
@@ -147,9 +145,9 @@ class Frames:
         active = self._active.get(thread, [])
         if any(method == key for method, _ in active):
             vm = self._vm
-            count = vm.command(11, 7, integer(thread, vm.object_id_bytes)).num(
-                4
-            )
+            count = vm.command(
+                11, 7, _wire.integer(thread, vm.object_id_bytes)
+            ).num(4)
             stack = self.stack(thread, count)
             del active[len(stack) - 1 :]
 
@@ -169,7 +167,9 @@ class Frames:
         frame_reply = vm.command(
             11,
             6,
-            integer(thread, vm.object_id_bytes) + integer(0) + integer(count),
+            _wire.integer(thread, vm.object_id_bytes)
+            + _wire.integer(0)
+            + _wire.integer(count),
         )
         frames = []
         for _ in range(frame_reply.num(4)):
@@ -179,7 +179,7 @@ class Frames:
                 frames.append((frame, class_id, method_id, offset))
         return frames[::-1]
 
-    def prepare(self, class_id: int, source: ClassFile) -> None:
+    def prepare(self, class_id: int, source: _source.ClassFile) -> None:
         """Records the submitted class and its fields in declaration order.
 
         Args:
@@ -188,7 +188,7 @@ class Frames:
         """
         self.classes[class_id] = source
         vm = self._vm
-        reply = vm.command(2, 4, integer(class_id, vm.type_id_bytes))
+        reply = vm.command(2, 4, _wire.integer(class_id, vm.type_id_bytes))
         self._statics[class_id] = []
         self._instances[class_id] = []
         for _ in range(reply.num(4)):
@@ -224,9 +224,9 @@ class Frames:
                         name = f"{self.classes[owner].name}.{name}"
                     seen.add(name)
                     fields.append((field_id, name, descriptor, is_final))
-                owner = vm.command(3, 1, integer(owner, vm.type_id_bytes)).num(
-                    vm.type_id_bytes
-                )
+                owner = vm.command(
+                    3, 1, _wire.integer(owner, vm.type_id_bytes)
+                ).num(vm.type_id_bytes)
             self._layouts[class_id] = fields
         return self._layouts[class_id]
 
@@ -240,11 +240,11 @@ class Frames:
             VM type ID and JVM reference signature.
         """
         vm = self._vm
-        reply = vm.command(9, 1, integer(object_id, vm.object_id_bytes))
+        reply = vm.command(9, 1, _wire.integer(object_id, vm.object_id_bytes))
         reply.take(1)
         class_id = reply.num(vm.type_id_bytes)
         return class_id, text(
-            vm.command(2, 1, integer(class_id, vm.type_id_bytes))
+            vm.command(2, 1, _wire.integer(class_id, vm.type_id_bytes))
         )
 
     def _type_name(self, descriptor: str) -> str:
@@ -277,7 +277,7 @@ class Frames:
         )
 
     def _value(
-        self, reader: Reader, tag: str, signature: str, pending: Pending
+        self, reader: _source.Reader, tag: str, signature: str, pending: Pending
     ) -> tuple:
         """Reads a value, reserving each new ID before following its edges.
 
@@ -328,7 +328,7 @@ class Frames:
                 reply = vm.command(
                     10,
                     1,
-                    integer(object_id, vm.object_id_bytes),
+                    _wire.integer(object_id, vm.object_id_bytes),
                     max_reply_bytes=remaining_bytes,
                 )
                 self.string_bytes += reply.getbuffer().nbytes - 4
@@ -358,10 +358,10 @@ class Frames:
                 table_reply = vm.command(
                     6,
                     2,
-                    integer(class_id, vm.type_id_bytes)
-                    + integer(method_id, vm.method_id_bytes),
+                    _wire.integer(class_id, vm.type_id_bytes)
+                    + _wire.integer(method_id, vm.method_id_bytes),
                 )
-            except ProtocolError as exc:
+            except _wire.ProtocolError as exc:
                 if exc.args != (101,):
                     raise
             else:
@@ -385,7 +385,7 @@ class Frames:
             self._variables[key] = rows
         return self._variables[key]
 
-    def calls(self, thread: int, stack: list[Frame]) -> tuple[Call, ...]:
+    def calls(self, thread: int, stack: list[Frame]) -> tuple[_model.Call, ...]:
         """Reads each active binding at its frame's live bytecode position.
 
         Args:
@@ -420,11 +420,11 @@ class Frames:
             self._charge(1 + len(visible))
             bindings = {}
             if visible:
-                request_bytes = integer(thread, vm.object_id_bytes) + integer(
-                    frame, vm.frame_id_bytes
-                )
-                request_bytes += integer(len(visible)) + b"".join(
-                    integer(slot) + desc[0].encode()
+                request_bytes = _wire.integer(
+                    thread, vm.object_id_bytes
+                ) + _wire.integer(frame, vm.frame_id_bytes)
+                request_bytes += _wire.integer(len(visible)) + b"".join(
+                    _wire.integer(slot) + desc[0].encode()
                     for _, desc, slot, _ in visible
                 )
                 locals_reply = vm.command(16, 1, request_bytes)
@@ -446,7 +446,7 @@ class Frames:
                             observed,
                         )
                     )
-            calls.append((call_id, name, bindings, source.file, line))
+            calls.append((call_id, name, bindings, source.source_path, line))
         self._expand(pending)
         return tuple(calls)
 
@@ -476,11 +476,12 @@ class Frames:
             return {}
         self._charge(len(fields))
         vm = self._vm
-        request = integer(
+        request = _wire.integer(
             owner_id, vm.type_id_bytes if is_static else vm.object_id_bytes
         )
-        request += integer(len(fields)) + b"".join(
-            integer(field_id, vm.field_id_bytes) for field_id, _, _, _ in fields
+        request += _wire.integer(len(fields)) + b"".join(
+            _wire.integer(field_id, vm.field_id_bytes)
+            for field_id, _, _, _ in fields
         )
         reply = (
             vm.command(2, 6, request)
@@ -488,7 +489,7 @@ class Frames:
             else vm.command(9, 2, request)
         )
         if reply.num(4) != len(fields):
-            raise ProtocolError("Wrong number of field values")
+            raise _wire.ProtocolError("Wrong number of field values")
         bindings = {}
         for _, name, descriptor, is_final in fields:
             slot = self._value(reply, chr(reply.num(1)), descriptor, pending)
@@ -542,13 +543,13 @@ class Frames:
                     fields,
                 )
                 continue
-            array_id = integer(object_id, vm.object_id_bytes)
+            array_id = _wire.integer(object_id, vm.object_id_bytes)
             length = vm.command(13, 1, array_id).num(4)
             self._charge(length)
             elements = []
             if length:
                 reply = vm.command(
-                    13, 2, array_id + integer(0) + integer(length)
+                    13, 2, array_id + _wire.integer(0) + _wire.integer(length)
                 )
                 element_tag = chr(reply.num(1))
                 for _ in range(reply.num(4)):

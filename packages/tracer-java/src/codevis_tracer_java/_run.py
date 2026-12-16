@@ -3,6 +3,7 @@
 import codecs
 import json
 import os
+import pathlib
 import socket
 import subprocess
 import sys
@@ -10,13 +11,9 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from pathlib import Path
 from typing import IO
 
-from ._debug import Recording
-from ._model import UNKNOWN, Capture, Context, Result, StopError, Stream
-from ._source import Program, Submission, classpath
-from ._wire import Connection, ProtocolError
+from codevis_tracer_java import _debug, _model, _source, _wire
 
 _JVM_PATHS = (
     "lib/server/libjvm.dylib",
@@ -37,8 +34,11 @@ def _finish(proc: subprocess.Popen) -> None:
 
 
 def compile_java(
-    sub: Submission, work: Path, java: Path, closed: threading.Event
-) -> Path:
+    sub: _source.Submission,
+    work: pathlib.Path,
+    java: pathlib.Path,
+    closed: threading.Event,
+) -> pathlib.Path:
     """Runs javac with private output and disabled annotation processing.
 
     Args:
@@ -73,7 +73,7 @@ def compile_java(
         "-processorpath",
         "",
         "-classpath",
-        classpath(sub, output),
+        _source.classpath(sub, output),
         "-sourcepath",
         roots,
         "-Xprefer:source",
@@ -91,7 +91,7 @@ def compile_java(
         try:
             while True:
                 if closed.is_set():
-                    raise StopError("cancelled")
+                    raise _model.StopError("cancelled")
                 try:
                     compiler_output = compiler.communicate(timeout=0.1)[0]
                     break
@@ -113,12 +113,12 @@ def compile_java(
             and any(line.startswith("\tat jdk.compiler/") for line in lines)
             and "error:" not in message
         ):
-            raise StopError(
+            raise _model.StopError(
                 "compiler_heap_limit",
                 f"Compiler heap limit {heap} MiB reached before "
                 "source validity could be established.",
             )
-        raise StopError(
+        raise _model.StopError(
             "compile_error",
             message.strip()
             or f"javac exited with status {compiler.returncode}",
@@ -127,10 +127,10 @@ def compile_java(
 
 
 def analyze_locals(
-    sub: Submission,
-    program: Program,
-    work: Path,
-    java: Path,
+    sub: _source.Submission,
+    program: _source.Program,
+    work: pathlib.Path,
+    java: pathlib.Path,
     checkpoint: Callable[[], None],
 ) -> str | None:
     """Attaches source modifiers while the compiler's JVM slot is free.
@@ -156,7 +156,7 @@ def analyze_locals(
         if any(token in source for token in ("final", "\\u", "try"))
     }
     for compiled in program.classes.values():
-        compiled.is_plain = compiled.file not in sources
+        compiled.is_plain = compiled.source_path not in sources
     if not sources:
         return None
     environment = os.environ.copy()
@@ -180,7 +180,7 @@ def analyze_locals(
     command = [
         sys.executable,
         "-IB",
-        Path(__file__).with_name("_declarations.py"),
+        pathlib.Path(__file__).with_name("_declarations.py"),
         library,
         str(sub.options["worker_heap_mib"]),
     ]
@@ -234,7 +234,7 @@ def analyze_locals(
                 (first, last, is_final)
             )
         for compiled in program.classes.values():
-            if compiled.file == path:
+            if compiled.source_path == path:
                 compiled.modifiers = modifiers
     return quality
 
@@ -300,7 +300,7 @@ class _Output:
             if self.is_truncated:
                 break
 
-    def finish(self) -> Stream:
+    def finish(self) -> _model.Stream:
         """Flushes a possible incomplete final UTF-8 character.
 
         Returns:
@@ -329,8 +329,8 @@ class Guest:
 
     def __init__(
         self,
-        sub: Submission,
-        compiled: Program,
+        sub: _source.Submission,
+        compiled: _source.Program,
         closed: threading.Event,
         start_seconds: float,
     ) -> None:
@@ -350,7 +350,7 @@ class Guest:
         self.timeout_ms = opts["timeout_ms"]
         self.stdout = _Output(opts["max_output_bytes"])
         self.stderr = _Output(opts["max_output_bytes"])
-        self.recording = Recording(compiled, opts, self.visible)
+        self.recording = _debug.Recording(compiled, opts, self.visible)
         self.process: subprocess.Popen[bytes]
         self.exit_code: int | None = None
 
@@ -367,21 +367,21 @@ class Guest:
             process.stderr, is_startup=not self.recording.has_started
         )
         if self.closed.is_set():
-            raise StopError("cancelled")
+            raise _model.StopError("cancelled")
         if self.stdout.is_truncated or self.stderr.is_truncated:
-            raise StopError("output_limit")
+            raise _model.StopError("output_limit")
         now_seconds = time.monotonic()
         if (
             self.timeout_ms
             and (now_seconds - self.start_seconds) * 1000 >= self.timeout_ms
         ):
-            raise StopError("timeout")
+            raise _model.StopError("timeout")
         if (
             self.recording.exit_due_seconds
             and now_seconds >= self.recording.exit_due_seconds
             and process.poll() is None
         ):
-            raise StopError(
+            raise _model.StopError(
                 "guest_exit", "Guest exit status unavailable after 30 s"
             )
 
@@ -411,19 +411,21 @@ class Guest:
                 break
             except TimeoutError:
                 if self.process.poll() is not None:
-                    raise StopError(
+                    raise _model.StopError(
                         "tracer_error", "Guest failed before JDWP startup"
                     ) from None
         server.close()
         with sock:
-            self.recording.run(Connection(sock, self.poll))
+            self.recording.run(_wire.Connection(sock, self.poll))
         while self.process.poll() is None:
             self.poll()
             time.sleep(0.005)
         self.exit_code = self.process.returncode
         self.poll()
 
-    def run(self, work: Path, java: Path, context: Context) -> Result:
+    def run(
+        self, work: pathlib.Path, java: pathlib.Path, context: _model.Context
+    ) -> _model.Result:
         """Starts one dedicated guest and returns only fully committed steps.
 
         Args:
@@ -455,7 +457,7 @@ class Guest:
                 *flags,
                 debug,
                 "-cp",
-                classpath(self.submission, work / "classes"),
+                _source.classpath(self.submission, work / "classes"),
                 self.program.main.name,
                 *job.args,
             ]
@@ -473,12 +475,12 @@ class Guest:
                     os.set_blocking(process.stdout.fileno(), False)
                     os.set_blocking(process.stderr.fileno(), False)
                     self._listen(server)
-                except StopError as stop:
+                except _model.StopError as stop:
                     reason = stop.args[0]
                     messages = (str(stop.args[-1]),)
                 except (
                     EOFError,
-                    ProtocolError,
+                    _wire.ProtocolError,
                     ConnectionError,
                     TimeoutError,
                 ) as exc:
@@ -535,11 +537,11 @@ class Guest:
             counts["droppedSnapshots"] = 1
         capture = None
         if rec.has_started:
-            capture = Capture(
+            capture = _model.Capture(
                 tuple(rec.steps.values()),
                 stdout,
                 stderr,
-                UNKNOWN,
+                _model.UNKNOWN,
                 "complete" if status == "completed" else "incomplete",
                 stop_tag,
                 {"engine": "codevis-tracer-java"},
@@ -548,7 +550,7 @@ class Guest:
             context = context._replace(
                 code=self.submission.code,
                 sources=self.submission.sources,
-                entry_file=self.program.main.file,
+                entry_file=self.program.main.source_path,
                 stdin=job.stdin,
                 uncaptured_output=None,
             )
@@ -556,7 +558,7 @@ class Guest:
             context = context._replace(
                 uncaptured_output=("".join(stdout[0]), "".join(stderr[0]))
             )
-        return Result(
+        return _model.Result(
             status,
             reason,
             "trace",

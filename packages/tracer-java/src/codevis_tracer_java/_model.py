@@ -1,10 +1,10 @@
 """Inputs and observations for one independent Java execution."""
 
+import dataclasses
 import os
+import pathlib
+import types
 from collections.abc import Mapping
-from dataclasses import dataclass
-from pathlib import Path
-from types import MappingProxyType
 from typing import Any, NamedTuple
 
 LIMITS = {
@@ -42,7 +42,7 @@ _TRACE = {
     "type_style": "fqn",
     "remove_main_args": False,
 }
-type PathLike = str | Path
+type PathLike = str | pathlib.Path
 type Stream = tuple[tuple[str, ...], bool]
 type Call = tuple[str, str, dict[str, tuple], str, int | None]
 type Cursor = tuple[str, int | None, str | None]
@@ -66,7 +66,7 @@ def _validate(name: str, setting: Any, default: Any) -> None:
     if name == "guest_heap_mib" and setting == "jvm-default":
         return
     if name == "jdk_home":
-        if not isinstance(setting, str | Path):
+        if not isinstance(setting, str | pathlib.Path):
             raise TypeError(name)
         return
     if type(setting) is not type(default):
@@ -78,7 +78,7 @@ def _validate(name: str, setting: Any, default: Any) -> None:
     if name == "type_style" and setting not in ("simple", "fqn"):
         raise ValueError(name)
     if name in ("source_roots", "class_path") and not all(
-        isinstance(x, str | Path) for x in setting
+        isinstance(x, str | pathlib.Path) for x in setting
     ):
         raise TypeError(name)
     if name == "breakpoints":
@@ -94,7 +94,7 @@ def _validate(name: str, setting: Any, default: Any) -> None:
                 raise TypeError(name)
 
 
-@dataclass(frozen=True, init=False, slots=True)
+@dataclasses.dataclass(frozen=True, init=False, slots=True)
 class _Options:
     """Keeps explicit overrides separate from inherited limits.
 
@@ -127,7 +127,7 @@ class _Options:
             if name not in allowed:
                 raise TypeError(f"Unsupported option {name}")
             _validate(name, setting, allowed[name])
-        object.__setattr__(self, "values", MappingProxyType(kwargs))
+        object.__setattr__(self, "values", types.MappingProxyType(kwargs))
 
 
 class TraceOptions(_Options):
@@ -154,7 +154,7 @@ class SessionOptions(_Options):
         return settings
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class Job:
     """An immutable request. File inputs are read at submission time.
 
@@ -184,7 +184,7 @@ class Job:
         if self.source is not None and not isinstance(self.source, str):
             raise TypeError("source")
         if not isinstance(self.paths, tuple) or not all(
-            isinstance(x, str | Path) for x in self.paths
+            isinstance(x, str | pathlib.Path) for x in self.paths
         ):
             raise TypeError("paths")
         if (self.source is None) != bool(self.paths):
