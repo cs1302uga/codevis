@@ -175,7 +175,7 @@ class ObjectState:
 
     Attributes:
         type_name: Guest language type.
-        contents: Named fields, ordered elements, scalar state or missing state.
+        contents: Fields, an array, a Java collection, scalar or missing state.
         declarations: Java types and modifiers recorded for fields.
         lambda_method: Reconstructed Java method, independent of the fields.
     """
@@ -184,6 +184,8 @@ class ObjectState:
     contents: (
         Bindings
         | tuple[Value, ...]
+        | java.Set
+        | java.Map
         | python.Integer
         | java.String
         | java.Primitive
@@ -228,7 +230,8 @@ class ObjectState:
             if java.box_type(self.type_name) != self.contents.type_name:
                 raise ValueError("Java wrapper and primitive disagree")
         elif not isinstance(
-            self.contents, python.Integer | Omitted | Unavailable
+            self.contents,
+            java.Set | java.Map | python.Integer | Omitted | Unavailable,
         ):
             raise TypeError("Invalid object contents")
 
@@ -419,6 +422,11 @@ class Snapshot:
                 self._check_refs(contents.values())
             elif isinstance(contents, tuple):
                 self._check_refs(contents)
+            elif isinstance(contents, java.Set):
+                self._check_refs(contents.elements)
+            elif isinstance(contents, java.Map):
+                for pair in contents.entries:
+                    self._check_refs(pair)
         self._check_refs(self.statics.values())
         for frame in frames:
             self._check_refs(frame.locals.values())
@@ -572,6 +580,11 @@ class Trace:
                 raise TypeError("Expected a snapshot")
             if self.language != "java" and step.cause != ("unknown",):
                 raise ValueError("Snapshot causes require a Java trace")
+            if self.language != "java" and any(
+                isinstance(obj.contents, java.Set | java.Map)
+                for obj in step.objects.values()
+            ):
+                raise ValueError("Java collections require a Java trace")
             trigger = step.triggering_thread_id
             if self.multithread != (trigger is not None):
                 raise ValueError("Thread context disagrees with capture mode")

@@ -5,6 +5,7 @@ import itertools
 from collections.abc import Mapping
 
 import codevis_core as core
+from codevis_core import java
 
 
 def inspect_pair(
@@ -126,6 +127,11 @@ def observations(trace: core.Trace) -> tuple:
                     payload = ("fields", bindings(contents))
                 elif isinstance(contents, tuple):
                     payload = ("elements", tuple(map(value, contents)))
+                elif isinstance(contents, java.Set):
+                    payload = ("set", tuple(map(value, contents.elements)))
+                elif isinstance(contents, java.Map):
+                    pairs = ((value(k), value(v)) for k, v in contents.entries)
+                    payload = ("map", tuple(pairs))
                 else:
                     payload = contents
                 heap[objects[target]] = (
