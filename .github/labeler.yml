@@ -37,6 +37,7 @@
           - "tests/integration/installed.py"
           - "tests/test_preview*.py"  # Root wheel tests cover cache, cleanup and JVM limits.
           - "tests/test_workflow.py"
+          - "packages/tracer-java/tests/test_standalone.py"  # Live JDK matrix.
           - "tests/test_policy.py"
           - "tests/test_docstrings.py"
           - "tests/test_frozen.py"

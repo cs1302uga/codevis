@@ -291,9 +291,11 @@ Each analysis gets a fresh five-second allowance by default
 The tracing deadline keeps running and wins a tie. If only the worker
 times out or fails, the session discards it and the guest can still run
 with debugger types. Modifiers that need source analysis become unknown.
-Lambda method text also becomes unavailable. A resolved analysis can still
-leave an individual expression ambiguous.
-Check `result.label_quality` and `result.diagnostics` for the reason.
+Lambda method text also becomes unavailable. Check `result.label_quality`
+and `result.diagnostics` for analysis failures. A successful parse can
+still leave a modifier or lambda body ambiguous. In that case the
+individual observation stays unknown or unavailable, the quality remains
+`resolved` and the tracer emits no analysis failure notice.
 
 ## Verification
 
@@ -306,6 +308,16 @@ uv run --locked python -m unittest discover -s packages/tracer-java/tests -v
 Repeat with the installed tracer wheel and the tests copied outside
 the checkout, using only the tracer's declared dependencies. Separately
 run the workspace wheel checks with Java hidden from the import probes.
+
+The Linux PR jobs run this suite on both [pinned JDKs](../CONTRIBUTING.md#java-tracer-development).
+`test_label_allowance` synchronizes four sessions after compilation.
+Each session has two JVM slots so it can keep its worker during guest
+execution. All four requests must overlap within the analysis allowance.
+Each worker analyzes a different program on its second request.
+Both rounds use the default five-second allowance. They check scoped
+modifiers, a generic alias across two files, a resource and multi-catch
+parameter, and a lambda body. An unexpected fallback fails the test
+even if the guest prints the expected output.
 
 The reference for breakpoint binding, event selection and accounting
 is `cs1302-tracer` v5.0.1 at `3ade0a16655d9c707833edccf7a5924ebec03c11`.
