@@ -352,6 +352,100 @@ class Live(unittest.TestCase):
             self.assertIs(binding_by_name["view"][2], result is not updated)
             self.assertEqual("".join(result.capture.stdout[0]), "sharedshared")
 
+    def test_single_slot(self) -> None:
+        """Discovery and a batch both progress after a suspended guest."""
+        settings = java.SessionOptions(max_jvms=1, timeout_ms=60_000)
+        labelled = java.Job.from_text(
+            _SCOPES, options=java.TraceOptions(breakpoints=(6,))
+        )
+        plain = java.Job.from_text(_SOURCE)
+        guest_ready = threading.Event()
+        contention_seen = threading.Event()
+        barrier = threading.Barrier(3, action=contention_seen.set, timeout=15)
+        snapshot = _debug.Recording._snapshot
+        launch = subprocess.Popen
+        launch_lock = threading.Lock()
+        children = []
+        roles = []
+
+        def hold(recording: _debug.Recording, event: _wire.Event) -> None:
+            """Keeps the first guest suspended until both callers contend.
+
+            Args:
+                recording: Guest recording at a debugger stop.
+                event: Event that triggered the snapshot.
+            """
+            snapshot(recording, event)
+            if event.kind == 2 and not contention_seen.is_set():
+                guest_ready.set()
+                barrier.wait()
+
+        def enter() -> None:
+            """Acquires the slot after both contenders find it occupied."""
+            if guest_ready.is_set() and not contention_seen.is_set():
+                self.assertFalse(slots.acquire(blocking=False))
+                self.assertEqual(roles, ["javac", "parser", "java"])
+                self.assertIsNone(children[-1].poll())
+                barrier.wait()
+            self.assertTrue(slots.acquire(timeout=30))
+
+        def observe(command: list, **options: Any) -> subprocess.Popen:
+            """Requires the previous child to be reaped before each launch.
+
+            Args:
+                command: Process arguments.
+                **options: Original launch settings.
+
+            Returns:
+                The live child process.
+            """
+            with launch_lock:
+                if children:
+                    self.assertIsNotNone(children[-1].returncode, roles)
+                role = pathlib.Path(command[0]).stem
+                if any(
+                    str(arg).endswith("_declarations.py") for arg in command
+                ):
+                    role = "parser"
+                roles.append(role)
+                child = launch(command, **options)
+                children.append(child)
+                return child
+
+        session = java.Session(settings)
+        slots = session._slots
+        with (
+            session,
+            mock.patch.object(subprocess, "Popen", observe),
+            mock.patch.object(_debug.Recording, "_snapshot", hold),
+            mock.patch.object(session, "_slots") as admission,
+            concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool,
+        ):
+            admission.__enter__.side_effect = enter
+            admission.__exit__.side_effect = slots.__exit__
+            single = pool.submit(session.trace, labelled)
+            self.assertTrue(guest_ready.wait(15))
+            discovery = pool.submit(
+                session.breakpoints, java.Job.from_text(_SCOPES)
+            )
+            batch = pool.submit(session.trace_all, [plain, labelled])
+            single_result = single.result(timeout=30)
+            self.assertIn(("Scopes.java", 6), discovery.result(timeout=30))
+            plain_result, labelled_result = batch.result(timeout=30)
+            self.assertIsNotNone(children[-1].returncode)
+            self.assertCountEqual(
+                roles, ["javac"] * 4 + ["parser"] * 2 + ["java"] * 3
+            )
+        for result, quality, output in (
+            (single_result, "resolved", "sharedshared"),
+            (plain_result, None, "22"),
+            (labelled_result, "resolved", "sharedshared"),
+        ):
+            self.assertEqual(result.status, "completed", result.diagnostics)
+            assert result.capture
+            self.assertEqual(result.label_quality, quality)
+            self.assertEqual("".join(result.capture.stdout[0]), output)
+
     def test_concurrent_workers(self) -> None:
         """Each concurrent worker retires after its own second request."""
         settings = java.SessionOptions(max_jvms=4, worker_max_requests=2)
