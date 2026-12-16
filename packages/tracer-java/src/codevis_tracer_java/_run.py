@@ -156,7 +156,7 @@ def analyze_locals(
         if any(token in source for token in ("final", "\\u", "try"))
     }
     for compiled in program.classes.values():
-        compiled.is_plain = compiled.file not in sources
+        compiled.is_plain = compiled.source_path not in sources
     if not sources:
         return None
     environment = os.environ.copy()
@@ -234,7 +234,7 @@ def analyze_locals(
                 (first, last, is_final)
             )
         for compiled in program.classes.values():
-            if compiled.file == path:
+            if compiled.source_path == path:
                 compiled.modifiers = modifiers
     return quality
 
@@ -550,7 +550,7 @@ class Guest:
             context = context._replace(
                 code=self.submission.code,
                 sources=self.submission.sources,
-                entry_file=self.program.main.file,
+                entry_file=self.program.main.source_path,
                 stdin=job.stdin,
                 uncaptured_output=None,
             )

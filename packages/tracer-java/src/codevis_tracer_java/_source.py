@@ -214,7 +214,7 @@ class ClassFile:
 
     Attributes:
         name: Binary class name.
-        file: Debug path relative to its package root.
+        source_path: Debug path relative to its package root.
         methods: Line and bytecode offset pairs by name and descriptor.
         empty: Methods whose only instruction is a void return.
         modifiers: Source ranges and finality by method, name and parameter
@@ -223,7 +223,7 @@ class ClassFile:
     """
 
     name: str
-    file: str
+    source_path: str
     methods: dict[tuple[str, str], list[tuple[int, int]]]
     empty: set[tuple[str, str]]
     modifiers: (
@@ -369,7 +369,7 @@ class Program:
         return tuple(
             sorted(
                 {
-                    _model.Location(c.file, line)
+                    _model.Location(c.source_path, line)
                     for c in self.classes.values()
                     for rows in c.methods.values()
                     for line, _ in rows
@@ -398,13 +398,13 @@ def program(
     for path in sorted(root.rglob("*.class")):
         compiled_class = read_class(path, root)
         checkpoint()
-        if compiled_class.file in sub.sources:
+        if compiled_class.source_path in sub.sources:
             classes[compiled_class.name] = compiled_class
     for source_path in sub.sources:
         entries = [
             (c, sig)
             for c in classes.values()
-            if c.file == source_path
+            if c.source_path == source_path
             and not re.search(r"\$\d", c.name)
             and sub.job.main_class in (None, c.name)
             for name, sig in c.methods

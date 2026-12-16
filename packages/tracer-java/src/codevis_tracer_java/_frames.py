@@ -441,7 +441,7 @@ class Frames:
                             observed,
                         )
                     )
-            calls.append((cid, name, bindings, source.file, line))
+            calls.append((cid, name, bindings, source.source_path, line))
         self._expand(pending)
         return tuple(calls)
 

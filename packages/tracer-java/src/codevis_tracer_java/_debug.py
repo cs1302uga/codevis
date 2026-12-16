@@ -76,7 +76,7 @@ class Recording:
         """
         vm = self._vm
         cls = event.type_id
-        source = self._program.classes[_frames.typename(str(event.data))]
+        source = self._program.classes[_frames.typename(str(event.payload))]
         loader = vm.command(2, 2, _wire.integer(cls, vm.ref)).num(vm.obj)
         if self._loader is None:
             self._loader = loader
@@ -108,9 +108,9 @@ class Recording:
                     and line not in self._selectors
                     and not any(
                         isinstance(selector, str)
-                        and ("/" + source.file + ":" + str(line)).endswith(
-                            "/" + selector
-                        )
+                        and (
+                            "/" + source.source_path + ":" + str(line)
+                        ).endswith("/" + selector)
                         for selector in self._selectors
                     )
                 ):
@@ -320,7 +320,7 @@ class Recording:
         else:
             if event.kind == 4:
                 self.exception = _frames.typename(
-                    self._frames.reference_type(int(event.data))[1]
+                    self._frames.reference_type(int(event.payload))[1]
                 )
                 if tid == self._entry_thread:
                     self._wait()

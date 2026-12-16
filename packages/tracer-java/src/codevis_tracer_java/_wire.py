@@ -47,14 +47,14 @@ class Event(NamedTuple):
         thread: Triggering thread ID.
         type_id: Prepared or executing type.
         method: Executing method ID.
-        data: Prepared signature or exception object ID.
+        payload: Prepared signature or exception object ID.
     """
 
     kind: int
     thread: int = 0
     type_id: int = 0
     method: int = 0
-    data: str | int = 0
+    payload: str | int = 0
 
 
 class Connection:
@@ -241,7 +241,7 @@ class Connection:
                 cls = event_reader.num(self.ref)
                 sig = event_reader.take(event_reader.num(4)).decode()
                 event_reader.take(4)
-                events.append(Event(kind, tid, cls, data=sig))
+                events.append(Event(kind, tid, cls, payload=sig))
             elif kind in (2, 4, 40, 41):
                 cls, mid, _ = self.location(event_reader)
                 exc = 0
