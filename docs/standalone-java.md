@@ -15,7 +15,7 @@ security sandbox.
 Run this example in the synced workspace or with the standalone wheel.
 
 ```python
-from codevis_tracer_java import Job, Session, TraceOptions
+import codevis_tracer_java as java
 
 source = """public class Demo {
     public static void main(String[] args) {
@@ -25,11 +25,11 @@ source = """public class Demo {
 }
 """
 
-with Session() as session:
-    locations = session.breakpoints(Job.from_text(source))
+with java.Session() as session:
+    locations = session.breakpoints(java.Job.from_text(source))
     assert ("Demo.java", 4) in locations
-    options = TraceOptions(all_breakpoints=True)
-    result = session.trace(Job.from_text(source, options=options))
+    options = java.TraceOptions(all_breakpoints=True)
+    result = session.trace(java.Job.from_text(source, options=options))
 
 assert result.status == "completed", result.diagnostics
 assert result.capture is not None

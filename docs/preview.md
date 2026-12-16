@@ -72,14 +72,15 @@ codevis trace Main.java -o example.json -- hello
 ```
 
 ```python
-from pathlib import Path
+import pathlib
+
+from codevis_core import native
 
 import codevis
-from codevis_core import native
 
 result = codevis.trace_file("Main.java", args=["hello"])
 if result.trace is not None:
-    Path("example.json").write_bytes(native.dumps(result.trace))
+    pathlib.Path("example.json").write_bytes(native.dumps(result.trace))
 if result.failure:
     print(result.failure, *result.diagnostics)
 ```
@@ -147,11 +148,11 @@ In Python, the same settings apply to text, files and jobs. Check
 on stderr.
 
 ```python
-from pathlib import Path
+import pathlib
 
 import codevis
 
-cache = Path.home() / ".cache" / "codevis"
+cache = pathlib.Path.home() / ".cache" / "codevis"
 job = codevis.Job.from_file("Main.java", args=["hello"])
 first = codevis.trace(job, cache="refresh", cache_dir=cache)
 view = codevis.visualize(job, theme="dark", cache="reuse", cache_dir=cache)
@@ -246,11 +247,11 @@ jobs to `Session.trace_all` for independent executions. Each position in
 the returned tuple corresponds to the same position in the input.
 
 ```python
-from pathlib import Path
+import pathlib
 
 import codevis
 
-cache = Path.home() / ".cache" / "codevis"
+cache = pathlib.Path.home() / ".cache" / "codevis"
 job = codevis.Job.from_file("Main.java", args=["hello"])
 with codevis.Session(cache="reuse", cache_dir=cache) as session:
     first, second = session.trace_all([job, job])
@@ -384,14 +385,15 @@ In Python, `visualize_file` keeps the trace and image in memory.
 when drawing fails, check each stage separately.
 
 ```python
-from pathlib import Path
+import pathlib
+
+from codevis_core import native
 
 import codevis
-from codevis_core import native
 
 result = codevis.visualize_file("Main.java", args=["hello"])
 if result.trace is not None:
-    with Path("saved.json").open("xb") as stream:
+    with pathlib.Path("saved.json").open("xb") as stream:
         stream.write(native.dumps(result.trace))
 if result.image is not None:
     result.image.save("main.png")
