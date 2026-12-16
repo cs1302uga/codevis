@@ -42,13 +42,13 @@ class _Row:
 
     Attributes:
         name: Label printed on the left.
-        value: Text printed on the right.
+        label: Text printed on the right.
         observed: The original value or observation marker.
         declared: Type and modifiers shown before the binding name.
     """
 
     name: str
-    value: str
+    label: str
     observed: core.Value | java.String
     declared: str = ""
 
@@ -60,16 +60,16 @@ class _Row:
         return None
 
 
-def _text(value: str) -> str:
+def _text(text: str) -> str:
     """Escapes controls and characters outside the font's ASCII repertoire.
 
     Args:
-        value: A guest label or identifier.
+        text: A guest label or identifier.
 
     Returns:
         Single-line text safe to display even for isolated UTF-16 surrogates.
     """
-    return json.dumps(value, ensure_ascii=True)[1:-1]
+    return json.dumps(text, ensure_ascii=True)[1:-1]
 
 
 def _type_label(name: str) -> str:
@@ -86,14 +86,14 @@ def _type_label(name: str) -> str:
 
 def _row(
     name: str,
-    value: core.Value | java.String,
+    observed: core.Value | java.String,
     declaration: java.Declaration | None = None,
 ) -> _Row:
     """Formats observed Java values without resolving uncertain handles.
 
     Args:
         name: Binding name or array index.
-        value: Recorded state.
+        observed: Recorded state.
         declaration: Type and modifier evidence, when available.
 
     Returns:
@@ -107,31 +107,33 @@ def _row(
         prefix = "final " if declaration.final else ""
         declared = _type_label(prefix + declaration.type_name)
     name = _text(name)
-    if isinstance(value, core.Reference):
-        label = "@" + _text(value.object_id)
-    elif isinstance(value, core.UncertainReference):
-        label = "uncertain " + _text(value.handle)
-    elif isinstance(value, core.Unavailable):
+    if isinstance(observed, core.Reference):
+        label = "@" + _text(observed.object_id)
+    elif isinstance(observed, core.UncertainReference):
+        label = "uncertain " + _text(observed.handle)
+    elif isinstance(observed, core.Unavailable):
         label = "unavailable"
-    elif isinstance(value, core.Omitted):
+    elif isinstance(observed, core.Omitted):
         label = "omitted"
-        if value.reason:
-            label += " (" + _text(value.reason) + ")"
-    elif isinstance(value, java.Null):
+        if observed.reason:
+            label += " (" + _text(observed.reason) + ")"
+    elif isinstance(observed, java.Null):
         label = "null"
-    elif isinstance(value, java.String):
-        label = json.dumps(value.value)
-    elif isinstance(value, java.Primitive):
-        if value.type_name == "char":
-            label = "'" + _text(str(value.value)).replace("'", r"\'") + "'"
-        elif value.type_name in ("float", "double"):
-            fmt = ">f" if value.type_name == "float" else ">d"
-            label = str(struct.unpack(fmt, bytes.fromhex(str(value.value)))[0])
+    elif isinstance(observed, java.String):
+        label = json.dumps(observed.value)
+    elif isinstance(observed, java.Primitive):
+        if observed.type_name == "char":
+            label = "'" + _text(str(observed.value)).replace("'", r"\'") + "'"
+        elif observed.type_name in ("float", "double"):
+            fmt = ">f" if observed.type_name == "float" else ">d"
+            label = str(
+                struct.unpack(fmt, bytes.fromhex(str(observed.value)))[0]
+            )
         else:
-            label = str(value.value).lower()
+            label = str(observed.value).lower()
     else:
         raise LayoutError("Unsupported Java value")
-    return _Row(name, label, value, declared)
+    return _Row(name, label, observed, declared)
 
 
 def _fields(
@@ -162,13 +164,13 @@ class _Card:
         collection: Collection kind for grouping rows and spacing routes.
         code: Reconstructed method lines, separate from recorded bindings.
         code_height: Space for the method including padding.
-        x: Left edge.
-        y: Top edge.
+        left_px: Left edge.
+        top_px: Top edge.
         width: Full card width.
         header: Height reserved for the heading.
         cell: Width of one value box.
         inset: Space beside the value boxes for downward turns.
-        split: Put a type above its field name in narrow cards.
+        is_split: Put a type above its field name in narrow cards.
         height: Full card height.
         pitch: Vertical space per binding.
     """
@@ -177,12 +179,12 @@ class _Card:
     detail: str
     rows: list[_Row]
     kind: str = "object"
-    x: int = 0
-    y: int = 0
+    left_px: int = 0
+    top_px: int = 0
     width: int = 0
     header: int = 30
     cell: int = 48
-    split: bool = False
+    is_split: bool = False
     inset: int = 0
     code: tuple[str, ...] = ()
     collection: str | None = None
@@ -192,24 +194,26 @@ class _Card:
         """Space occupied by reconstructed code below any captured fields."""
         return 18 * len(self.code) + 14 if self.code else 0
 
-    def paint_code(self, c: Canvas, x: int, y: int, width: int) -> None:
+    def paint_code(
+        self, canvas: Canvas, code_x: int, code_y: int, width: int
+    ) -> None:
         """Draws the method without introducing value boxes or references.
 
         Args:
-            c: Drawing surface.
-            x: Left edge of the object.
-            y: Top of the code block.
+            canvas: Drawing surface.
+            code_x: Left edge of the object.
+            code_y: Top of the code block.
             width: Width of the object.
         """
         if self.rows:
-            c.path(f"M{x + 1} {y}h{width - 2}", c.edge, 0.6)
+            canvas.path(f"M{code_x + 1} {code_y}h{width - 2}", canvas.edge, 0.6)
         for i, line in enumerate(self.code):
-            c.text(x + 10, y + 20 + 18 * i, line)
+            canvas.text(code_x + 10, code_y + 20 + 18 * i, line)
 
     @property
     def pitch(self) -> int:
         """Height of a binding, including spacing."""
-        return 44 if self.split else 34
+        return 44 if self.is_split else 34
 
     @property
     def height(self) -> int:
@@ -223,24 +227,26 @@ class _Card:
             count = max(count, 2)
         return self.header + self.pitch * count + 6 + self.code_height
 
-    def measure(self, font: ImageFont.FreeTypeFont, narrow: bool) -> None:
+    def measure(self, font: ImageFont.FreeTypeFont, is_narrow: bool) -> None:
         """Fits names and values using the actual bundled font.
 
         Args:
             font: Measurement font at 14 px.
-            narrow: Allow length or declaration wrapping.
+            is_narrow: Allow length or declaration wrapping.
 
         Raises:
             LayoutError: A single label exceeds drawing limits.
         """
 
-        def width(text: str, size: int = 14, *, reference: bool = False) -> int:
+        def width(
+            text: str, size: int = 14, *, has_target: bool = False
+        ) -> int:
             """Measures a label before adding its padding.
 
             Args:
                 text: Escaped text.
                 size: Intended text size.
-                reference: Measure the full ID before scaling to display size.
+                has_target: Measure the full ID before scaling to display size.
 
             Returns:
                 Rounded up width in pixels.
@@ -250,14 +256,14 @@ class _Card:
             """
             if len(text) > 4096:
                 raise LayoutError("Label too long to draw")
-            metrics = _id_font() if reference else font
+            metrics = _id_font() if has_target else font
             return math.ceil(metrics.getlength(text) * size / metrics.size)
 
         title = width(self.title) + 20
         self.width = title
         if self.detail:
             detail = width(self.detail, 12) + 8
-            if narrow and self.detail.startswith("(length"):
+            if is_narrow and self.detail.startswith("(length"):
                 self.header = 47
                 self.width = max(title, detail + 12)
             else:
@@ -266,7 +272,7 @@ class _Card:
             48,
             max(
                 (
-                    width(r.value, reference=r.target is not None)
+                    width(r.label, has_target=r.target is not None)
                     + (26 if r.target is not None else 14)
                     for r in self.rows
                 ),
@@ -274,10 +280,10 @@ class _Card:
             ),
         )
         if self.kind == "array":
-            if narrow:
+            if is_narrow:
                 self.cell = max(
                     (
-                        width(r.value, reference=r.target is not None)
+                        width(r.label, has_target=r.target is not None)
                         + (21 if r.target is not None else 8)
                         for r in self.rows
                     ),
@@ -291,19 +297,20 @@ class _Card:
         elif self.kind == "string":
             self.width = max(self.width, self.cell + 12, 102)
         else:
-            self.split = narrow and any(r.declared for r in self.rows)
-            for r in self.rows:
-                typ = width(r.declared, 12)
-                name = width(r.name)
+            self.is_split = is_narrow and any(r.declared for r in self.rows)
+            for display_row in self.rows:
+                typ = width(display_row.declared, 12)
+                name = width(display_row.name)
                 label = (
                     max(typ, name)
-                    if self.split
+                    if self.is_split
                     else typ + name + (10 if typ else 0)
                 )
                 self.width = max(
-                    self.width, label + self.cell + (22 if self.split else 30)
+                    self.width,
+                    label + self.cell + (22 if self.is_split else 30),
                 )
-            self.width = max(self.width, 131 if narrow else 184)
+            self.width = max(self.width, 131 if is_narrow else 184)
         for line in self.code:
             self.width = max(self.width, width(line) + 20)
 
@@ -342,104 +349,146 @@ class _Card:
                 row.observed,
                 core.Omitted | core.Unavailable | core.UncertainReference,
             ):
-                entries.append(f"{name} observation: {row.value}")
+                entries.append(f"{name} observation: {row.label}")
             else:
                 entries.append(
-                    f"{name} stores {row.value}" if name else row.value
+                    f"{name} stores {row.label}" if name else row.label
                 )
         if self.code:
             entries.append("Reconstructed method " + "\n".join(self.code))
         return ". ".join(entries) + "."
 
-    def paint(self, c: Canvas) -> list[tuple[int, int, str]]:
+    def paint(self, canvas: Canvas) -> list[tuple[int, int, str]]:
         """Draws the card and collects origins for the routing pass.
 
         Args:
-            c: Drawing surface.
+            canvas: Drawing surface.
 
         Returns:
             Dot coordinates and destinations in binding order.
         """
-        x, y, w = self.x, self.y, self.width
+        card_x, card_y, card_width = self.left_px, self.top_px, self.width
         if self.kind == "frame":
-            c.rect(x, y, w, self.height, c.frame)
-            c.path(
-                f"M{x} {y + self.height}V{y}H{x + w}V{y + self.height}", c.edge
+            canvas.rect(card_x, card_y, card_width, self.height, canvas.frame)
+            canvas.path(
+                f"M{card_x} {card_y + self.height}V{card_y}"
+                f"H{card_x + card_width}V{card_y + self.height}",
+                canvas.edge,
             )
         else:
-            c.rect(x, y, w, self.height, c.card, c.edge, 4)
+            canvas.rect(
+                card_x,
+                card_y,
+                card_width,
+                self.height,
+                canvas.card,
+                canvas.edge,
+                4,
+            )
             if self.rows or self.code:
-                c.path(f"M{x + 1} {y + self.header}h{w - 2}", c.edge, 0.6)
+                canvas.path(
+                    f"M{card_x + 1} {card_y + self.header}h{card_width - 2}",
+                    canvas.edge,
+                    0.6,
+                )
         if self.code:
             self.paint_code(
-                c, x, y + self.header + self.pitch * len(self.rows), w
+                canvas,
+                card_x,
+                card_y + self.header + self.pitch * len(self.rows),
+                card_width,
             )
-        c.text(x + 10, y + 20, self.title, bold=True)
+        canvas.text(card_x + 10, card_y + 20, self.title, is_bold=True)
         if self.detail:
             if self.header > 30:
-                c.text(x + 10, y + 38, self.detail, 12, color=c.muted)
+                canvas.text(
+                    card_x + 10,
+                    card_y + 38,
+                    self.detail,
+                    12,
+                    color=canvas.muted,
+                )
             else:
-                c.text(
-                    x + w - 10, y + 20, self.detail, 12, color=c.muted, end=True
+                canvas.text(
+                    card_x + card_width - 10,
+                    card_y + 20,
+                    self.detail,
+                    12,
+                    color=canvas.muted,
+                    is_end_aligned=True,
                 )
         dots = []
-        for i, row in enumerate(self.rows):
-            mid = y + self.header + 20 + i * self.pitch
-            if self.collection == "map" and i and i % 2 == 0:
-                c.path(
-                    f"M{x + 8} {mid - self.pitch // 2}h{w - 16}", c.edge, 0.6
+        for row_index, row in enumerate(self.rows):
+            mid = card_y + self.header + 20 + row_index * self.pitch
+            if self.collection == "map" and row_index and row_index % 2 == 0:
+                canvas.path(
+                    f"M{card_x + 8} {mid - self.pitch // 2}h{card_width - 16}",
+                    canvas.edge,
+                    0.6,
                 )
-            cell_x = x + w - self.cell - 10 - self.inset
+            cell_x = card_x + card_width - self.cell - 10 - self.inset
             cell_width = self.cell
             if self.kind == "array":
                 # Round each boundary to distribute spare pixels.
-                pitch = (w - 12) / len(self.rows)
-                cell_x = x + 8 + round(i * pitch)
-                cell_width = round((i + 1) * pitch) - round(i * pitch) - 4
-                mid = y + self.header + 38
-                c.text(
+                pitch = (card_width - 12) / len(self.rows)
+                cell_x = card_x + 8 + round(row_index * pitch)
+                cell_width = (
+                    round((row_index + 1) * pitch)
+                    - round(row_index * pitch)
+                    - 4
+                )
+                mid = card_y + self.header + 38
+                canvas.text(
                     cell_x + cell_width // 2,
                     mid - 18,
                     row.name,
                     12,
-                    center=True,
-                    color=c.muted,
+                    is_centered=True,
+                    color=canvas.muted,
                 )
             elif self.kind == "string":
-                cell_x = x + 6
-                cell_width = w - 12
-            elif self.split:
-                c.text(x + 10, mid - 3, row.declared, 12, color=c.muted)
-                c.text(x + 10, mid + 13, row.name)
+                cell_x = card_x + 6
+                cell_width = card_width - 12
+            elif self.is_split:
+                canvas.text(
+                    card_x + 10, mid - 3, row.declared, 12, color=canvas.muted
+                )
+                canvas.text(card_x + 10, mid + 13, row.name)
             else:
                 if row.declared:
-                    c.text(x + 10, mid + 5, row.declared, 12, color=c.muted)
-                c.text(
+                    canvas.text(
+                        card_x + 10,
+                        mid + 5,
+                        row.declared,
+                        12,
+                        color=canvas.muted,
+                    )
+                canvas.text(
                     cell_x - 10,
                     mid + 5,
                     row.name,
                     12 if self.kind == "outer" else 14,
-                    end=True,
+                    is_end_aligned=True,
                 )
-            ref = row.target is not None
-            c.rect(
+            has_target = row.target is not None
+            canvas.rect(
                 cell_x,
                 mid - 13,
                 cell_width,
                 26,
-                c.cell,
-                c.blue if ref else c.edge,
+                canvas.cell,
+                canvas.blue if has_target else canvas.edge,
                 3,
             )
             if self.kind == "array":
-                c.text(
-                    cell_x + (cell_width - (12 if ref else 0)) // 2,
+                canvas.text(
+                    cell_x + (cell_width - (12 if has_target else 0)) // 2,
                     mid + 5,
-                    row.value,
-                    center=True,
+                    row.label,
+                    is_centered=True,
                 )
             else:
-                c.text(cell_x + 7, mid + 5, row.value)
+                canvas.text(cell_x + 7, mid + 5, row.label)
             if row.target is not None:
                 dots.append((cell_x + cell_width - 10, mid, row.target))
         return dots
@@ -459,8 +508,12 @@ def _startup_array(first: core.Snapshot) -> str | None:
     frames = first.threads[0].frames
     if len(frames) != 1 or frames[0].method != "main" or frames[0].locals:
         return None
-    key, obj = next(iter(first.objects.items()))
-    return key if obj.type_name == "String[]" and obj.contents == () else None
+    key, object_state = next(iter(first.objects.items()))
+    return (
+        key
+        if object_state.type_name == "String[]" and object_state.contents == ()
+        else None
+    )
 
 
 def _stack(snapshot: core.Snapshot) -> list[_Card]:
@@ -483,14 +536,16 @@ def _stack(snapshot: core.Snapshot) -> list[_Card]:
             )
         )
     for thread in snapshot.threads:
-        for i, frame in enumerate(reversed(thread.frames)):
+        for frame_index, frame in enumerate(reversed(thread.frames)):
             title = frame.method
             if len(snapshot.threads) > 1:
                 title = thread.id + " / " + title
             if frame.line is not None:
                 title += f":{frame.line}"
             status = (
-                ("waiting" if i else "active") if len(thread.frames) > 1 else ""
+                ("waiting" if frame_index else "active")
+                if len(thread.frames) > 1
+                else ""
             )
             stack.append(
                 _Card(
@@ -579,30 +634,34 @@ def _cards(
     """
     stack = _stack(snapshot)
     heap = {}
-    for key, obj in snapshot.objects.items():
-        contents = obj.contents
-        title = _type_label(obj.type_name) + "@" + _text(key)
+    for key, object_state in snapshot.objects.items():
+        contents = object_state.contents
+        title = _type_label(object_state.type_name) + "@" + _text(key)
         kind = "object"
         detail = ""
         collection = None
         code = ()
-        if obj.lambda_method is not None:
+        if object_state.lambda_method is not None:
             kind = "lambda"
             rows = (
-                _fields(contents, obj.declarations)
+                _fields(contents, object_state.declarations)
                 if isinstance(contents, Mapping)
                 else []
             )
             code = tuple(
                 "".join(ch if " " <= ch <= "~" else _text(ch) for ch in line)
-                for line in obj.lambda_method.sam.expandtabs(4).splitlines()
+                for line in object_state.lambda_method.sam.expandtabs(
+                    4
+                ).splitlines()
             )
         elif isinstance(contents, Mapping):
-            rows = _fields(contents, obj.declarations)
+            rows = _fields(contents, object_state.declarations)
         elif isinstance(contents, tuple):
             rows = [_row(str(i), v) for i, v in enumerate(contents)]
             detail = f"(length {len(contents)})"
-            kind = "outer" if obj.type_name.endswith("[][]") else "array"
+            kind = (
+                "outer" if object_state.type_name.endswith("[][]") else "array"
+            )
         elif isinstance(contents, java.String):
             rows = [_row("", contents)]
             units = (
@@ -623,9 +682,9 @@ def _cards(
         elif isinstance(contents, java.Map):
             collection = "map"
             rows = []
-            for i, (map_key, value) in enumerate(contents.entries, 1):
+            for i, (map_key, mapped_slot) in enumerate(contents.entries, 1):
                 rows.append(_row(f"key {i}", map_key))
-                rows.append(_row(f"value {i}", value))
+                rows.append(_row(f"value {i}", mapped_slot))
         else:
             raise LayoutError("Unsupported Java object")
         heap[key] = _Card(
@@ -744,51 +803,51 @@ def _place_arrays(
                 card.cell + index_width + 30,
                 math.ceil(font.getlength(card.detail) * 12 / 14) + 20,
             )
-    y = top
+    card_y = top
     width = 184
     for key in roots:
         root = heap[key]
-        root.x, root.y = left, y
-        right = root.x + root.width
+        root.left_px, root.top_px = left, card_y
+        right = root.left_px + root.width
         if root.kind == "array":
             root.width = max(root.width, 234)
-            right = root.x + root.width
-        end = root.y + root.height
+            right = root.left_px + root.width
+        end = root.top_px + root.height
         if root.kind == "array":
             end += 8 * len(_targets(root))
         if root.kind == "outer":
             children = [heap[k] for k in _targets(root)]
             minimum = 108
             column = max([minimum, *(c.width for c in children)])
-            row_y = root.y
+            row_y = root.top_px
             for child in children:
                 child.width = column
-                child.x = right + 18
-                child.y = row_y
+                child.left_px = right + 18
+                child.top_px = row_y
                 row_y += child.height + 14 + 8 * len(_targets(child))
             if children:
                 end = max(end, row_y - 14)
-                right = max(right, children[0].x + column)
+                right = max(right, children[0].left_px + column)
         width = max(width, right - left)
-        y = end + 30
+        card_y = end + 30
     lanes = {}
     for key in records:
-        obj = heap[key]
-        obj.x, obj.y = left, y
-        end = y + obj.height
-        child_y = y
-        for target in _targets(obj):
+        target_card = heap[key]
+        target_card.left_px, target_card.top_px = left, card_y
+        end = card_y + target_card.height
+        child_y = card_y
+        for target in _targets(target_card):
             child = heap[target]
-            child.x, child.y = left + obj.width + 17, child_y
+            child.left_px, child.top_px = left + target_card.width + 17, child_y
             child_y += child.height + 10
             end = max(end, child_y - 10)
-            width = max(width, child.x + child.width - left)
-        width = max(width, obj.width)
-        y = end + 30
+            width = max(width, child.left_px + child.width - left)
+        width = max(width, target_card.width)
+        card_y = end + 30
     for i, key in enumerate(records):
         lanes[key] = left + width + 8 + 7 * i
     width += 7 * len(lanes) + 1
-    return width, y - 30, lanes
+    return width, card_y - 30, lanes
 
 
 def _place_heap(
@@ -852,38 +911,42 @@ def _place_heap(
     span = max([minimum, *(c.width + c.inset for c in primary)])
     side = max((heap[k].width for k in leaves), default=0)
     lanes: dict[str, int] = {}
-    y = top
+    card_y = top
     for index, card in enumerate(primary):
-        card.x, card.y, card.width = left, y, span
-        bottom = y + card.height
-        next_y = y
-        for i, row in enumerate(card.rows):
+        card.left_px, card.top_px, card.width = left, card_y, span
+        bottom = card_y + card.height
+        next_y = card_y
+        for row_index, row in enumerate(card.rows):
             key = row.target
             if key is None:
                 continue
             if key in leaves:
                 child = heap[key]
-                child.y = max(
+                child.top_px = max(
                     next_y,
-                    y + card.header + 20 + i * card.pitch - child.height // 2,
+                    card_y
+                    + card.header
+                    + 20
+                    + row_index * card.pitch
+                    - child.height // 2,
                 )
-                next_y = child.y + child.height + 10
+                next_y = child.top_px + child.height + 10
                 bottom = max(bottom, next_y - 10)
             elif not (
                 card.kind == "object"
-                and (card.inset or i == len(card.rows) - 1)
+                and (card.inset or row_index == len(card.rows) - 1)
                 and index + 1 < len(keys)
                 and key == keys[index + 1]
             ):
                 lanes.setdefault(key, left + span + 16 + 12 * len(lanes))
-        y = bottom + 24
+        card_y = bottom + 24
         if card.kind == "array":
-            y += 10 * sum(r.target is not None for r in card.rows)
+            card_y += 10 * sum(r.target is not None for r in card.rows)
     gap = 17 + 12 * len(lanes)
     for k in leaves:
-        heap[k].x, heap[k].width = left + span + gap, side
+        heap[k].left_px, heap[k].width = left + span + gap, side
     width = span + (gap + side if leaves else gap if lanes else 0)
-    return width, max(top + 30, y - 24), lanes
+    return width, max(top + 30, card_y - 24), lanes
 
 
 def _bounds_notice(trace: core.Trace) -> list[str]:
@@ -971,11 +1034,11 @@ def draw_compact(
         if destinations and destinations[0] == next(iter(heap)):
             # Linked objects need a turn below the frame.
             root = heap[destinations[0]]
-            linked = any(
+            is_linked = any(
                 r.target is not None and heap[r.target].kind != "string"
                 for r in root.rows
             )
-            last.inset = 20 if linked else 58
+            last.inset = 20 if is_linked else 58
     frame_width = max([262, *(c.width + c.inset for c in stack)])
     extent = sum(c.height + 14 for c in frames)
     frame_width, reserved = _stack_space(
@@ -1002,13 +1065,17 @@ def draw_compact(
         lines = ["Incomplete run", *details]
     top = 33 + (10 + len(lines) * 20 if lines else 0)
     if statics:
-        statics.x, statics.y, statics.width = _MARGIN, top, frame_width
+        statics.left_px, statics.top_px, statics.width = (
+            _MARGIN,
+            top,
+            frame_width,
+        )
         top += statics.height + 12
-    y = top + 32 + reserved - extent
+    frame_y = top + 32 + reserved - extent
     for card in frames:
-        card.x, card.y, card.width = _MARGIN, y, frame_width
-        y += card.height + 14
-    bottom = y - 14 if frames else y + 24
+        card.left_px, card.top_px, card.width = _MARGIN, frame_y, frame_width
+        frame_y += card.height + 14
+    bottom = frame_y - 14 if frames else frame_y + 24
     heap_x = _MARGIN
     heap_y = bottom + 46
     packed = _place_arrays(heap, stack, font, heap_y, heap_x)
@@ -1024,7 +1091,7 @@ def draw_compact(
     first = next(iter(heap.values()), None)
     direct = (
         first is not None
-        and first.y == heap_y
+        and first.top_px == heap_y
         and bool(stack and stack[-1].inset)
     )
     outside = len(stack_ids) - int(direct)
@@ -1051,18 +1118,18 @@ def draw_compact(
     canvas.text(_MARGIN, 20, f"Step {step}", 12, color=canvas.muted)
     for index, line in enumerate(lines):
         canvas.text(
-            _MARGIN, 45 + 20 * index, line, color=canvas.warning, bold=True
+            _MARGIN, 45 + 20 * index, line, color=canvas.warning, is_bold=True
         )
-    for name, x, base, span in (
+    for name, region_x, base, span in (
         ("Stack memory", _MARGIN, top, frame_width),
         ("Heap memory", heap_x, heap_y - 32, heap_w),
     ):
         canvas.text(
-            x + span // 2,
+            region_x + span // 2,
             base + 16,
             name,
-            bold=True,
-            center=True,
+            is_bold=True,
+            is_centered=True,
             color=canvas.heading,
         )
     if not frames:
@@ -1077,11 +1144,11 @@ def draw_compact(
     paths: dict[str, list[Arrow]] = {}
     crossing: set[int] = set()
     for card in stack:
-        for x, mid, key in card.paint(canvas):
+        for region_x, mid, key in card.paint(canvas):
             target = heap[key]
             lane = outer_edge + 8 * (stack_ids[key] + 1 - int(direct))
             if target is first and direct:
-                right = card.x + card.width
+                right = card.left_px + card.width
                 if (
                     heap_w > target.width
                     or frame_width != target.width
@@ -1097,40 +1164,40 @@ def draw_compact(
                         if card is stack[-1]
                         else f"H{right + 6} V{bottom + 12} H{entry}"
                     )
-                arrow = Arrow(x, mid, bends, entry, target.y, "top")
+                arrow = Arrow(region_x, mid, bends, entry, target.top_px, "top")
                 crossing.add(entry)
             elif packed or target.width < heap_w and not lanes:
                 if packed and key in lanes:
                     # Share the array components' approach to this object.
-                    entry = target.x + target.width // 2
-                    turn = target.y - 12
+                    entry = target.left_px + target.width // 2
+                    turn = target.top_px - 12
                 else:
-                    entry = target.x + 55
-                    turn = target.y - 14
+                    entry = target.left_px + 55
+                    turn = target.top_px - 14
                 arrow = Arrow(
-                    x,
+                    region_x,
                     mid,
                     f"H{lane} V{turn} H{entry}",
                     entry,
-                    target.y,
+                    target.top_px,
                     "top",
                 )
             else:
-                end = target.y + 16
+                end = target.top_px + 16
                 arrow = Arrow(
-                    x,
+                    region_x,
                     mid,
                     f"H{lane} V{end}",
-                    target.x + target.width,
+                    target.left_px + target.width,
                     end,
                     "right",
                 )
             paths.setdefault(key, []).append(arrow)
     center = heap_x + heap_w // 2
     for start, end in ((_MARGIN, center - 56), (center + 56, heap_edge)):
-        canvas.divider(heap_y - 21, start, end, crossing, vertical=False)
+        canvas.divider(heap_y - 21, start, end, crossing, is_vertical=False)
     _connect_heap(canvas, heap, lanes, paths, bool(packed), first)
-    canvas.arrows(paths, wide=any(card.collection for card in heap.values()))
+    canvas.arrows(paths, is_wide=any(card.collection for card in heap.values()))
     return ElementTree.tostring(canvas.root, encoding="unicode")
 
 
@@ -1139,7 +1206,7 @@ def _connect_heap(
     heap: dict[str, _Card],
     lanes: dict[str, int],
     paths: dict[str, list[Arrow]],
-    packed: bool,
+    is_packed: bool,
     first: _Card | None,
 ) -> None:
     """Draws objects and appends their outgoing routes to the stack paths.
@@ -1149,67 +1216,88 @@ def _connect_heap(
         heap: Objects at their final positions.
         lanes: Outside track coordinates by destination.
         paths: Routes grouped by target for a shared arrowhead.
-        packed: Whether array rows sit together beside their parent.
+        is_packed: Whether array rows sit together beside their parent.
         first: First visible object in the heap.
     """
     for card in heap.values():
         origins = card.paint(canvas)
         destinations = Counter(key for _, _, key in origins)
-        for i, (x, mid, key) in enumerate(origins):
+        for origin_index, (origin_x, mid, key) in enumerate(origins):
             target = heap[key]
-            if packed and card.kind == "array":
+            if is_packed and card.kind == "array":
                 lane = lanes[key]
                 if (
-                    card.y + card.height
-                    < target.y
-                    <= card.y + card.height + 30 + 8 * len(origins)
-                    and target.x + 10 <= x <= target.x + target.width - 10
+                    card.top_px + card.height
+                    < target.top_px
+                    <= card.top_px + card.height + 30 + 8 * len(origins)
+                    and target.left_px + 10
+                    <= origin_x
+                    <= target.left_px + target.width - 10
                     and destinations[key] == 1
                     and card is first
                 ):
-                    arrow = Arrow(x, mid, "", x, target.y, "top")
-                else:
-                    entry = target.x + target.width // 2
-                    turn = card.y + card.height + 8 + i * 8
                     arrow = Arrow(
-                        x,
+                        origin_x, mid, "", origin_x, target.top_px, "top"
+                    )
+                else:
+                    entry = target.left_px + target.width // 2
+                    turn = card.top_px + card.height + 8 + origin_index * 8
+                    arrow = Arrow(
+                        origin_x,
                         mid,
-                        f"V{turn} H{lane} V{target.y - 12} H{entry}",
+                        f"V{turn} H{lane} V{target.top_px - 12} H{entry}",
                         entry,
-                        target.y,
+                        target.top_px,
                         "top",
                     )
-            elif packed and card.kind == "outer" and target.x == card.x:
-                lane = card.x + max(target.width, card.width) + 12 + i * 10
-                end = target.y + target.height // 2
+            elif (
+                is_packed
+                and card.kind == "outer"
+                and target.left_px == card.left_px
+            ):
+                lane = (
+                    card.left_px
+                    + max(target.width, card.width)
+                    + 12
+                    + origin_index * 10
+                )
+                end = target.top_px + target.height // 2
                 arrow = Arrow(
-                    x,
+                    origin_x,
                     mid,
                     f"H{lane} V{end}",
-                    target.x + target.width,
+                    target.left_px + target.width,
                     end,
                     "right",
                 )
-            elif target.x > card.x:
+            elif target.left_px > card.left_px:
                 end = min(
-                    max(mid, target.y + 12), target.y + target.height - 12
+                    max(mid, target.top_px + 12),
+                    target.top_px + target.height - 12,
                 )
-                bends = f"H{target.x - 14} V{end}"
-                arrow = Arrow(x, mid, bends, target.x, end, "left")
+                bends = f"H{target.left_px - 14} V{end}"
+                arrow = Arrow(origin_x, mid, bends, target.left_px, end, "left")
             elif key not in lanes:
-                entry = card.x + card.width - 30 if card.inset else x
-                arrow = Arrow(x, mid, f"H{entry}", entry, target.y, "top")
+                entry = (
+                    card.left_px + card.width - 30 if card.inset else origin_x
+                )
+                arrow = Arrow(
+                    origin_x, mid, f"H{entry}", entry, target.top_px, "top"
+                )
             else:
                 lane = lanes[key]
                 bends = f"H{lane}"
                 if card.kind == "array":
-                    bends = f"V{card.y + card.height + 10 + i * 10} H{lane}"
-                end = target.y + 16
+                    bends = (
+                        f"V{card.top_px + card.height + 10 + origin_index * 10}"
+                        f" H{lane}"
+                    )
+                end = target.top_px + 16
                 arrow = Arrow(
-                    x,
+                    origin_x,
                     mid,
                     f"{bends} V{end}",
-                    target.x + target.width,
+                    target.left_px + target.width,
                     end,
                     "right",
                 )

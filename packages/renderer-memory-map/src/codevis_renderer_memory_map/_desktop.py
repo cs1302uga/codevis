@@ -40,13 +40,13 @@ class _Slot:
         width: Maximum measured width in pixels.
         height: Maximum body height including its caption.
         cell: Maximum value box width.
-        packed: Use the smaller cells for nested and reference arrays.
+        is_packed: Use the smaller cells for nested and reference arrays.
         below: ID directly below an unwrapped array, if any.
         index: Space before the value box in an outer array.
         count: Maximum observed number of elements.
         columns: Number of elements per visual row.
-        x: Horizontal position of the left edge.
-        y: Vertical position of the caption.
+        left_px: Horizontal position of the left edge.
+        top_px: Vertical position of the caption.
         kind: Object presentation used for grouping.
         lane: Position within the group of side objects.
         exits: Maximum number of outgoing references.
@@ -55,13 +55,13 @@ class _Slot:
     width: int = 0
     height: int = 0
     cell: int = 0
-    packed: bool = False
+    is_packed: bool = False
     below: str | None = None
     index: int = 28
     count: int = 0
     columns: int = 1
-    x: int = 0
-    y: int = 0
+    left_px: int = 0
+    top_px: int = 0
     kind: str = ""
     lane: int = 0
     exits: int = 0
@@ -98,12 +98,14 @@ class _Slot:
         self.exits = max(self.exits, len(diagram._targets(card)))
         label = 0
         for row in card.rows:
-            ref = row.target is not None
+            has_target = row.target is not None
             if card.kind in ("array", "outer"):
-                reference_cell = ref or row.value == "null"
-                self.packed |= card.kind == "outer" or reference_cell
+                reference_cell = has_target or row.label == "null"
+                self.is_packed |= card.kind == "outer" or reference_cell
                 value_width = (
-                    width(row.value, 13) + 20 if ref else width(row.value) + 12
+                    width(row.label, 13) + 20
+                    if has_target
+                    else width(row.label) + 12
                 )
                 self.cell = max(
                     self.cell,
@@ -114,8 +116,10 @@ class _Slot:
             else:
                 self.cell = max(
                     self.cell,
-                    width(row.value, 13) + 22 if ref else width(row.value) + 14,
-                    54 if ref else 34,
+                    width(row.label, 13) + 22
+                    if has_target
+                    else width(row.label) + 14,
+                    54 if has_target else 34,
                 )
             label = max(
                 label,
@@ -153,32 +157,36 @@ class _Slot:
     @property
     def band_height(self) -> int:
         """Height of a horizontal array row including its exit lanes."""
-        return (56 if self.packed else 58) + 10 * min(self.exits, self.columns)
+        return (56 if self.is_packed else 58) + 10 * min(
+            self.exits, self.columns
+        )
 
     @property
     def single_row(self) -> bool:
         """Whether an array can send its first arrow directly down and left."""
         return (
-            self.kind == "array" and self.packed and self.count <= self.columns
+            self.kind == "array"
+            and self.is_packed
+            and self.count <= self.columns
         )
 
-    def fit(self, available: int, *, side: bool = False) -> None:
+    def fit(self, available: int, *, is_side_card: bool = False) -> None:
         """Wraps array cells before falling back to horizontal scrolling.
 
         Args:
             available: Maximum preferred width of the object in pixels.
-            side: Whether the slot sits beside its parent.
+            is_side_card: Whether the slot sits beside its parent.
         """
         if self.kind == "array":
-            if not self.packed:
+            if not self.is_packed:
                 self.cell = max(34, self.cell + 2)
             # Keep room for captions and arrow lanes even when a short
             # outline occupies only part of its slot.
-            pitch = max(40, self.cell + 8) if self.packed else self.cell + 6
+            pitch = max(40, self.cell + 8) if self.is_packed else self.cell + 6
             self.columns = max(1, min(self.count, (available - 10) // pitch))
             if self.count:
                 self.width = max(self.width, 10 + self.columns * pitch)
-            if self.single_row and not side:
+            if self.single_row and not is_side_card:
                 # Two exits can turn in opposite directions in the gap
                 # below the outline. Reserve a lane for each extra turn.
                 self.height = 42 + 56 + 15 + 10 * max(0, self.exits - 2)
@@ -216,7 +224,7 @@ class _Plan:
         side: Singly attached strings and array rows by target ID.
         beside: Lower access lane for groups in a second column.
         outside: Right-hand lanes for indirect references.
-        collections: Whether a set or map needs wider routing gaps.
+        has_collections: Whether a set or map needs wider routing gaps.
         divider: Horizontal coordinate separating the two regions.
         left: First heap column.
         right: Rightmost object edge before routing.
@@ -238,7 +246,7 @@ class _Plan:
         length = cache(font.getlength)
         self.frames: dict[str, _Slot] = defaultdict(_Slot)
         self.static = _Slot()
-        self.collections = False
+        self.has_collections = False
         self.heap: dict[str, _Slot] = {}
         owners: dict[str, set[str]] = defaultdict(set)
         roots: set[str] = set()
@@ -262,7 +270,7 @@ class _Plan:
             previous = self.heap.keys() & heap.keys()
             for key, card in heap.items():
                 if card.collection:
-                    self.collections = True
+                    self.has_collections = True
                 refs = diagram._targets(card)
                 if key not in self.heap:
                     self.heap[key] = _Slot()
@@ -292,7 +300,7 @@ class _Plan:
             if self.heap[key].kind == "array" and any(
                 self.heap[parent].kind == "outer" for parent in parents
             ):
-                self.heap[key].packed = True
+                self.heap[key].is_packed = True
 
         self.width = max([168, *(f.width for f in self.frames.values())])
         self.left = _MARGIN + self.width + gap
@@ -306,16 +314,16 @@ class _Plan:
                 frame = self.frames[key]
                 extent += frame.height + _GAP
                 if snapshot is selected:
-                    frame.y = extent
+                    frame.top_px = extent
             height = max(height, extent)
         self.bottom = top + max(36, height - _GAP)
         for frame in self.frames.values():
-            frame.x, frame.y, frame.width = (
+            frame.left_px, frame.top_px, frame.width = (
                 _MARGIN,
-                top + height - frame.y,
+                top + height - frame.top_px,
                 self.width,
             )
-        self.static.x, self.static.y = self.left, top
+        self.static.left_px, self.static.top_px = self.left, top
         self.right = self.left + max(166, self.static.width)
         self.side: dict[str, str] = {}
         self.beside: dict[str, int] = {}
@@ -334,7 +342,7 @@ class _Plan:
 
     def _place_heap(
         self,
-        y: int,
+        row_y: int,
         available: int,
         order: list[str],
         links: dict[str, set[str]],
@@ -345,7 +353,7 @@ class _Plan:
         """Fits leaves, then packs neighboring groups in observation order.
 
         Args:
-            y: First free position below the class fields.
+            row_y: First free position below the class fields.
             available: Width remaining after the stack, gutter and margins.
             order: Stable object order for the entire trace.
             links: Outgoing targets by object ID.
@@ -388,34 +396,35 @@ class _Plan:
         spans = {}
         heights = {}
         for key in primary:
-            obj = self.heap[key]
-            obj.fit(space)
+            primary_slot = self.heap[key]
+            primary_slot.fit(space)
             siblings = [self.heap[k] for k in children[key]]
-            spans[key] = obj.width
-            heights[key] = obj.height
+            spans[key] = primary_slot.width
+            heights[key] = primary_slot.height
             if siblings:
-                offset = obj.width + 44
+                offset = primary_slot.width + 44
                 cell = max(s.cell for s in siblings)
                 for rank, side in enumerate(siblings):
                     side.cell = cell
                     side.lane = rank
-                    side.fit(space - offset, side=True)
+                    side.fit(space - offset, is_side_card=True)
                 spans[key] = offset + max(s.width for s in siblings)
                 heights[key] = max(
-                    obj.height, sum(s.height + 10 for s in siblings) - 10
+                    primary_slot.height,
+                    sum(s.height + 10 for s in siblings) - 10,
                 )
 
         direct = set()
         previous = None
-        i = 0
-        while i < len(primary):
-            key = primary[i]
-            obj = self.heap[key]
+        primary_index = 0
+        while primary_index < len(primary):
+            key = primary[primary_index]
+            primary_slot = self.heap[key]
             if previous is not None:
                 self.heap[previous].below = key
             row = [key]
-            if i + 1 < len(primary):
-                other = primary[i + 1]
+            if primary_index + 1 < len(primary):
+                other = primary[primary_index + 1]
                 if self._pair(
                     key, other, previous, children, links, owners, static_refs
                 ):
@@ -433,7 +442,7 @@ class _Plan:
 
             # A constructor can expose strings before their owning record
             # is stored in the array. Keep their approach lanes clear.
-            y += max(
+            row_y += max(
                 (
                     10 * len(children[k])
                     for k in row
@@ -441,28 +450,31 @@ class _Plan:
                 ),
                 default=0,
             )
-            bottom = y + max(heights[k] for k in row)
-            x = self.left
-            for k in row:
-                item = self.heap[k]
-                item.x, item.y = x, y
-                if k != key:
-                    self.beside[k] = bottom + 10
-                side_y = y
-                for child in children[k]:
+            bottom = row_y + max(heights[k] for k in row)
+            column_x = self.left
+            for card_key in row:
+                current_slot = self.heap[card_key]
+                current_slot.left_px, current_slot.top_px = column_x, row_y
+                if card_key != key:
+                    self.beside[card_key] = bottom + 10
+                side_y = row_y
+                for child in children[card_key]:
                     side = self.heap[child]
-                    side.x, side.y = x + item.width + 44, side_y
+                    side.left_px, side.top_px = (
+                        column_x + current_slot.width + 44,
+                        side_y,
+                    )
                     side_y += side.height + 10
-                self.right = max(self.right, x + spans[k])
-                x += spans[k] + _COLUMN_GAP
+                self.right = max(self.right, column_x + spans[card_key])
+                column_x += spans[card_key] + _COLUMN_GAP
             self.bottom = max(self.bottom, bottom + (10 if len(row) > 1 else 0))
-            previous = key if obj.single_row else None
-            y = bottom + (5 if obj.single_row else 22)
-            i += len(row)
+            previous = key if primary_slot.single_row else None
+            row_y = bottom + (5 if primary_slot.single_row else 22)
+            primary_index += len(row)
         # Spread shared routes into spare space without forcing a wider view.
         routed = [key for key in exits if key not in direct]
         pitch = 10
-        if self.collections and len(routed) > 1:
+        if self.has_collections and len(routed) > 1:
             room = self.left + available - self.right - 14
             pitch = max(10, min(14, room // (len(routed) - 1)))
         self.outside = {
@@ -494,14 +506,14 @@ class _Plan:
         Returns:
             Whether both groups can share a row without a back edge.
         """
-        a, b = self.heap[left], self.heap[right]
+        left_slot, right_slot = self.heap[left], self.heap[right]
         if right in static_refs or (owners[left] and previous is None):
             return False
         if links[left] != set(children[left]) or links[right] != set(
             children[right]
         ):
             return False
-        if a.kind == "object" and b.kind == "object":
+        if left_slot.kind == "object" and right_slot.kind == "object":
             return (
                 previous is not None
                 and self.heap[previous].count == 2
@@ -509,17 +521,17 @@ class _Plan:
                 and owners[left] == owners[right] == {previous}
                 and left not in static_refs
             )
-        if a.kind != "outer" or previous is not None:
+        if left_slot.kind != "outer" or previous is not None:
             return False
         rows = children[left]
-        if b.kind == "outer":
+        if right_slot.kind == "outer":
             return (
                 bool(rows and children[right])
                 and not owners[right]
                 and all(not links[k] for k in rows + children[right])
             )
         return (
-            b.kind == "object"
+            right_slot.kind == "object"
             and len(owners[right]) > 1
             and owners[right].issubset(rows)
             and all(
@@ -531,126 +543,183 @@ class _Plan:
         )
 
 
-def _paint(c: Canvas, card: _Card, s: _Slot) -> list[tuple[int, int, str]]:
+def _paint(
+    canvas: Canvas, card: _Card, slot: _Slot
+) -> list[tuple[int, int, str]]:
     """Draws one visible card and returns the outgoing reference dots.
 
     Args:
-        c: The selected theme and SVG surface.
+        canvas: The selected theme and SVG surface.
         card: Only the selected step's observations.
-        s: Space assigned by the layout.
+        slot: Space assigned by the layout.
 
     Returns:
         Dot coordinates and target identities in display order.
     """
-    x, y, w = s.x, s.y, s.width
+    card_x, card_y, card_width = slot.left_px, slot.top_px, slot.width
     kind = card.kind
     if kind == "frame":
-        waiting = card.detail == "waiting"
-        edge = c.wait_edge if waiting else c.edge
+        is_waiting = card.detail == "waiting"
+        edge = canvas.wait_edge if is_waiting else canvas.edge
         height = 45 + 42 * len(card.rows)
-        c.rect(x, y, w, height, c.paper if waiting else c.frame)
-        c.path(f"M{x} {y + height}V{y}H{x + w}V{y + height}", edge)
-        if not waiting:
-            c.path(f"M{x + 1} {y}v{height}", c.heading, 3)
-        c.text(
-            x + 10,
-            y + 21,
-            card.title,
-            color=c.muted if waiting else c.ink,
-            bold=not waiting,
+        canvas.rect(
+            card_x,
+            card_y,
+            card_width,
+            height,
+            canvas.paper if is_waiting else canvas.frame,
         )
-        c.text(
-            x + 10,
-            y + 39,
+        canvas.path(
+            f"M{card_x} {card_y + height}V{card_y}"
+            f"H{card_x + card_width}V{card_y + height}",
+            edge,
+        )
+        if not is_waiting:
+            canvas.path(f"M{card_x + 1} {card_y}v{height}", canvas.heading, 3)
+        canvas.text(
+            card_x + 10,
+            card_y + 21,
+            card.title,
+            color=canvas.muted if is_waiting else canvas.ink,
+            is_bold=not is_waiting,
+        )
+        canvas.text(
+            card_x + 10,
+            card_y + 39,
             card.detail,
             12,
-            color=c.muted if waiting else c.heading,
-            bold=not waiting,
+            color=canvas.muted if is_waiting else canvas.heading,
+            is_bold=not is_waiting,
         )
-        y += 45
+        card_y += 45
     elif kind == "static":
         height = 32 + 42 * len(card.rows)
-        c.rect(x, y, w, height, c.paper, c.edge, 4)
-        c.rect(x + 1, y + 1, w - 2, 28, c.band)
-        c.text(x + 10, y + 20, card.title, bold=True, color=c.heading)
-        y += 32
+        canvas.rect(
+            card_x, card_y, card_width, height, canvas.paper, canvas.edge, 4
+        )
+        canvas.rect(card_x + 1, card_y + 1, card_width - 2, 28, canvas.band)
+        canvas.text(
+            card_x + 10,
+            card_y + 20,
+            card.title,
+            is_bold=True,
+            color=canvas.heading,
+        )
+        card_y += 32
     else:
-        y += _caption_height(card)
-        c.text(
-            x + 1,
-            y - (23 if card.detail else 7),
+        card_y += _caption_height(card)
+        canvas.text(
+            card_x + 1,
+            card_y - (23 if card.detail else 7),
             card.title,
             13,
-            bold=True,
-            color=c.heading,
+            is_bold=True,
+            color=canvas.heading,
         )
         if card.detail:
-            c.text(x + 1, y - 7, card.detail, 12, color=c.muted)
+            canvas.text(
+                card_x + 1, card_y - 7, card.detail, 12, color=canvas.muted
+            )
         body = 42 * len(card.rows)
         if kind == "outer":
             body = 8 + 32 * len(card.rows)
-            w = s.index + s.cell + 11
+            card_width = slot.index + slot.cell + 11
         if kind == "array":
-            bands = math.ceil(len(card.rows) / s.columns)
-            body = bands * s.band_height - 10 * min(s.exits, s.columns)
-            if s.packed:
-                w = (
-                    8 + min(s.columns, len(card.rows)) * (s.cell + 8)
+            bands = math.ceil(len(card.rows) / slot.columns)
+            body = bands * slot.band_height - 10 * min(slot.exits, slot.columns)
+            if slot.is_packed:
+                card_width = (
+                    8 + min(slot.columns, len(card.rows)) * (slot.cell + 8)
                     if bands
                     else 46
                 )
-        c.rect(x, y, w, max(18, body + card.code_height), c.paper, c.edge, 4)
+        canvas.rect(
+            card_x,
+            card_y,
+            card_width,
+            max(18, body + card.code_height),
+            canvas.paper,
+            canvas.edge,
+            4,
+        )
         if card.code:
-            card.paint_code(c, x, y + body, w)
+            card.paint_code(canvas, card_x, card_y + body, card_width)
     dots = []
-    for i, r in enumerate(card.rows):
-        mid = y + 21 + i * 42
-        if card.collection == "map" and i and i % 2 == 0:
-            c.path(f"M{x + 8} {mid - 21}h{w - 16}", c.edge, 0.6)
-        cell = s.cell
-        left = x + w - cell - 10
+    for row_index, binding in enumerate(card.rows):
+        mid = card_y + 21 + row_index * 42
+        if card.collection == "map" and row_index and row_index % 2 == 0:
+            canvas.path(
+                f"M{card_x + 8} {mid - 21}h{card_width - 16}", canvas.edge, 0.6
+            )
+        cell = slot.cell
+        left = card_x + card_width - cell - 10
         if kind == "array":
-            band, col = divmod(i, s.columns)
-            mid = y + (36 if s.packed else 38) + band * s.band_height
-            left = x + 8 + col * (cell + (8 if s.packed else 6))
-            c.text(
+            band, col = divmod(row_index, slot.columns)
+            mid = (
+                card_y
+                + (36 if slot.is_packed else 38)
+                + band * slot.band_height
+            )
+            left = card_x + 8 + col * (cell + (8 if slot.is_packed else 6))
+            canvas.text(
                 left + cell // 2,
                 mid - 18,
-                r.name,
+                binding.name,
                 12,
-                center=True,
-                color=c.heading,
+                is_centered=True,
+                color=canvas.heading,
             )
         elif kind == "string":
-            left, cell = x + 7, w - 14
-        elif r.declared:
-            c.text(left - 9, mid - 5, r.declared, 12, color=c.muted, end=True)
-            c.text(left - 9, mid + 11, r.name, end=True)
+            left, cell = card_x + 7, card_width - 14
+        elif binding.declared:
+            canvas.text(
+                left - 9,
+                mid - 5,
+                binding.declared,
+                12,
+                color=canvas.muted,
+                is_end_aligned=True,
+            )
+            canvas.text(left - 9, mid + 11, binding.name, is_end_aligned=True)
         else:
             if kind == "outer":
-                mid = y + 20 + 32 * i
-                left = x + s.index
-            c.text(
+                mid = card_y + 20 + 32 * row_index
+                left = card_x + slot.index
+            canvas.text(
                 left - (10 if kind == "outer" else 9),
                 mid + (4 if kind == "outer" else 5),
-                r.name,
+                binding.name,
                 12 if kind == "outer" else 14,
-                end=True,
+                is_end_aligned=True,
             )
-        ref = r.target is not None
-        h = 24 if s.packed else 26 if kind in ("array", "string") else 32
-        c.rect(
-            left, mid - h // 2, cell, h, c.cell, c.blue if ref else c.edge, 3
+        has_target = binding.target is not None
+        cell_height = (
+            24 if slot.is_packed else 26 if kind in ("array", "string") else 32
         )
-        c.text(
-            left + cell // 2 - (5 if ref else 0),
-            mid + (4 if s.packed and ref else 5),
-            r.value,
-            13 if ref else 14,
-            center=True,
+        canvas.rect(
+            left,
+            mid - cell_height // 2,
+            cell,
+            cell_height,
+            canvas.cell,
+            canvas.blue if has_target else canvas.edge,
+            3,
         )
-        if r.target is not None:
-            dots.append((left + cell - (7 if s.packed else 8), mid, r.target))
+        canvas.text(
+            left + cell // 2 - (5 if has_target else 0),
+            mid + (4 if slot.is_packed and has_target else 5),
+            binding.label,
+            13 if has_target else 14,
+            is_centered=True,
+        )
+        if binding.target is not None:
+            dots.append(
+                (
+                    left + cell - (7 if slot.is_packed else 8),
+                    mid,
+                    binding.target,
+                )
+            )
     return dots
 
 
@@ -682,10 +751,10 @@ def draw(
     notice = diagram._text(warning)
     if len(notice) > 4096:
         raise diagram.LayoutError("Warning too long to draw")
-    final = step == len(trace.steps)
+    is_final = step == len(trace.steps)
     terminal = diagram._bounds_notice(trace) if notice else []
-    details = terminal if final else []
-    if not final and trace.guest_outcome.kind == "uncaught_exception":
+    details = terminal if is_final else []
+    if not is_final and trace.guest_outcome.kind == "uncaught_exception":
         notice = "Incomplete run / uncaught exception"
         if trace.stop_reason:
             notice += " / " + diagram._text(trace.stop_reason.replace("_", " "))
@@ -727,22 +796,35 @@ def draw(
         description.append(static.describe())
     description.extend(card.describe() for card in heap.values())
     title = f"Java memory map, step {step}" + (f" — {notice}" if notice else "")
-    c = Canvas(width, height, theme == "dark", title, " ".join(description))
-    c.text(_MARGIN, 20, f"Step {step}", 12, color=c.muted)
+    canvas = Canvas(
+        width, height, theme == "dark", title, " ".join(description)
+    )
+    canvas.text(_MARGIN, 20, f"Step {step}", 12, color=canvas.muted)
     for i, line in enumerate(lines):
-        c.text(_MARGIN, 45 + i * 20, line, color=c.warning, bold=True)
-    for x, w, label in (
+        canvas.text(
+            _MARGIN, 45 + i * 20, line, color=canvas.warning, is_bold=True
+        )
+    for region_x, region_width, label in (
         (_MARGIN, plan.width, "Stack memory"),
         (plan.left, plan.right - plan.left, "Heap memory"),
     ):
-        c.rect(x, top, w, 24, c.band, radius=3)
-        c.text(
-            x + w // 2, top + 17, label, bold=True, center=True, color=c.heading
+        canvas.rect(region_x, top, region_width, 24, canvas.band, radius=3)
+        canvas.text(
+            region_x + region_width // 2,
+            top + 17,
+            label,
+            is_bold=True,
+            is_centered=True,
+            color=canvas.heading,
         )
     if not frames:
-        c.text(_MARGIN, top + 53, "No recorded entries", color=c.muted)
+        canvas.text(
+            _MARGIN, top + 53, "No recorded entries", color=canvas.muted
+        )
     if not heap and not static:
-        c.text(plan.left, top + 53, "No visible objects", color=c.muted)
+        canvas.text(
+            plan.left, top + 53, "No visible objects", color=canvas.muted
+        )
 
     paths: dict[str, list[Arrow]] = defaultdict(list)
     crossings = set()
@@ -754,17 +836,17 @@ def draw(
         cards.append((static, plan.static))
     cards.extend((card, plan.heap[key]) for key, card in heap.items())
     for card, slot in cards:
-        origins = _paint(c, card, slot)
+        origins = _paint(canvas, card, slot)
         turns: dict[int, int] = defaultdict(int)
-        for x, y, key in origins:
+        for region_x, origin_y, key in origins:
             target = plan.heap[key]
-            end = target.y + _caption_height(heap[key]) + 10
+            end = target.top_px + _caption_height(heap[key]) + 10
             if key in plan.side:
                 parent = plan.heap[plan.side[key]]
-                lane = target.x - 16 - 8 * target.lane
+                lane = target.left_px - 16 - 8 * target.lane
                 bends = f"H{lane} V{end}"
                 if card.kind in ("frame", "static"):
-                    approach = parent.y - 10 - 10 * target.lane
+                    approach = parent.top_px - 10 - 10 * target.lane
                     if card.kind == "frame":
                         crossings.add(approach)
                         entry = lanes[key]
@@ -772,7 +854,7 @@ def draw(
                         entry = plan.right + 10
                     bends = f"H{entry} V{approach} " + bends
             elif key in plan.beside:
-                lane = target.x - 18
+                lane = target.left_px - 18
                 if card.kind == "frame":
                     approach = plan.beside[key]
                     crossings.add(approach)
@@ -780,24 +862,26 @@ def draw(
                 else:
                     # If elements swap, the left dot must turn right
                     # before the right dot turns left.
-                    drop = 25 if x == origins[0][0] else 35
-                    bends = f"V{y + drop} H{lane} V{end}"
+                    drop = 25 if region_x == origins[0][0] else 35
+                    bends = f"V{origin_y + drop} H{lane} V{end}"
             elif card.kind == "frame":
                 bends = f"H{lanes[key]} V{end}"
                 crossings.add(end)
             elif not turns and slot.below == key:
-                bends = f"V{y + 35} H{plan.left - 11} V{end}"
-                turns[y] += 1
+                bends = f"V{origin_y + 35} H{plan.left - 11} V{end}"
+                turns[origin_y] += 1
             else:
                 # Leave the record before reaching its attached strings.
-                lane = plan.outside.get(key, slot.x + slot.width + 10)
+                lane = plan.outside.get(key, slot.left_px + slot.width + 10)
                 bends = ""
                 if card.kind == "array":
-                    bends = f"V{y + 25 + 10 * turns[y]} "
-                    turns[y] += 1
-                approach = target.y - 10
+                    bends = f"V{origin_y + 25 + 10 * turns[origin_y]} "
+                    turns[origin_y] += 1
+                approach = target.top_px - 10
                 bends += f"H{lane} V{approach} H{plan.left - 11} V{end}"
-            paths[key].append(Arrow(x, y, bends, target.x, end, "left"))
-    c.divider(plan.divider, top, plan.bottom, crossings, vertical=True)
-    c.arrows(paths, wide=plan.collections)
-    return ElementTree.tostring(c.root, encoding="unicode")
+            paths[key].append(
+                Arrow(region_x, origin_y, bends, target.left_px, end, "left")
+            )
+    canvas.divider(plan.divider, top, plan.bottom, crossings, is_vertical=True)
+    canvas.arrows(paths, is_wide=plan.has_collections)
+    return ElementTree.tostring(canvas.root, encoding="unicode")
