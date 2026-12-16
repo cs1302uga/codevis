@@ -1,17 +1,17 @@
 """Plan desktop memory regions across a trace and paint one observation."""
 
+import collections
 import dataclasses
+import functools
 import math
-from collections import defaultdict
 from collections.abc import Callable
-from functools import cache
 from xml.etree import ElementTree
 
 import codevis_core as core
 from PIL import ImageFont
 
 from codevis_renderer_memory_map import _diagram as diagram
-from codevis_renderer_memory_map._svg import Arrow, Canvas
+from codevis_renderer_memory_map import _svg
 
 _Card = diagram._Card
 _MARGIN = 10
@@ -243,15 +243,15 @@ class _Plan:
             limit: Preferred width of the complete drawing in CSS pixels.
         """
         font = ImageFont.truetype(str(diagram.FONT), 14)
-        length = cache(font.getlength)
-        self.frames: dict[str, _Slot] = defaultdict(_Slot)
+        length = functools.cache(font.getlength)
+        self.frames: dict[str, _Slot] = collections.defaultdict(_Slot)
         self.static = _Slot()
         self.has_collections = False
         self.heap: dict[str, _Slot] = {}
-        owners: dict[str, set[str]] = defaultdict(set)
+        owners: dict[str, set[str]] = collections.defaultdict(set)
         roots: set[str] = set()
         static_refs: set[str] = set()
-        links: dict[str, set[str]] = defaultdict(set)
+        links: dict[str, set[str]] = collections.defaultdict(set)
         order: list[str] = []
         startup = diagram._startup_array(trace.steps[0])
         gap = 54
@@ -361,7 +361,7 @@ class _Plan:
             roots: Objects referenced by frames or static fields.
             static_refs: Objects requiring access from the class fields.
         """
-        children: dict[str, list[str]] = defaultdict(list)
+        children: dict[str, list[str]] = collections.defaultdict(list)
         # Attach only unambiguous leaves. Reserve a lane for temporary aliases.
         for key in order:
             slot = self.heap[key]
@@ -544,7 +544,7 @@ class _Plan:
 
 
 def _paint(
-    canvas: Canvas, card: _Card, slot: _Slot
+    canvas: _svg.Canvas, card: _Card, slot: _Slot
 ) -> list[tuple[int, int, str]]:
     """Draws one visible card and returns the outgoing reference dots.
 
@@ -796,13 +796,17 @@ def draw(
         description.append(static.describe())
     description.extend(card.describe() for card in heap.values())
     title = f"Java memory map, step {step}" + (f" — {notice}" if notice else "")
-    canvas = Canvas(
+    canvas = _svg.Canvas(
         width, height, theme == "dark", title, " ".join(description)
     )
     canvas.text(_MARGIN, 20, f"Step {step}", 12, color=canvas.muted)
-    for i, line in enumerate(lines):
+    for line_index, line in enumerate(lines):
         canvas.text(
-            _MARGIN, 45 + i * 20, line, color=canvas.warning, is_bold=True
+            _MARGIN,
+            45 + line_index * 20,
+            line,
+            color=canvas.warning,
+            is_bold=True,
         )
     for region_x, region_width, label in (
         (_MARGIN, plan.width, "Stack memory"),
@@ -826,7 +830,7 @@ def draw(
             plan.left, top + 53, "No visible objects", color=canvas.muted
         )
 
-    paths: dict[str, list[Arrow]] = defaultdict(list)
+    paths: dict[str, list[_svg.Arrow]] = collections.defaultdict(list)
     crossings = set()
     cards = [
         (f, plan.frames[key])
@@ -837,7 +841,7 @@ def draw(
     cards.extend((card, plan.heap[key]) for key, card in heap.items())
     for card, slot in cards:
         origins = _paint(canvas, card, slot)
-        turns: dict[int, int] = defaultdict(int)
+        turns: dict[int, int] = collections.defaultdict(int)
         for region_x, origin_y, key in origins:
             target = plan.heap[key]
             end = target.top_px + _caption_height(heap[key]) + 10
@@ -880,7 +884,9 @@ def draw(
                 approach = target.top_px - 10
                 bends += f"H{lane} V{approach} H{plan.left - 11} V{end}"
             paths[key].append(
-                Arrow(region_x, origin_y, bends, target.left_px, end, "left")
+                _svg.Arrow(
+                    region_x, origin_y, bends, target.left_px, end, "left"
+                )
             )
     canvas.divider(plan.divider, top, plan.bottom, crossings, is_vertical=True)
     canvas.arrows(paths, is_wide=plan.has_collections)

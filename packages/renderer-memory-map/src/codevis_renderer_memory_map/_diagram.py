@@ -1,28 +1,28 @@
 """Lay out a Java stack and heap with one route per reference target."""
 
+import collections
 import dataclasses
+import functools
 import json
 import math
 import pathlib
 import re
 import struct
 import textwrap
-from collections import Counter
 from collections.abc import Mapping
-from functools import cache
 from xml.etree import ElementTree
 
 import codevis_core as core
 from codevis_core import java
 from PIL import ImageFont
 
-from codevis_renderer_memory_map._svg import Arrow, Canvas
+from codevis_renderer_memory_map import _svg
 
 FONT = pathlib.Path(__file__).parent / "assets" / "Recursive_VF_1.085.ttf"
 _MARGIN = 7
 
 
-@cache
+@functools.cache
 def _id_font() -> ImageFont.FreeTypeFont:
     """Loads the bundled font at design scale for compact object IDs.
 
@@ -195,7 +195,7 @@ class _Card:
         return 18 * len(self.code) + 14 if self.code else 0
 
     def paint_code(
-        self, canvas: Canvas, code_x: int, code_y: int, width: int
+        self, canvas: _svg.Canvas, code_x: int, code_y: int, width: int
     ) -> None:
         """Draws the method without introducing value boxes or references.
 
@@ -358,7 +358,7 @@ class _Card:
             entries.append("Reconstructed method " + "\n".join(self.code))
         return ". ".join(entries) + "."
 
-    def paint(self, canvas: Canvas) -> list[tuple[int, int, str]]:
+    def paint(self, canvas: _svg.Canvas) -> list[tuple[int, int, str]]:
         """Draws the card and collects origins for the routing pass.
 
         Args:
@@ -869,7 +869,7 @@ def _place_heap(
     Returns:
         Width, bottom coordinate and right-hand lanes by target.
     """
-    incoming = Counter(
+    incoming = collections.Counter(
         r.target
         for c in [*stack, *heap.values()]
         for r in c.rows
@@ -1112,7 +1112,7 @@ def draw_compact(
     description.extend(c.describe() for c in frames)
     description.append("Heap memory.")
     description.extend(c.describe() for c in heap.values())
-    canvas = Canvas(
+    canvas = _svg.Canvas(
         width, height, theme == "dark", title, " ".join(description)
     )
     canvas.text(_MARGIN, 20, f"Step {step}", 12, color=canvas.muted)
@@ -1141,7 +1141,7 @@ def draw_compact(
             heap_x, heap_y + 18, "No recorded entries", color=canvas.muted
         )
 
-    paths: dict[str, list[Arrow]] = {}
+    paths: dict[str, list[_svg.Arrow]] = {}
     crossing: set[int] = set()
     for card in stack:
         for region_x, mid, key in card.paint(canvas):
@@ -1164,7 +1164,9 @@ def draw_compact(
                         if card is stack[-1]
                         else f"H{right + 6} V{bottom + 12} H{entry}"
                     )
-                arrow = Arrow(region_x, mid, bends, entry, target.top_px, "top")
+                arrow = _svg.Arrow(
+                    region_x, mid, bends, entry, target.top_px, "top"
+                )
                 crossing.add(entry)
             elif packed or target.width < heap_w and not lanes:
                 if packed and key in lanes:
@@ -1174,7 +1176,7 @@ def draw_compact(
                 else:
                     entry = target.left_px + 55
                     turn = target.top_px - 14
-                arrow = Arrow(
+                arrow = _svg.Arrow(
                     region_x,
                     mid,
                     f"H{lane} V{turn} H{entry}",
@@ -1184,7 +1186,7 @@ def draw_compact(
                 )
             else:
                 end = target.top_px + 16
-                arrow = Arrow(
+                arrow = _svg.Arrow(
                     region_x,
                     mid,
                     f"H{lane} V{end}",
@@ -1202,10 +1204,10 @@ def draw_compact(
 
 
 def _connect_heap(
-    canvas: Canvas,
+    canvas: _svg.Canvas,
     heap: dict[str, _Card],
     lanes: dict[str, int],
-    paths: dict[str, list[Arrow]],
+    paths: dict[str, list[_svg.Arrow]],
     is_packed: bool,
     first: _Card | None,
 ) -> None:
@@ -1221,7 +1223,7 @@ def _connect_heap(
     """
     for card in heap.values():
         origins = card.paint(canvas)
-        destinations = Counter(key for _, _, key in origins)
+        destinations = collections.Counter(key for _, _, key in origins)
         for origin_index, (origin_x, mid, key) in enumerate(origins):
             target = heap[key]
             if is_packed and card.kind == "array":
@@ -1236,13 +1238,13 @@ def _connect_heap(
                     and destinations[key] == 1
                     and card is first
                 ):
-                    arrow = Arrow(
+                    arrow = _svg.Arrow(
                         origin_x, mid, "", origin_x, target.top_px, "top"
                     )
                 else:
                     entry = target.left_px + target.width // 2
                     turn = card.top_px + card.height + 8 + origin_index * 8
-                    arrow = Arrow(
+                    arrow = _svg.Arrow(
                         origin_x,
                         mid,
                         f"V{turn} H{lane} V{target.top_px - 12} H{entry}",
@@ -1262,7 +1264,7 @@ def _connect_heap(
                     + origin_index * 10
                 )
                 end = target.top_px + target.height // 2
-                arrow = Arrow(
+                arrow = _svg.Arrow(
                     origin_x,
                     mid,
                     f"H{lane} V{end}",
@@ -1276,12 +1278,14 @@ def _connect_heap(
                     target.top_px + target.height - 12,
                 )
                 bends = f"H{target.left_px - 14} V{end}"
-                arrow = Arrow(origin_x, mid, bends, target.left_px, end, "left")
+                arrow = _svg.Arrow(
+                    origin_x, mid, bends, target.left_px, end, "left"
+                )
             elif key not in lanes:
                 entry = (
                     card.left_px + card.width - 30 if card.inset else origin_x
                 )
-                arrow = Arrow(
+                arrow = _svg.Arrow(
                     origin_x, mid, f"H{entry}", entry, target.top_px, "top"
                 )
             else:
@@ -1293,7 +1297,7 @@ def _connect_heap(
                         f" H{lane}"
                     )
                 end = target.top_px + 16
-                arrow = Arrow(
+                arrow = _svg.Arrow(
                     origin_x,
                     mid,
                     f"{bends} V{end}",

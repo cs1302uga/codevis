@@ -4,7 +4,7 @@ import base64
 import dataclasses
 import pathlib
 from typing import Literal
-from xml.sax.saxutils import escape
+from xml.sax import saxutils
 
 import codevis_core as core
 import resvg_py
@@ -30,7 +30,7 @@ class MemoryMap:
         )
         notice = _diagram.FONT.with_name("LICENSE-OFL.txt")
         style = (
-            f"<metadata>{escape(notice.read_text(encoding='utf-8'))}</metadata>"
+            f"<metadata>{saxutils.escape(notice.read_text(encoding='utf-8'))}</metadata>"
             "<style>@font-face{font-family:Recursive;"
             f"src:url(data:font/ttf;base64,{font_base64})}}</style>"
         )
