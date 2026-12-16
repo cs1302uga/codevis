@@ -40,7 +40,9 @@ engine for breakpoint discovery and tracing. Start with the
   Run [standalone tests](docs/standalone-java.md#verification) in
   `packages/tracer-java/tests/` with a full JDK. Keep the wheel import
   check independent of Java. Keep JavaParser in an isolated analysis
-  process. Verify the bundled parser digest and license in the
+  process. Keep [declaration workers](docs/standalone-java.md#declaration-workers)
+  private to their session and count idle workers toward its JVM limit.
+  Verify the bundled parser digest and license in the
   [installed wheel checks](tests/integration/installed.py).
 - `.github/` contains workflows, templates and checks. `tests/` covers
   contributor tools and `tests/integration/` checks installed wheels.

@@ -224,14 +224,31 @@ During execution, `timeout` keeps any recording already established.
 Discovery has no tracing deadline. Inspect `result.context.limits` for the resolved
 budgets and `result.context.counters` for measured usage.
 
-For source files that may contain final variables, the tracer runs
-JavaParser Core in a separate Python process after compilation. It uses
-the selected JDK and releases its JVM slot before guest execution.
-Discovery skips this step. The worker uses a 512 MiB heap by default
-(`worker_heap_mib`) and a five-second allowance (`analysis_timeout_ms=5000`).
-The tracing deadline keeps running. If only the worker times out or
-fails, check `result.label_quality` and `result.diagnostics`. The guest
-can still run with debugger types and unknown modifiers.
+### Declaration workers
+
+For sources that may contain final variables, the session runs JavaParser
+Core in a separate Python process after compilation. Each worker uses
+the selected JDK and a 512 MiB heap by default (`worker_heap_mib`).
+It receives only the source text needed for analysis. Each guest still
+runs in a fresh JVM.
+
+A healthy worker can serve up to 100 requests by default. Set
+`SessionOptions(worker_max_requests=2)`, for example, to retire a worker
+after its second result. Each worker counts one request per analyzed job
+across all its files. Discovery and jobs that skip the parser count zero.
+The session keeps the last result and starts a replacement only when
+another job needs one.
+
+Idle workers count toward `max_jvms`. The session releases them when
+another job needs capacity. With one slot, the worker exits before the
+guest starts. Closing the session also reaps its idle workers.
+
+Each analysis gets a fresh five-second allowance by default
+(`analysis_timeout_ms=5000`), including startup for a new worker.
+The tracing deadline keeps running and wins a tie. If only the worker
+times out or fails, the session discards it and the guest can still run
+with debugger types and unknown modifiers. Check `result.label_quality`
+and `result.diagnostics` for the reason.
 
 ## Verification
 

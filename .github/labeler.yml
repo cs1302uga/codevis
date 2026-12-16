@@ -11,7 +11,7 @@
           - "tests/**"
           - "legacy/cs1302-pycodevis/tests/fixtures/modern_*.json"
           - "packages/*/tests/**"  # Includes standalone tracer tests.
-          - "docs/standalone-java.md"  # Includes the live JDK test procedure.
+          - "docs/standalone-java.md"  # Includes worker policy and live JDK checks.
           - "**/test_*.py"
 "area: ci":
   - changed-files:

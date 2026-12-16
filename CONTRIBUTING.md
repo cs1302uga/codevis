@@ -57,6 +57,10 @@ against the approved pin both before loading it in the isolated worker
 and in the installed wheel test. Keep guest classes off the worker's
 class path. Tracing must work offline.
 
+For [declaration worker](docs/standalone-java.md#declaration-workers)
+changes, compare cold and reused labels. Check retirement per worker,
+cleanup on timeout and close, and progress with a single JVM slot.
+
 With a full JDK selected, run the [live tracer tests](docs/standalone-java.md#verification)
 separately from the Java-free import checks. Record the JDK build alongside
 the results. Exercise both Temurin 21 and 25 for compatibility changes.
