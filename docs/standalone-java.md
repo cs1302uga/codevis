@@ -53,8 +53,9 @@ Demo.java 5 method_exit
 
 Discovery reads the compiled line tables without starting the guest.
 Supply only source settings for discovery. A `DiscoveryError` exposes
-the failure as `error.result`. Tracing returns failures directly. Check
-`status`, `phase`, `reason` and `diagnostics` before inspecting a result.
+the failure as `error.result`. Tracing returns compilation and execution
+failures as results. Opening a missing input raises `FileNotFoundError`.
+Check `status`, `phase`, `reason` and `diagnostics` before inspecting a result.
 Compilation failure has no capture. A valid recording can have zero steps,
 including a successful explicit exit under default capture.
 
@@ -85,7 +86,7 @@ separately for native trace conversion.
 
 Use `Job.from_file(path)` for one UTF-8 file or
 `Job.from_files((first, second), main_class="Demo")` for a group.
-`Session.trace_all(jobs)` reads all requested files before launching
+`Session.trace_all(jobs)` prepares every job before launching
 compilers. Results follow submission order. Each execution gets a fresh
 guest. Closing a session cancels outstanding work and waits for owned
 processes to exit.
