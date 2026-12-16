@@ -209,6 +209,41 @@ class Live(unittest.TestCase):
         self.assertEqual(first.cause, ("line_step",))
         self.assertEqual(second.cause, first.cause)
 
+    def test_deep_arrays(self) -> None:
+        """Deep arrays and cycles preserve identity and batch neighbors."""
+        source = """public class Deep {
+    public static void main(String[] args) {
+        Object[] base = new Object[1];
+        base[0] = base;
+        Object[] x = base;
+        for (int i = 0; i < 1500; i++) x = new Object[]{x};
+        System.out.print(x != null);
+    }
+}
+"""
+        jobs = [
+            Job.from_text(
+                source, options=TraceOptions(breakpoints=(7,), **limits)
+            )
+            for limits in ({}, {"max_heap_objects": 10}, {"max_elements": 10})
+        ]
+        with Session() as session:
+            deep, objects, elements, other = session.trace_all(
+                [*jobs, Job.from_text(_SOURCE)]
+            )
+        self.assertEqual(other.status, "completed")
+        self.assertEqual(objects.reason, "heap_limit")
+        self.assertEqual(elements.reason, "element_limit")
+        self.assertEqual(deep.status, "completed", deep.diagnostics)
+        assert deep.capture
+        (step,) = deep.capture.steps
+        bindings = step.threads[0][1][-1][2]
+        ref = bindings["x"]
+        for _ in range(1500):
+            (ref,) = step.objects[ref[1]][2]
+        self.assertEqual(ref, bindings["base"])
+        self.assertEqual(step.objects[ref[1]][2], (ref,))
+
     def test_nested(self) -> None:
         """Retains the inner return separately from the outer throw."""
         result = java.trace(
