@@ -35,8 +35,8 @@ assert result.status == "completed", result.diagnostics
 assert result.capture is not None
 for step in result.capture.steps:
     thread, calls = step.threads[0]
-    call_id, method, bindings, file, line = calls[-1]
-    print(file, line, step.cause[0])
+    call_id, method, bindings, source_path, line = calls[-1]
+    print(source_path, line, step.cause[0])
 print("".join(result.capture.stdout[0]), end="")
 ```
 
@@ -80,6 +80,38 @@ Follow a reference value through its ID in `step.objects`. Two variables
 that share an object lead to the same entry, even when a field or array
 element leads back to that object. Each step retains its own observations.
 
+### Local declarations
+
+Named locals and parameters now use the same
+[declaration wrapper](java-results.md) as fields. Code that previously
+read a bare local slot can unpack `("declared", type_name, is_final, slot)`.
+The receiver `this` remains a bare slot.
+
+For example, suppose a method executes these statements.
+
+```java
+final String text = "shared";
+Object view = text;
+```
+
+At the next stop, the two bindings might look like this.
+
+```python
+bindings = {
+    "text": ("declared", "java.lang.String", True, ("ref", "17")),
+    "view": ("declared", "java.lang.Object", False, ("ref", "17")),
+}
+```
+
+The reference values share one object ID. The declared type and modifier
+belong to each variable. The type comes from the debugger's descriptor,
+so generic arguments are erased. The tracer matches the start of the
+variable's live range to the source declaration. If the match is ambiguous
+or unavailable, `is_final` is `None`. A value that stays constant across
+steps gives no evidence of a `final` declaration.
+
+### Fields
+
 The tracer reads fields without calling guest methods. It lists instance
 fields from the subclass through its submitted superclasses. If a child
 declares `mark` and hides a field of the same name in `Parent`, the two
@@ -93,7 +125,7 @@ class, as in `Links.kept`. An object reachable only through a static field
 still counts toward the heap limit. A limit that interrupts inspection
 discards the unfinished step and preserves earlier steps.
 
-Other library object bodies remain unavailable. Source label analysis,
+Other library object bodies remain unavailable. Generic type labels,
 logical collection views, input cursors and standalone JSON writers remain
 under development. Input text is sent as UTF-8. An unknown cursor gives
 no evidence of consumption. Use the [core adapter](java-results.md)
@@ -121,6 +153,15 @@ compiled classes to submitted sources. Expiry during that analysis reports
 During execution, `timeout` keeps any recording already established.
 Discovery has no tracing deadline. Inspect `result.context.limits` for the resolved
 budgets and `result.context.counters` for measured usage.
+
+For source files that may contain final variables, the tracer runs
+JavaParser Core in a separate Python process after compilation. It uses
+the selected JDK and releases its JVM slot before guest execution.
+Discovery skips this step. The worker uses a 512 MiB heap by default
+(`worker_heap_mib`) and a five-second allowance (`analysis_timeout_ms=5000`).
+The tracing deadline keeps running. If only the worker times out or
+fails, check `result.label_quality` and `result.diagnostics`. The guest
+can still run with debugger types and unknown modifiers.
 
 ## Verification
 

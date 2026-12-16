@@ -1,12 +1,15 @@
 """Own compiler and guest processes for a single standalone request."""
 
 import codecs
+import json
 import os
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import IO
 
@@ -14,6 +17,12 @@ from ._debug import Recording
 from ._model import UNKNOWN, Capture, Context, Result, StopError, Stream
 from ._source import Program, Submission, classpath
 from ._wire import Connection, ProtocolError
+
+_JVM_PATHS = (
+    "lib/server/libjvm.dylib",
+    "lib/server/libjvm.so",
+    "bin/server/jvm.dll",
+)
 
 
 def _finish(proc: subprocess.Popen) -> None:
@@ -112,6 +121,119 @@ def compile_java(
             message.strip() or f"javac exited with status {p.returncode}",
         )
     return output
+
+
+def analyze_locals(
+    sub: Submission,
+    program: Program,
+    work: Path,
+    java: Path,
+    checkpoint: Callable[[], None],
+) -> str | None:
+    """Attaches source modifiers while the compiler's JVM slot is free.
+
+    Args:
+        sub: Frozen inputs and job settings.
+        program: Compiled submitted classes to annotate.
+        work: Private job directory.
+        java: Selected JDK bin directory.
+        checkpoint: Enforces cancellation and the original tracing deadline.
+
+    Returns:
+        Optional analysis outcome, or None when no parser was needed.
+
+    Raises:
+        StopError: The session closed or the tracing deadline expired.
+    """
+    # Without a final keyword, Unicode escape or try construct there is
+    # no explicit modifier, resource variable or multi-catch parameter.
+    sources = {
+        path: source
+        for path, source in sub.sources.items()
+        if any(token in source for token in ("final", "\\u", "try"))
+    }
+    for compiled in program.classes.values():
+        compiled.is_plain = compiled.file not in sources
+    if not sources:
+        return None
+    environment = os.environ.copy()
+    for key in (
+        "CLASSPATH",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+    ):
+        environment.pop(key, None)
+    library = next(
+        (
+            java.parent / path
+            for path in _JVM_PATHS
+            if (java.parent / path).is_file()
+        ),
+        None,
+    )
+    if library is None:
+        return "unavailable"
+    command = [
+        sys.executable,
+        "-IB",
+        Path(__file__).with_name("_declarations.py"),
+        library,
+        str(sub.options["worker_heap_mib"]),
+    ]
+    try:
+        with tempfile.TemporaryFile(dir=work) as request:
+            request.write(json.dumps(sources).encode())
+            request.seek(0)
+            due = time.monotonic() + sub.options["analysis_timeout_ms"] / 1000
+            with subprocess.Popen(
+                command,
+                cwd=work,
+                env=environment,
+                stdin=request,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                start_new_session=os.name != "nt",
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP
+                if os.name == "nt"
+                else 0,
+            ) as worker:
+                try:
+                    while True:
+                        checkpoint()
+                        remaining = due - time.monotonic()
+                        if remaining <= 0:
+                            return "timeout"
+                        try:
+                            output, _ = worker.communicate(
+                                timeout=min(remaining, 0.05)
+                            )
+                            break
+                        except subprocess.TimeoutExpired:
+                            continue
+                finally:
+                    _finish(worker)
+                if time.monotonic() >= due:
+                    return "timeout"
+                if worker.returncode:
+                    return "unavailable" if worker.returncode == 2 else "crash"
+        declarations = json.loads(output)
+    except OSError, ValueError:
+        return "unavailable"
+    quality = "resolved"
+    for path, rows in declarations.items():
+        if rows is None:
+            quality = "unsupported"
+            continue
+        modifiers = {}
+        for method, name, is_parameter, first, last, is_final in rows:
+            modifiers.setdefault((method, name, is_parameter), []).append(
+                (first, last, is_final)
+            )
+        for compiled in program.classes.values():
+            if compiled.file == path:
+                compiled.modifiers = modifiers
+    return quality
 
 
 class _Output:

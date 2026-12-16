@@ -25,7 +25,7 @@ from ._model import (
     StopError,
     TraceOptions,
 )
-from ._run import Guest, compile_java
+from ._run import _JVM_PATHS, Guest, analyze_locals, compile_java
 from ._source import Submission, prepare, program
 
 __all__ = [
@@ -73,14 +73,7 @@ def _jdk(home: PathLike | None) -> Path:
     ext = ".exe" if os.name == "nt" else ""
     if not all(
         os.access(bin_dir / (tool + ext), os.X_OK) for tool in ("java", "javac")
-    ) or not any(
-        (root / f).is_file()
-        for f in (
-            "lib/server/libjvm.dylib",
-            "lib/server/libjvm.so",
-            "bin/server/jvm.dll",
-        )
-    ):
+    ) or not any((root / f).is_file() for f in _JVM_PATHS):
         raise ValueError(f"Expected a full JDK at {home}")
     return bin_dir
 
@@ -287,8 +280,22 @@ class Session:
                     if discovery:
                         return compiled.locations()
                     checkpoint()
-                    return Guest(sub, compiled, self._closed, start).run(
+                    quality = analyze_locals(
+                        sub, compiled, work, self._java, checkpoint
+                    )
+                    checkpoint()
+                    result = Guest(sub, compiled, self._closed, start).run(
                         work, self._java, context
+                    )
+                    diagnostics = result.diagnostics
+                    if quality not in (None, "resolved"):
+                        notice = (
+                            f"Local declaration analysis reported {quality}. "
+                            "Some final modifiers are unknown."
+                        )
+                        diagnostics += (notice,)
+                    return result._replace(
+                        label_quality=quality, diagnostics=diagnostics
                     )
             except StopError as exc:
                 return _failure(exc, context)
