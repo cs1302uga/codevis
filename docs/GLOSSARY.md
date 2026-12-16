@@ -19,6 +19,28 @@ One observation in the order recorded by the tracer.
 The immutable record of program state at one step. Each snapshot can be
 inspected independently, even when some values are unavailable.
 
+**Reference variable**:
+A Java variable of reference type. It can store a reference value.
+Examples include local variables, parameters, fields and array components
+of reference type.
+
+**Reference value**:
+A Java value that refers to an object or is the null reference.
+Assigning one reference variable's value to another copies that value.
+Both variables can then refer to the same object.
+
+**`null`**:
+The special Java reference value that refers to no object. A reference
+variable holding `null` still exists. Its value box has no object ID or
+arrow. An empty array is an object with an identity.
+
+**Object ID**:
+A label Codevis uses to identify an object within one trace. In the
+[Java memory map](reading-java-memory-maps.md), `@12` in a value box
+matches `int[]@12` on an array. The label tells you which object the
+reference value refers to. It does not expose the JVM's representation
+of that value, the object's memory address or its hash code.
+
 **Object identity**:
 What distinguishes one object from another within a trace, even when
 their contents are equal. The same object keeps its identity across
@@ -27,20 +49,24 @@ relationship between the objects. A gap in observations does not end
 an identity. A recycled runtime handle can denote a different object.
 
 **Alias**:
-One of two or more references to the same object at a given step.
+In Java, two reference variables are aliases when they store the same
+non-null reference value. If two `int[]` variables both hold `null`, they
+compare equal with `==` but have no shared object. A collection entry can
+also share an object with a variable.
 
 **Object state**:
 The recorded contents of an object in a particular snapshot. Two snapshots
 can show different states of the same object.
 
 **Reference resolution**:
-Identifying the object a reference denotes and finding its recorded state
+Identifying the object a reference value denotes and finding its state
 in the selected snapshot. The object's identity can be known even when its
 state is unavailable in that snapshot.
 
 **Unavailable value**:
-A value the tracer could not observe. Java `null` and Python `None` are
-values a tracer can observe.
+A value the tracer could not observe. Java `null` and a Python guest's
+`None` are observable values. In the Python adapter API, `None` can also
+indicate missing metadata, depending on the field.
 
 **Omitted value**:
 A value the trace leaves out, for example because of a capture limit.

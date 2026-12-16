@@ -26,10 +26,19 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for build and verification steps
 and the [migration records](docs/migration/README.md) for the original
 projects and their commit mappings.
 
+## Read a Java memory map
+
+Start with [Reading Java memory maps](docs/reading-java-memory-maps.md)
+to trace arrows, distinguish reference values from object IDs and predict
+what changes after an assignment. The examples require no installation.
+To draw your own diagrams, see the [renderer guide](docs/memory-maps.md).
+
 ## Inspect an in-memory trace
 
-In this example, `a` and `b` initially refer to one array. Reassigning `a`
-leaves two arrays with equal contents. Select either step directly with
+The Java reference variables `a` and `b` initially store the same reference
+value. At step 2, `a` refers to a different array with equal contents.
+The Python values `core.Reference("A")` and `core.Reference("B")` identify
+the two targets by their object IDs. Select either step directly with
 its one-based number. No guest code runs.
 
 ```python
@@ -56,10 +65,12 @@ assert not step.aliases(names["a"], names["b"])
 assert step.resolve(names["a"]).contents == step.resolve(names["b"]).contents
 ```
 
-Use `Snapshot.aliases` with references from the same trace. A known
-object can have `Omitted` contents. An `UncertainReference` preserves
-an ambiguous handle and raises `UncertainIdentityError` on lookup or
-alias comparison. A known reference without an entry in the selected
+Use `Snapshot.aliases` with `Reference` records from the same trace.
+It checks object identity. Passing `java.Null` raises `TypeError` because
+there is no object to resolve. A known object can have `Omitted` contents.
+An `UncertainReference` preserves an ambiguous handle and raises
+`UncertainIdentityError` on lookup or
+alias comparison. A `Reference` without an entry in the selected
 snapshot makes that observation invalid.
 
 ## Inspect an interrupted capture

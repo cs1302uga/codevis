@@ -407,9 +407,11 @@ Pass the captured trace or a saved path to `codevis.render`. For example,
 without executing the guest. See the [memory map guide](memory-maps.md)
 for display and export options.
 
-These views show step 6 of the same synthetic recording. The method
-`update` changed element 1 through `values`. Follow both arrows to see
-why `scores[1]` in the caller now reads 8.
+These views show step 6 of the same synthetic recording. Java copied
+the reference value in `scores` into the parameter `values`. These two
+reference variables refer to the same array. The method `update` changed
+`values[1]`, so `scores[1]` in the caller now reads 8. Follow both arrows
+and compare the [object IDs](reading-java-memory-maps.md#objects-and-object-ids).
 
 ![Desktop view of two calls sharing an array](images/visualize-scores.png)
 
@@ -451,7 +453,8 @@ codevis render "$saved" --allow-incomplete --step 4 -o before.png
 codevis render "$saved" --allow-incomplete --step 6 --theme dark -o stopped.png
 ```
 
-In this example, `scores` and `alias` refer to one array. Step 4 marks
+The reference variables `scores` and `alias` share the same non-null
+reference value. Step 4 marks
 the run as incomplete. The final step shows why the program stopped.
 Both images come from the same saved trace.
 

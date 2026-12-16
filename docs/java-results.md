@@ -159,10 +159,10 @@ Each name can map directly to a slot.
 
 | Slot | Meaning |
 | --- | --- |
-| `("ref", id)` | Stable trace-wide identity with a target at this step. |
+| `("ref", id)` | Non-null reference value with target object ID `id`. |
 | `("uncertain", handle)` | Token with uncertain identity. |
 | `("primitive", type_name, value)` | Exact Java primitive. |
-| `("null", type_name)` | Observed null of the declared reference type. |
+| `("null", type_name)` | Null reference value and recorded reference type. |
 | `("omitted", reason)` | Deliberate omission. The reason may be `None`. |
 | `("unavailable",)` | Observation could not be obtained. |
 
@@ -170,8 +170,8 @@ Supply float and double bits as hexadecimal strings. Use integers for
 integral types, a boolean for `boolean` and one UTF-16 unit for `char`.
 
 When the declared type is known, wrap a named slot in
-`("declared", type_name, final, slot)`. For example, two locals can refer
-to the same array through different declared types.
+`("declared", type_name, final, slot)`. For example, two reference variables of
+different declared types can store the same reference value.
 
 ```python
 locals_at_step = {
@@ -193,6 +193,8 @@ even when its contents are missing.
 | --- | --- |
 | `("fields", type_name, fields)` | Named bindings in observation order. |
 | `("array", type_name, elements)` | Tuple of slots in index order. |
+| `("set", type_name, elements)` | Tuple of slots in observed iteration order. |
+| `("map", type_name, entries)` | Key and value slots in iteration order. |
 | `("string", type_name, text)` | Text including unpaired UTF-16 units. |
 | `("box", type_name, value)` | Primitive payload for the wrapper type. |
 | `("lambda", type_name, sam, fields)` | Method text and captured fields. |
@@ -204,6 +206,31 @@ For example, an `Integer` variable can hold `("ref", "17")` with
 `("box", "Integer", 42)` at ID `"17"`. An `int` variable holds
 `("primitive", "int", 42)` directly. A wrapper uses the same exact
 payload as its primitive, including hexadecimal bits for floating point.
+
+For a trusted set or map, supply the order observed at each snapshot.
+Read each map key and value together. Looking up a value separately
+can move its entry in an access-ordered map. Use bare slots for both
+positions, including typed nulls. For example, the set element and the
+first map value below refer to the same boxed integer.
+
+```python
+objects = {
+    "s": ("set", "LinkedHashSet", (("ref", "v"),)),
+    "m": ("map", "LinkedHashMap", (
+        (("ref", "k"), ("ref", "v")),
+        (("null", "String"), ("null", "Integer")),
+    )),
+    "k": ("string", "String", "first"),
+    "v": ("box", "Integer", 17),
+}
+```
+
+Read the adapted contents as `java.Set.elements` or `java.Map.entries`.
+The set element and the first map value refer to the same boxed integer.
+Its object ID is `v` and its primitive value is `17`. Resolve each `ref`
+against the same snapshot. Keep raw fields as
+`fields` when only fields were observed. Core never reconstructs keys
+from display text. See [native collections](native-traces.md#java-collections).
 
 For a lambda, supply the reconstructed method as nonblank text in `sam`.
 Use `None` for unreported fields, `{}` for a known empty set, or named

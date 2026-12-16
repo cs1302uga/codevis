@@ -6,7 +6,9 @@ They need only the core package and never execute guest code.
 
 This example reads the archived [person trace](../legacy/cs1302-pycodevis/tests/fixtures/modern_person_087ff44.json)
 from the repository root. The constructor's receiver becomes the person
-in `main`. The greeting refers to the same String as the person's name.
+in `main`. The reference variable `greeting` and the person's `name` field
+store the same reference value. Both refer to the `String` containing
+`"Alice"`.
 
 ```python
 from pathlib import Path
@@ -85,13 +87,15 @@ or runs the program.
   `ObjectState.declarations` describe locals, statics and fields.
   The declared type can differ from the runtime class. Missing `final`
   information stays unknown.
-- Heap keys identify objects. A reference with no corresponding entry
+- Heap keys are object IDs. A `ref` with no corresponding entry
   keeps its handle as an `UncertainReference`. Lookup and alias tests
   raise `UncertainIdentityError`. An explicit `omitted` or `unavailable`
   heap record still identifies its object. Conflicting keys and IDs fail.
-- Java null includes a null reference, a null `ref` and the archived
-  convention of a missing reference value. A primitive cannot be null.
-  A missing or null primitive value is unavailable. The reader also
+- In this format, the reader decodes a JSON null for a reference slot,
+  a null `ref` or the archived convention of a missing reference value
+  as Java `null`. This import convention cannot establish why an older
+  producer left a value out. A primitive cannot be null. A missing or
+  null primitive value is unavailable. The reader also
   accepts explicit slot markers `{"unavailable": true}` and
   `{"omitted": "reason"}`.
 - String objects keep text. Boxed objects keep the wrapped primitive.
