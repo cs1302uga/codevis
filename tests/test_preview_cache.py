@@ -18,17 +18,28 @@ import codevis
 
 
 class _Counter:
-    """Simulates a compiler that can report exactly which bytes it read."""
+    """Simulates a compiler that can report exactly which bytes it read.
+
+    Attributes:
+        count: Number of fresh executions.
+        build: Engine version used to identify cache entries.
+        adapter: Adapter version that determines cursor precision.
+        is_transient: Whether to simulate a temporary analysis failure.
+        should_swap: Whether to change the dependency during compilation.
+        outcome: Guest outcome returned with the capture.
+        is_interrupted: Whether to return an incomplete recording.
+        helper: Dependency whose contents contribute to cache identity.
+    """
 
     def __init__(self) -> None:
         """Starts with a deterministic label fallback and an old adapter."""
         self.count = 0
         self.build = "engine-1"
         self.adapter = "before"
-        self.transient = False
-        self.swap = False
+        self.is_transient = False
+        self.should_swap = False
         self.outcome = core.GuestOutcome("success")
-        self.interrupted = False
+        self.is_interrupted = False
         self.helper = pathlib.Path("Helper.java")
         self.helper.write_bytes(b"original")
 
@@ -58,10 +69,10 @@ class _Counter:
         """
         self.count += 1
         prior = self.helper.read_bytes()
-        if self.swap:
+        if self.should_swap:
             self.helper.write_bytes(b"changed")
         identity = self.cache_identity(job)
-        if self.swap:
+        if self.should_swap:
             self.helper.write_bytes(prior)
         cursor = core.InputCursor(
             "upper_bound" if self.adapter == "before" else "exact", 2, "byte"
@@ -69,14 +80,14 @@ class _Counter:
         trace = core.Trace(
             "java",
             (core.Snapshot((), {}, input=cursor),),
-            completeness="incomplete" if self.interrupted else "complete",
+            completeness="incomplete" if self.is_interrupted else "complete",
             guest_outcome=self.outcome,
             provenance={"run": str(self.count), "version": "1.0"},
         )
         return codevis.TraceResult(
             trace,
-            ("worker timeout" if self.transient else "fallback labels",),
-            cache_identity=None if self.transient else identity,
+            ("worker timeout" if self.is_transient else "fallback labels",),
+            cache_identity=None if self.is_transient else identity,
         )
 
 
@@ -126,8 +137,8 @@ class ReuseTest(unittest.TestCase):
         self.assertEqual(self._request().trace, fresh.trace)
         self.assertEqual(self.tracer.count, 5)
         if os.name != "nt":
-            for file in self.cache.rglob("*.entry"):
-                self.assertEqual(file.stat().st_mode & 0o077, 0)
+            for entry_path in self.cache.rglob("*.entry"):
+                self.assertEqual(entry_path.stat().st_mode & 0o077, 0)
 
     def test_builds(self) -> None:
         """Reinterprets a cursor without breaking the original saved file."""
@@ -182,15 +193,15 @@ class ReuseTest(unittest.TestCase):
 
     def test_quality(self) -> None:
         """Rejects an unknown build, a transient worker and restored bytes."""
-        for flag, value in [
+        for flag, option_argument in [
             ("build", ""),
             ("adapter", ""),
-            ("transient", True),
-            ("swap", True),
+            ("is_transient", True),
+            ("should_swap", True),
         ]:
             with self.subTest(flag=flag):
                 prior = getattr(self.tracer, flag)
-                setattr(self.tracer, flag, value)
+                setattr(self.tracer, flag, option_argument)
                 for _ in range(2):
                     result = self._request()
                     self.assertFalse(result.cached)
@@ -204,15 +215,15 @@ class ReuseTest(unittest.TestCase):
     def test_ineligible_refresh(self) -> None:
         """Keeps the previous hit when a refresh cannot be published."""
         previous = self._request()
-        for flag, value in [
+        for flag, option_argument in [
             ("outcome", core.GuestOutcome("uncaught_exception", "Example")),
-            ("interrupted", True),
-            ("transient", True),
-            ("swap", True),
+            ("is_interrupted", True),
+            ("is_transient", True),
+            ("should_swap", True),
         ]:
             with self.subTest(flag=flag):
                 prior = getattr(self.tracer, flag)
-                setattr(self.tracer, flag, value)
+                setattr(self.tracer, flag, option_argument)
                 self.assertFalse(self._request("refresh").cached)
                 setattr(self.tracer, flag, prior)
                 retained = self._request()
@@ -309,11 +320,11 @@ class ReuseTest(unittest.TestCase):
                 if damage == "truncated":
                     path.write_bytes(raw[:20])
                 else:
-                    data = json.loads(raw.split(b"\n", 1)[1])
-                    doc = json.loads(data["trace"])
+                    entry_record = json.loads(raw.split(b"\n", 1)[1])
+                    doc = json.loads(entry_record["trace"])
                     doc["version"]["major"] = 99
-                    data["trace"] = json.dumps(doc)
-                    payload = json.dumps(data).encode()
+                    entry_record["trace"] = json.dumps(doc)
+                    payload = json.dumps(entry_record).encode()
                     digest = hashlib.sha256(path.name.encode() + payload)
                     path.write_bytes(
                         digest.hexdigest().encode() + b"\n" + payload

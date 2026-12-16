@@ -22,9 +22,9 @@ class PolicyChecks(unittest.TestCase):
 
     def setUp(self) -> None:
         """Creates a fresh directory and schedules cleanup after the test."""
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.work = pathlib.Path(temp.name)
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.work = pathlib.Path(temp_dir.name)
 
     def run_check(
         self, mode: str, text: str
@@ -122,8 +122,8 @@ class PolicyChecks(unittest.TestCase):
         command = [sys.executable, str(POLICY), "comments", str(source)]
         source.write_text('sample = "text # Generated with Claude"\n')
         subprocess.run(command, check=True)
-        with source.open("a") as file:
-            file.write("answer = 42  # Generated with Claude\n")
+        with source.open("a") as source_stream:
+            source_stream.write("answer = 42  # Generated with Claude\n")
         result = subprocess.run(
             command, check=False, capture_output=True, text=True
         )

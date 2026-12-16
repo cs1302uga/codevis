@@ -31,8 +31,8 @@ class PreviewTest(unittest.TestCase):
         self.enterContext(contextlib.chdir(folder))
         # Windows can report an 8.3 alias for the temporary directory.
         self.root = pathlib.Path(folder).resolve(strict=True)
-        self.file = self.root / "Main.java"
-        self.file.write_text(_MAIN, encoding="utf-8")
+        self.source_path = self.root / "Main.java"
+        self.source_path.write_text(_MAIN, encoding="utf-8")
         jar = self.root / "preview.jar"
         jar.write_bytes(b"synthetic")
         self.enterContext(
@@ -148,7 +148,9 @@ class PreviewTest(unittest.TestCase):
 
     def test_batch_preflight(self) -> None:
         """Rejects a missing final source before cache access or any JVM."""
-        jobs = [codevis.Job.from_file(p) for p in (self.file, "Missing.java")]
+        jobs = [
+            codevis.Job.from_file(p) for p in (self.source_path, "Missing.java")
+        ]
         cache = self.root / "batch"
         for mode in ("off", "reuse", "refresh"):
             with (
@@ -179,14 +181,14 @@ class PreviewTest(unittest.TestCase):
         self.assertEqual(status, 2)
         self.launch.assert_not_called()
         closed = (*args, "--no-source-discovery")
-        status, data, err = self._cli(*closed)
+        status, stdout_bytes, err = self._cli(*closed)
         self.assertEqual(status, 0)
         self.assertIn("fresh request", err)
-        self.assertEqual(native.loads(data).output("stdout"), "A")
-        status, data, err = self._cli(*closed, "--format", "modern")
+        self.assertEqual(native.loads(stdout_bytes).output("stdout"), "A")
+        status, stdout_bytes, err = self._cli(*closed, "--format", "modern")
         self.assertEqual(status, 0)
         self.assertIn("cache hit", err)
-        self.assertEqual(json.loads(data), self.response["trace"])
+        self.assertEqual(json.loads(stdout_bytes), self.response["trace"])
         visual = codevis.visualize_file(
             "Main.java", cache="reuse", cache_dir=cache
         )
@@ -203,7 +205,7 @@ class PreviewTest(unittest.TestCase):
             self.assertEqual(session.breakpoints(job).failure, "jvm_limit")
         self.launch.assert_called_once()
         for path in (
-            self.file,
+            self.source_path,
             home / "lib/modules",
             self.root / "preview.jar",
         ):
@@ -246,7 +248,7 @@ class PreviewTest(unittest.TestCase):
             )
         )
         args = ["guest"]
-        files = [self.file]
+        files = [self.source_path]
         job = codevis.Job.from_files(files, args=args)
         args.clear()
         files.clear()
@@ -257,7 +259,7 @@ class PreviewTest(unittest.TestCase):
             codevis.trace(job, tracer=tracer).failure, "compile_error"
         )
         tracer.assert_called_once_with(job)
-        self.assertEqual(job.files, (self.file,))
+        self.assertEqual(job.files, (self.source_path,))
         self.assertEqual(job.args, ("guest",))
         with self.assertRaises(TypeError):
             codevis.trace(job, stdin="")
@@ -275,7 +277,7 @@ class PreviewTest(unittest.TestCase):
         )
         args = ["--max-jobs-per-worker"]
         py = codevis.trace_file(
-            self.file, stdin="42\n", args=args, options=options
+            self.source_path, stdin="42\n", args=args, options=options
         )
         self.assertFalse(py.cached)
         self.assertIsNotNone(py.trace)
@@ -286,13 +288,13 @@ class PreviewTest(unittest.TestCase):
         self.assertIn(f"--source-path={self.root}", command)
         self.assertEqual(command[-2:], ["--", *args])
         self.assertEqual(self.guest_input, b"42\n")
-        status, data, err = self._cli(
+        status, stdout_bytes, err = self._cli(
             "Main.java", "--stdin", "-", "--max-snapshots", "12", "--", *args
         )
         self.assertEqual(status, 0)
         self.assertIn(py.diagnostics[0], err)
-        self.assertNotIn(b"compiler note", data)
-        self.assertEqual(data, native.dumps(py.trace))
+        self.assertNotIn(b"compiler note", stdout_bytes)
+        self.assertEqual(stdout_bytes, native.dumps(py.trace))
         self.assertEqual(self.guest_input, b"42\n")
         self.assertEqual(self.launch.call_args.args[0][:-3], command[:-3])
         self.assertEqual(self.launch.call_count, 2)
@@ -329,30 +331,32 @@ class PreviewTest(unittest.TestCase):
     def test_exit_codes(self) -> None:
         """Reports guest exits independently of the preview process status."""
         self.response["counters"]["guestExitCode"] = 0
-        status, data, _ = self._cli("Main.java", "-o", "-")
+        status, stdout_bytes, _ = self._cli("Main.java", "-o", "-")
         self.assertEqual(status, 0)
         self.assertEqual(
-            core.loads(data).guest_outcome,
+            core.loads(stdout_bytes).guest_outcome,
             core.GuestOutcome("success", exit_code=0),
         )
         args = ["Main.java", "-o", "-", "--format", "modern"]
-        status, data, err = self._cli(*args)
-        self.assertEqual((status, data), (3, b""))
+        status, stdout_bytes, err = self._cli(*args)
+        self.assertEqual((status, stdout_bytes), (3, b""))
         self.assertIn("guest exit code", err)
         self.assertEqual(self._cli(*args, "--allow-lossy")[0], 0)
         self.response.update(
             status="failed", complete=False, stopReason="guest_exit"
         )
         self.response["counters"]["guestExitCode"] = 7
-        status, data, _ = self._cli("Main.java", "-o", "-")
+        status, stdout_bytes, _ = self._cli("Main.java", "-o", "-")
         self.assertEqual(status, 1)
-        failed = core.loads(data)
+        failed = core.loads(stdout_bytes)
         self.assertEqual(failed.guest_outcome.kind, "nonzero_exit")
         self.assertEqual(failed.guest_outcome.exit_code, 7)
         self.assertIsNone(failed.stop_reason)
         self.response["counters"].clear()
-        _, data, _ = self._cli("Main.java", "-o", "-")
-        self.assertEqual(core.loads(data).guest_outcome, core.GuestOutcome())
+        _, stdout_bytes, _ = self._cli("Main.java", "-o", "-")
+        self.assertEqual(
+            core.loads(stdout_bytes).guest_outcome, core.GuestOutcome()
+        )
 
     def test_stops(self) -> None:
         """Keeps later output separate and never guesses a guest result."""
@@ -371,10 +375,10 @@ class PreviewTest(unittest.TestCase):
                     diagnostics=["ExampleError"],
                 )
                 self.response["counters"]["guestExitCode"] = 1
-                status, data, err = self._cli("Main.java", "-o", "-")
+                status, stdout_bytes, err = self._cli("Main.java", "-o", "-")
                 self.assertEqual(status, 1)
                 self.assertIn(reason, err)
-                trace = core.loads(data)
+                trace = core.loads(stdout_bytes)
                 self.assertEqual(trace.stop_reason, stop)
                 self.assertEqual(
                     trace.guest_outcome.exit_code, 1 if stop is None else None
@@ -408,15 +412,15 @@ class PreviewTest(unittest.TestCase):
             status="stopped", complete=False, stopReason="timeout"
         )
         argv.extend(["--force", "--format", "modern"])
-        status, data, err = self._cli(*argv)
-        self.assertEqual((status, data), (3, b""))
+        status, stdout_bytes, err = self._cli(*argv)
+        self.assertEqual((status, stdout_bytes), (3, b""))
         self.assertIn("deadline", err)
         self.assertEqual(target.read_bytes(), b"original")
         (recovery,) = self.root.glob("*.trace.json")
         self.assertEqual(core.load(recovery).stop_reason, "deadline")
         self.assertEqual(self.launch.call_count, 1)
-        status, data, err = self._cli(*argv, "--allow-lossy")
-        self.assertEqual((status, data), (1, b""))
+        status, stdout_bytes, err = self._cli(*argv, "--allow-lossy")
+        self.assertEqual((status, stdout_bytes), (1, b""))
         self.assertIn("deadline", err)
         self.assertEqual(
             json.loads(target.read_bytes()), self.response["trace"]
@@ -432,8 +436,10 @@ class PreviewTest(unittest.TestCase):
             diagnostics=["bad source"],
         )
         with mock.patch.object(tempfile, "tempdir", str(self.root)):
-            status, data, err = self._cli("Main.java", "-o", "result.json")
-        self.assertEqual((status, data), (1, b""))
+            status, stdout_bytes, err = self._cli(
+                "Main.java", "-o", "result.json"
+            )
+        self.assertEqual((status, stdout_bytes), (1, b""))
         self.assertIn("bad source", err)
         self.assertFalse(pathlib.Path("result.json").exists())
         self.assertFalse(list(self.root.glob("*.trace.json")))
@@ -487,10 +493,10 @@ class PreviewTest(unittest.TestCase):
                 self._cli(command="list"),
                 (0, b"Tracers: java\nRenderers: memory-map\n", ""),
             )
-            status, data, err = self._cli(
+            status, stdout_bytes, err = self._cli(
                 "--json", "-o", "choices.json", command="list"
             )
-            self.assertEqual((status, data, err), (0, b"", ""))
+            self.assertEqual((status, stdout_bytes, err), (0, b"", ""))
             self.assertEqual(
                 json.loads(pathlib.Path("choices.json").read_bytes()),
                 {"tracers": ["java"], "renderers": ["memory-map"]},
@@ -533,7 +539,7 @@ class PreviewTest(unittest.TestCase):
             ],
             message=b"compiler note\n",
         )
-        files = [self.file, helper]
+        files = [self.source_path, helper]
         job = codevis.Job.from_files(
             files,
             stdin="secret",
@@ -557,22 +563,24 @@ class PreviewTest(unittest.TestCase):
         )
         self.assertNotIn(b"secret", first.kwargs["source_bytes"])
         self.assertIn(b"// --- Helper.java ---", first.kwargs["source_bytes"])
-        status, data, err = self._cli(
+        status, stdout_bytes, err = self._cli(
             "Main.java", "Helper.java", "--json", command="breakpoints"
         )
         self.assertEqual((status, err), (0, "compiler note\n"))
         self.assertEqual(
-            json.loads(data),
+            json.loads(stdout_bytes),
             [
                 {"file": "Main.java", "line": 3},
                 {"file": "Helper.java", "line": 2},
             ],
         )
         self.assertEqual(self.launch.call_args, first)
-        status, data, _ = self._cli(
+        status, stdout_bytes, _ = self._cli(
             "Main.java", "Helper.java", command="breakpoints"
         )
-        self.assertEqual((status, data), (0, b"Main.java:3\nHelper.java:2\n"))
+        self.assertEqual(
+            (status, stdout_bytes), (0, b"Main.java:3\nHelper.java:2\n")
+        )
         self.assertEqual(self.launch.call_count, 3)
 
     def test_discovery_source(self) -> None:
@@ -604,7 +612,7 @@ class PreviewTest(unittest.TestCase):
         self.assertIn(
             f"--source-path={self.root}", self.launch.call_args.args[0]
         )
-        job = codevis.Job.from_file(self.file)
+        job = codevis.Job.from_file(self.source_path)
         with self.assertRaises(TypeError):
             codevis.breakpoints(job, args=[])
         provider = mock.Mock()
@@ -618,7 +626,7 @@ class PreviewTest(unittest.TestCase):
         self._listing([], status=1, message=b"invalid source")
         target = self.root / "locations.json"
         target.write_bytes(b"prior")
-        status, data, err = self._cli(
+        status, stdout_bytes, err = self._cli(
             "Main.java",
             "--json",
             "-o",
@@ -626,7 +634,7 @@ class PreviewTest(unittest.TestCase):
             "--force",
             command="breakpoints",
         )
-        self.assertEqual((status, data), (1, b""))
+        self.assertEqual((status, stdout_bytes), (1, b""))
         self.assertIn("invalid source", err)
         self.assertEqual(target.read_bytes(), b"prior")
         self.assertFalse(list(self.root.glob("*.trace.json")))
@@ -668,7 +676,9 @@ class PreviewTest(unittest.TestCase):
         )
         helper = self.root / "Helper.java"
         helper.write_text("class Helper {}", encoding="utf-8")
-        job = codevis.Job.from_files([self.file, helper], options=options)
+        job = codevis.Job.from_files(
+            [self.source_path, helper], options=options
+        )
         self.assertEqual(codevis.breakpoints(job).failure, "source_limit")
         self.launch.assert_not_called()
         self.launch.side_effect = subprocess.TimeoutExpired("java", 2)
@@ -683,7 +693,9 @@ class PreviewTest(unittest.TestCase):
 
     def test_visualize_once(self) -> None:
         """Keeps both original results and redraws without a JDK or tracer."""
-        result = codevis.visualize_file(self.file, args=["hello"], stdin="42")
+        result = codevis.visualize_file(
+            self.source_path, args=["hello"], stdin="42"
+        )
         self.assertEqual(self.guest_input, b"42")
         assert result.trace_result and result.trace
         assert result.render_result and result.image
@@ -694,8 +706,8 @@ class PreviewTest(unittest.TestCase):
         self.assertIsNone(result.reason)
         self.assertIn("<svg", result.image.svg)
         saved = self.root / "a saved trace.json"
-        data = native.dumps(result.trace)
-        saved.write_bytes(data)
+        native_bytes = native.dumps(result.trace)
+        saved.write_bytes(native_bytes)
         with (
             mock.patch.dict(os.environ, CODEVIS_PREVIEW_JAR=""),
             mock.patch("shutil.which", side_effect=AssertionError),
@@ -704,7 +716,9 @@ class PreviewTest(unittest.TestCase):
             dark = codevis.render(result.trace, theme="dark", width=640)
             assert dark.image
             self.assertNotEqual(dark.image.svg, result.image.svg)
-            status, svg, _ = self._cli("-", command="render", input_bytes=data)
+            status, svg, _ = self._cli(
+                "-", command="render", input_bytes=native_bytes
+            )
             self.assertEqual((status, svg), (0, result.image.svg.encode()))
             status, png, _ = self._cli(
                 str(saved),
@@ -724,7 +738,7 @@ class PreviewTest(unittest.TestCase):
                 3,
             )
             self.assertEqual(self._cli("-", command="render")[0], 2)
-        self.assertEqual(saved.read_bytes(), data)
+        self.assertEqual(saved.read_bytes(), native_bytes)
         self.launch.assert_called_once()
 
     def test_supplied_renderer(self) -> None:
@@ -780,14 +794,16 @@ class PreviewTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             codevis.visualize(_MAIN, width=0)
         with self.assertRaises(TypeError):
-            codevis.visualize(codevis.Job.from_file(self.file), args=["a"])
+            codevis.visualize(
+                codevis.Job.from_file(self.source_path), args=["a"]
+            )
         self.assertEqual(target.read_bytes(), b"prior")
         self.launch.assert_not_called()
 
     def test_visualization_cli(self) -> None:
         """Uses standard execution settings and delivers only the image."""
         target = self.root / "one.PNG"
-        status, data, err = self._cli(
+        status, stdout_bytes, err = self._cli(
             "Main.java",
             "-o",
             str(target),
@@ -797,7 +813,7 @@ class PreviewTest(unittest.TestCase):
             "hello",
             command="visualize",
         )
-        self.assertEqual((status, data), (0, b""))
+        self.assertEqual((status, stdout_bytes), (0, b""))
         self.assertIn("compiler note", err)
         self.assertTrue(target.read_bytes().startswith(b"\x89PNG"))
         self.assertEqual(self.guest_input, b"42\n")
@@ -821,8 +837,8 @@ class PreviewTest(unittest.TestCase):
         assert failed.trace_result
         self.assertEqual(failed.trace_result.failure, "compile_error")
         self.assertIsNone(failed.render_result)
-        status, data, _ = self._cli("Main.java", command="visualize")
-        self.assertEqual((status, data), (1, b""))
+        status, stdout_bytes, _ = self._cli("Main.java", command="visualize")
+        self.assertEqual((status, stdout_bytes), (1, b""))
         self.assertFalse(list(self.root.glob("*.trace.json")))
 
     def test_visualization_retry(self) -> None:
@@ -840,10 +856,10 @@ class PreviewTest(unittest.TestCase):
         folder.mkdir()
         target = folder / "result.svg"
         target.write_bytes(b"prior")
-        status, data, err = self._cli(
+        status, stdout_bytes, err = self._cli(
             "Main.java", "--force", "-o", str(target), command="visualize"
         )
-        self.assertEqual((status, data), (3, b""))
+        self.assertEqual((status, stdout_bytes), (3, b""))
         self.assertEqual(target.read_bytes(), b"prior")
         (saved,) = folder.glob("*.trace.json")
         self.assertIn("--allow-incomplete", err)
@@ -860,7 +876,7 @@ class PreviewTest(unittest.TestCase):
             ("1", b"uncaught exception"),
             ("2", b"ArrayIndexOutOfBoundsException"),
         ]:
-            status, data, _ = self._cli(
+            status, stdout_bytes, _ = self._cli(
                 str(saved),
                 "--allow-incomplete",
                 "--step",
@@ -868,15 +884,17 @@ class PreviewTest(unittest.TestCase):
                 command="render",
             )
             self.assertEqual(status, 0)
-            self.assertIn(b"Incomplete run / " + reason + b"</text>", data)
+            self.assertIn(
+                b"Incomplete run / " + reason + b"</text>", stdout_bytes
+            )
         self.assertEqual(saved.read_bytes(), original)
         self.launch.assert_called_once()
         self.response["complete"] = False
-        status, data, _ = self._cli(
+        status, stdout_bytes, _ = self._cli(
             "Main.java", "--allow-incomplete", command="visualize"
         )
         self.assertEqual(status, 1)
-        self.assertIn(b"Incomplete run", data)
+        self.assertIn(b"Incomplete run", stdout_bytes)
 
     def test_visualization_delivery(self) -> None:
         """Preserves both files and falls back after an adjacent save fails."""
@@ -912,10 +930,10 @@ class PreviewTest(unittest.TestCase):
             mock.patch.object(tempfile, "NamedTemporaryFile", temporary),
             mock.patch("os.replace", side_effect=OSError("late failure")),
         ):
-            status, data, err = self._cli(
+            status, stdout_bytes, err = self._cli(
                 "Main.java", "-o", str(target), "--force", command="visualize"
             )
-        self.assertEqual((status, data), (3, b""))
+        self.assertEqual((status, stdout_bytes), (3, b""))
         self.assertIn("Image output failed: late failure", err)
         self.assertIn("Recovery failed: adjacent save denied", err)
         self.assertEqual(set(folder.iterdir()), {target, previous})
@@ -963,10 +981,10 @@ class PreviewTest(unittest.TestCase):
             mock.patch.object(recovery, "write", side_effect=KeyboardInterrupt),
             mock.patch.object(pathlib.Path, "unlink", remove),
         ):
-            status, data, err = self._cli(
+            status, stdout_bytes, err = self._cli(
                 "Main.java", "-o", str(target), "--force", command="visualize"
             )
-        self.assertEqual((status, data), (130, b""))
+        self.assertEqual((status, stdout_bytes), (130, b""))
         self.assertNotIn("Recovered", err)
         self.assertEqual(set(self.root.iterdir()), before)
         self.assertEqual(target.read_bytes(), b"original")
@@ -979,10 +997,10 @@ class PreviewTest(unittest.TestCase):
             status="stopped", complete=False, stopReason="timeout"
         )
         self.response["trace"]["steps"] = []
-        status, data, err = self._cli(
+        status, stdout_bytes, err = self._cli(
             "Main.java", "-o", "frame.svg", command="visualize"
         )
-        self.assertEqual((status, data), (3, b""))
+        self.assertEqual((status, stdout_bytes), (3, b""))
         (saved,) = self.root.glob("*.trace.json")
         # A relative destination can produce a Windows short path on stderr.
         reported = err.partition("Recovered native trace at ")[2].partition(
@@ -998,17 +1016,17 @@ class PreviewTest(unittest.TestCase):
 
     def test_missing_step(self) -> None:
         """Keeps a short capture and never retries an invalid step number."""
-        status, data, err = self._cli(
+        status, stdout_bytes, err = self._cli(
             "Main.java", "--step", "12", "-o", "frame.svg", command="visualize"
         )
-        self.assertEqual((status, data), (3, b""))
+        self.assertEqual((status, stdout_bytes), (3, b""))
         self.assertIn("Retry: codevis render", err)
         self.assertNotIn("--step 12", err)
         (saved,) = self.root.glob("*.trace.json")
-        status, data, _ = self._cli(
+        status, stdout_bytes, _ = self._cli(
             str(saved), "--step", "12", command="render"
         )
-        self.assertEqual((status, data), (2, b""))
+        self.assertEqual((status, stdout_bytes), (2, b""))
         self.assertEqual(list(self.root.glob("*.trace.json")), [saved])
         self.launch.assert_called_once()
 
@@ -1022,10 +1040,10 @@ class PreviewTest(unittest.TestCase):
                 with mock.patch(
                     "codevis_renderer_memory_map.render", side_effect=error
                 ):
-                    status, data, err = self._cli(
+                    status, stdout_bytes, err = self._cli(
                         "Main.java", "-o", str(target), command="visualize"
                     )
-                self.assertEqual((status, data), (expected, b""))
+                self.assertEqual((status, stdout_bytes), (expected, b""))
                 self.assertFalse(target.exists())
                 self.assertIn("Retry: codevis render", err)
                 (saved,) = folder.glob("*.trace.json")
@@ -1083,16 +1101,16 @@ class PreviewTest(unittest.TestCase):
         sink = io.BytesIO()
         write = sink.write
 
-        def short_write(data: bytes) -> int:
+        def short_write(output_bytes: bytes) -> int:
             """Accepts at most 31 bytes per call.
 
             Args:
-                data: Remaining trace bytes.
+                output_bytes: Remaining trace bytes.
 
             Returns:
                 Number of bytes accepted.
             """
-            return write(data[:31])
+            return write(output_bytes[:31])
 
         with (
             io.TextIOWrapper(sink) as stream,
@@ -1153,10 +1171,10 @@ class PreviewTest(unittest.TestCase):
                 OSError("no temporary space"),
             ],
         ):
-            status, data, error = self._cli(
+            status, stdout_bytes, error = self._cli(
                 "Main.java", "-o", str(target), "--force"
             )
-        self.assertEqual((status, data), (3, b""))
+        self.assertEqual((status, stdout_bytes), (3, b""))
         self.assertIn("Trace delivery failed: cannot stage", error)
         self.assertIn("Recovery failed: no adjacent space", error)
         self.assertIn("Recovery failed: no temporary space", error)

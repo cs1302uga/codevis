@@ -21,13 +21,15 @@ type Refs = dict[bytes, tuple[bytes, bytes | None]]
 type Mapping = dict[bytes, bytes]
 
 
-def _git(repo: pathlib.Path, *args: str | bytes, data: bytes = b"") -> bytes:
+def _git(
+    repo: pathlib.Path, *args: str | bytes, stdin_bytes: bytes = b""
+) -> bytes:
     """Reads Git output without replacements or on-demand fetches.
 
     Args:
         repo: Repository root.
         *args: Git subcommand and arguments.
-        data: Standard input.
+        stdin_bytes: Standard input.
 
     Returns:
         Unmodified standard output.
@@ -40,7 +42,7 @@ def _git(repo: pathlib.Path, *args: str | bytes, data: bytes = b"") -> bytes:
         ["git", "--no-replace-objects", *args],
         check=False,
         cwd=repo,
-        input=data,
+        input=stdin_bytes,
         capture_output=True,
         env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         | {
@@ -55,12 +57,12 @@ def _git(repo: pathlib.Path, *args: str | bytes, data: bytes = b"") -> bytes:
     return result.stdout
 
 
-def _unsigned(message: bytes, original: bool) -> bytes:
+def _unsigned(message: bytes, is_original: bool) -> bytes:
     """Removes one complete signature at the end of original evidence.
 
     Args:
         message: Tag message or unfolded commit signature.
-        original: Whether this is an original SHA-1 object.
+        is_original: Whether this is an original SHA-1 object.
 
     Returns:
         All bytes preceding the signature, or the unsigned input.
@@ -73,7 +75,7 @@ def _unsigned(message: bytes, original: bool) -> bytes:
         return message
     signature = message[start.start() :].splitlines()
     if (
-        not original
+        not is_original
         or len(signature) < 3
         or signature[0]
         not in (
@@ -104,8 +106,8 @@ def inventory(
         OSError: Git cannot be started.
         ValueError: Git failed or the repository has unsupported objects.
     """
-    original = not namespace
-    expected = b"sha1" if original else b"sha256"
+    is_original = not namespace
+    expected = b"sha1" if is_original else b"sha256"
     if _git(repo, "rev-parse", "--show-object-format").strip() != expected:
         raise ValueError(f"{repo}: expected {expected.decode()} object format")
     if _git(repo, "rev-parse", "--is-shallow-repository").strip() != b"false":
@@ -119,7 +121,7 @@ def inventory(
     for line in lines.splitlines():
         ref, kind, oid, symbolic = line.split(b" ", 3)
         group, _, name = ref.removeprefix(b"refs/").partition(b"/")
-        if not original and (
+        if not is_original and (
             group not in (b"heads", b"tags") or not name.startswith(namespace)
         ):
             continue
@@ -137,14 +139,16 @@ def inventory(
             ):
                 raise ValueError(f"unsupported annotated tag {ref!r}")
             oid = target.removeprefix(b"object ")
-            annotation = tagger + _unsigned(message, original)
+            annotation = tagger + _unsigned(message, is_original)
         elif kind != b"commit":
             raise ValueError(f"unsupported {kind!r} target for {ref!r}")
         refs[group + b"/" + name.removeprefix(namespace)] = oid, annotation
-    if original and not refs:
+    if is_original and not refs:
         raise ValueError("empty source inventory")
     tips = b"\n".join(oid for oid, _ in refs.values())
-    return refs, set(_git(repo, "rev-list", "--stdin", data=tips).splitlines())
+    return refs, set(
+        _git(repo, "rev-list", "--stdin", stdin_bytes=tips).splitlines()
+    )
 
 
 def _pairs(path: pathlib.Path, width: int | None = None) -> Mapping:
@@ -225,7 +229,7 @@ def pair_marks(
             dest,
             "cat-file",
             "--batch-check=%(objecttype)",
-            data=b"\n".join(new[mark] for mark in extra),
+            stdin_bytes=b"\n".join(new[mark] for mark in extra),
         ).splitlines()
         for mark, kind in zip(extra, kinds, strict=True):
             if kind != b"blob":
@@ -234,14 +238,14 @@ def pair_marks(
 
 
 def _commit(
-    repo: pathlib.Path, oid: bytes, original: bool
+    repo: pathlib.Path, oid: bytes, is_original: bool
 ) -> tuple[bytes, list[bytes], Mapping]:
     """Splits a raw commit without decoding or normalizing its message.
 
     Args:
         repo: Repository containing the commit.
         oid: Full commit ID.
-        original: Whether a signature may be removed.
+        is_original: Whether a signature may be removed.
 
     Returns:
         Tree ID, ordered parents and byte-exact metadata fields.
@@ -256,17 +260,19 @@ def _commit(
     parents = []
     tree = b""
     for line in re.split(rb"\n(?! )", headers):
-        key, value = line.split(b" ", 1)
+        key, header_bytes = line.split(b" ", 1)
         if key == b"tree" and not tree:
-            tree = value
+            tree = header_bytes
         elif key == b"parent":
-            parents.append(value)
+            parents.append(header_bytes)
         elif key in (b"author", b"committer") and key + b" date" not in fields:
-            identity, timestamp, zone = value.rsplit(b" ", 2)
+            identity, timestamp, zone = header_bytes.rsplit(b" ", 2)
             fields[key + b" identity"] = identity
             fields[key + b" date"] = timestamp + b" " + zone
-        elif key == b"gpgsig" and original:
-            if not value or _unsigned(value.replace(b"\n ", b"\n"), original):
+        elif key == b"gpgsig" and is_original:
+            if not header_bytes or _unsigned(
+                header_bytes.replace(b"\n ", b"\n"), is_original
+            ):
                 raise ValueError(f"{oid!r}: unsupported signature")
         else:
             raise ValueError(f"{oid!r}: unsupported commit header {key!r}")
@@ -291,8 +297,8 @@ def _tree(repo: pathlib.Path, tree: bytes) -> dict[bytes, tuple[bytes, bytes]]:
     """
     entries = {}
     for entry in _git(repo, "ls-tree", "-rzt", tree).split(b"\0")[:-1]:
-        info, path = entry.split(b"\t", 1)
-        mode, kind, oid = info.split()
+        metadata, path = entry.split(b"\t", 1)
+        mode, kind, oid = metadata.split()
         if kind not in (b"blob", b"tree"):
             raise ValueError(f"unsupported gitlink at {path!r}")
         entries[path] = mode, oid
@@ -357,13 +363,15 @@ def verify(
         other_tree, links, metadata = _commit(dest, target, False)
         if [mapping.get(parent) for parent in parents] != links:
             raise ValueError(f"{oid!r}: ordered parents changed")
-        for key, value in fields.items():
-            if metadata[key] != value:
+        for key, expected_bytes in fields.items():
+            if metadata[key] != expected_bytes:
                 if key == b"message bytes":
                     ids = re.compile(
                         rb"(?i)(?<![a-f0-9])[a-f0-9]{40}(?![a-f0-9])"
                     )
-                    if ids.findall(value) != ids.findall(metadata[key]):
+                    if ids.findall(expected_bytes) != ids.findall(
+                        metadata[key]
+                    ):
                         raise ValueError(
                             f"{oid!r}: quoted ID changed in message bytes"
                         )
