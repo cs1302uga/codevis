@@ -183,6 +183,32 @@ class Live(unittest.TestCase):
         )
         self.assertEqual(result.guest_exit_code, 0)
 
+    def test_caught(self) -> None:
+        """A caught throw ends a call even when its caller has no line hit."""
+        source = """public class Twice {
+    static void fail() {
+        throw new RuntimeException();
+    }
+    public static void main(String[] args) {
+        try { fail(); } catch (RuntimeException e) {}
+        try { fail(); } catch (RuntimeException e) {}
+    }
+}
+"""
+        result = java.trace(
+            source,
+            options=TraceOptions(breakpoints=(3,), accumulate_breakpoints=True),
+        )
+        self.assertEqual(result.status, "completed", result.diagnostics)
+        assert result.capture
+        first, second = result.capture.steps
+        caller, one = first.threads[0][1]
+        again, two = second.threads[0][1]
+        self.assertEqual(caller[0], again[0])
+        self.assertNotEqual(one[0], two[0])
+        self.assertEqual(first.cause, ("line_step",))
+        self.assertEqual(second.cause, first.cause)
+
     def test_nested(self) -> None:
         """Retains the inner return separately from the outer throw."""
         result = java.trace(
