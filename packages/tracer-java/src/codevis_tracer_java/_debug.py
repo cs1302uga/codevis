@@ -5,10 +5,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from ._frames import Frames, check, text, typename
-from ._model import UNKNOWN, Step
-from ._source import Program
-from ._wire import Connection, Event, integer, string
+from codevis_tracer_java import _frames, _model, _source, _wire
 
 _STATES = {
     0: "TERMINATED",
@@ -34,7 +31,7 @@ class Recording:
 
     def __init__(
         self,
-        program: Program,
+        program: _source.Program,
         options: dict[str, Any],
         visible: Callable[[], tuple[int, int]],
     ) -> None:
@@ -57,9 +54,9 @@ class Recording:
         self._loader: int | None = None
         self._threads: dict[int, None] = {}
         self._latest: dict[tuple[str, int | None], tuple[int, int]] = {}
-        self._vm: Connection
-        self._frames: Frames
-        self.steps: dict[int, Step] = {}
+        self._vm: _wire.Connection
+        self._frames: _frames.Frames
+        self.steps: dict[int, _model.Step] = {}
         self.captured = 0
         self.retained = 0
         self.exception: str | None = None
@@ -71,7 +68,7 @@ class Recording:
         if self._opts["timeout_ms"] is None and self.exit_due_seconds is None:
             self.exit_due_seconds = time.monotonic() + 30
 
-    def _prepare(self, event: Event) -> None:
+    def _prepare(self, event: _wire.Event) -> None:
         """Installs the first matching instruction for each selected line.
 
         Args:
@@ -79,14 +76,14 @@ class Recording:
         """
         vm = self._vm
         cls = event.type_id
-        source = self._program.classes[typename(str(event.data))]
-        loader = vm.command(2, 2, integer(cls, vm.ref)).num(vm.obj)
+        source = self._program.classes[_frames.typename(str(event.data))]
+        loader = vm.command(2, 2, _wire.integer(cls, vm.ref)).num(vm.obj)
         if self._loader is None:
             self._loader = loader
         if loader != self._loader or cls in self._frames.classes:
             return
         self._frames.prepare(cls, source)
-        ref = integer(cls, vm.ref)
+        ref = _wire.integer(cls, vm.ref)
         vm.watch(40, b"\x04" + ref)
         if source is self._program.main:
             vm.watch(41, b"\x04" + ref)
@@ -94,7 +91,7 @@ class Recording:
         ids = {}
         for _ in range(methods.num(4)):
             mid = methods.num(vm.method)
-            key = text(methods), text(methods)
+            key = _frames.text(methods), _frames.text(methods)
             methods.take(4)
             self._frames.methods[cls, mid] = key
             ids[key] = mid
@@ -123,8 +120,8 @@ class Recording:
                 loc = (
                     b"\x01"
                     + ref
-                    + integer(ids[key], vm.method)
-                    + integer(off, 8)
+                    + _wire.integer(ids[key], vm.method)
+                    + _wire.integer(off, 8)
                 )
                 vm.watch(2, b"\x07" + loc)
         # HotSpot can skip MethodExit for a trivial empty method. Bind its
@@ -140,8 +137,8 @@ class Recording:
                 2,
                 b"\x07\x01"
                 + ref
-                + integer(ids[entry], vm.method)
-                + integer(0, 8),
+                + _wire.integer(ids[entry], vm.method)
+                + _wire.integer(0, 8),
             )
 
     def _admit(self, tid: int) -> bool:
@@ -156,14 +153,14 @@ class Recording:
         if tid in self._threads:
             return True
         vm = self._vm
-        group = vm.command(11, 5, integer(tid, vm.obj)).num(vm.obj)
+        group = vm.command(11, 5, _wire.integer(tid, vm.obj)).num(vm.obj)
         while group:
             if group == self._group:
                 return True
-            group = vm.command(12, 2, integer(group, vm.obj)).num(vm.obj)
+            group = vm.command(12, 2, _wire.integer(group, vm.obj)).num(vm.obj)
         return False
 
-    def _snapshot(self, event: Event) -> None:
+    def _snapshot(self, event: _wire.Event) -> None:
         """Collects a complete stop and charges it before publication.
 
         Args:
@@ -173,11 +170,13 @@ class Recording:
         tid = event.thread
         if event.kind == 41 and self._selectors and not self._chrono:
             if tid == self._entry_thread and self._opts["timeout_ms"] is None:
-                count = vm.command(11, 7, integer(tid, vm.obj)).num(4)
+                count = vm.command(11, 7, _wire.integer(tid, vm.obj)).num(4)
                 if len(self._frames.stack(tid, count)) == 1:
                     self._wait()
             return
-        check(self._opts, "max_snapshots", self.captured + 1, "snapshot_limit")
+        _frames.check(
+            self._opts, "max_snapshots", self.captured + 1, "snapshot_limit"
+        )
         frames = self._frames
         frames.objects = {}
         frames.elements = 0
@@ -188,7 +187,7 @@ class Recording:
         total = 0
         live = 0
         for thread_id in self._threads if self._multi else (tid,):
-            arg = integer(thread_id, vm.obj)
+            arg = _wire.integer(thread_id, vm.obj)
             is_terminated = thread_id == tid and event.kind == 7
             if self._multi:
                 state = (
@@ -196,14 +195,17 @@ class Recording:
                     if is_terminated
                     else _STATES.get(vm.command(11, 4, arg).num(4), "UNKNOWN")
                 )
-                details[str(thread_id)] = (text(vm.command(11, 1, arg)), state)
+                details[str(thread_id)] = (
+                    _frames.text(vm.command(11, 1, arg)),
+                    state,
+                )
                 is_terminated = state == "TERMINATED"
                 live += int(not is_terminated)
-                check(self._opts, "max_threads", live, "thread_limit")
+                _frames.check(self._opts, "max_threads", live, "thread_limit")
             count = 0 if is_terminated else vm.command(11, 7, arg).num(4)
             total += count
             if self._multi:
-                check(self._opts, "max_frames", total, "frame_limit")
+                _frames.check(self._opts, "max_frames", total, "frame_limit")
             calls = frames.calls(thread_id, frames.stack(thread_id, count))
             if thread_id == tid:
                 trigger = calls
@@ -227,11 +229,11 @@ class Recording:
                     7: "thread_death",
                 }[event.kind],
             )
-        step = Step(
+        step = _model.Step(
             tuple(threads),
             frames.statics(),
             frames.objects,
-            UNKNOWN,
+            _model.UNKNOWN,
             self._visible(),
             cause,
             str(tid) if self._multi else None,
@@ -241,7 +243,9 @@ class Recording:
         raw = json.dumps(step, ensure_ascii=False, separators=(",", ":"))
         chars = len(raw.encode("utf-16-le", "surrogatepass")) // 2
         size = max(frames.minimum_bytes, 3 * chars)
-        check(self._opts, "max_snapshot_bytes", size, "snapshot_byte_limit")
+        _frames.check(
+            self._opts, "max_snapshot_bytes", size, "snapshot_byte_limit"
+        )
         key = None
         if not self._chrono and not (
             self._selectors and self._opts["accumulate_breakpoints"]
@@ -249,7 +253,7 @@ class Recording:
             key = trigger[-1][3], trigger[-1][4]
         old, credit = self._latest.get(key, (-1, 0)) if key else (-1, 0)
         new_size = self.retained + size - credit
-        check(
+        _frames.check(
             self._opts, "max_trace_bytes", self.retained + size, "trace_limit"
         )
         self.retained = new_size
@@ -259,7 +263,7 @@ class Recording:
             self._latest[key] = (self.captured, size)
         self.steps[self.captured] = step
 
-    def _event(self, event: Event) -> None:
+    def _event(self, event: _wire.Event) -> None:
         """Dispatches one event before the enclosing set is resumed.
 
         Args:
@@ -275,23 +279,23 @@ class Recording:
             self._entry_thread = tid
             self._threads[tid] = None
             if self._multi:
-                self._group = vm.command(11, 5, integer(tid, vm.obj)).num(
+                self._group = vm.command(11, 5, _wire.integer(tid, vm.obj)).num(
                     vm.obj
                 )
                 vm.watch(6)
                 vm.watch(7)
             for name in self._program.classes:
-                vm.watch(8, b"\x05" + string(name))
-            vm.watch(4, b"\x08" + integer(0, vm.ref) + b"\x00\x01")
+                vm.watch(8, b"\x05" + _wire.string(name))
+            vm.watch(4, b"\x08" + _wire.integer(0, vm.ref) + b"\x00\x01")
             if self._opts["timeout_ms"] is None:
-                vm.watch(40, b"\x05" + string("java.lang.Runtime"))
+                vm.watch(40, b"\x05" + _wire.string("java.lang.Runtime"))
         elif event.kind == 40 and event.type_id in self._frames.classes:
             self._frames.enter(tid, key)
         elif event.kind == 40:
-            methods = vm.command(2, 5, integer(event.type_id, vm.ref))
+            methods = vm.command(2, 5, _wire.integer(event.type_id, vm.ref))
             for _ in range(methods.num(4)):
                 mid = methods.num(vm.method)
-                name, sig = text(methods), text(methods)
+                name, sig = _frames.text(methods), _frames.text(methods)
                 methods.take(4)
                 if mid == event.method and (name, sig) == ("exit", "(I)V"):
                     self._wait()
@@ -315,7 +319,7 @@ class Recording:
                 self._snapshot(event)
         else:
             if event.kind == 4:
-                self.exception = typename(
+                self.exception = _frames.typename(
                     self._frames.reference_type(int(event.data))[1]
                 )
                 if tid == self._entry_thread:
@@ -325,14 +329,14 @@ class Recording:
             self._threads[tid] = None
             self._snapshot(event)
 
-    def run(self, vm: Connection) -> None:
+    def run(self, vm: _wire.Connection) -> None:
         """Services notifications through VM death.
 
         Args:
             vm: Handshaken debugger for one guest.
         """
         self._vm = vm
-        self._frames = Frames(vm, self._opts)
+        self._frames = _frames.Frames(vm, self._opts)
         while True:
             # A breakpoint can share a notification with method entry.
             for event in sorted(vm.events(), key=lambda e: e.kind != 40):

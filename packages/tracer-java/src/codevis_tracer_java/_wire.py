@@ -1,13 +1,12 @@
 """Synchronous JDWP transport for a single suspended guest."""
 
+import collections
 import socket
 import struct
-from collections import deque
 from collections.abc import Callable
 from typing import NamedTuple
 
-from ._model import StopError
-from ._source import Reader
+from codevis_tracer_java import _model, _source
 
 
 def integer(number: int, width: int = 4) -> bytes:
@@ -81,7 +80,7 @@ class Connection:
         """
         self._sock = sock
         self._poll = poll
-        self._events: deque[Reader] = deque()
+        self._events: collections.deque[_source.Reader] = collections.deque()
         self._seq = 0
         sock.settimeout(0.03)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -122,7 +121,9 @@ class Connection:
             buf.extend(chunk)
         return bytes(buf)
 
-    def _packet(self, max_reply_bytes: int | None = None) -> Reader | None:
+    def _packet(
+        self, max_reply_bytes: int | None = None
+    ) -> _source.Reader | None:
         """Queues a VM event or returns a matching reply.
 
         Args:
@@ -143,10 +144,10 @@ class Connection:
             and code == 0
             and length - 11 > max_reply_bytes
         ):
-            raise StopError("snapshot_byte_limit")
+            raise _model.StopError("snapshot_byte_limit")
         if not 11 <= length <= 64 * 1024 * 1024:
             raise ProtocolError("Invalid packet length")
-        packet = Reader(self._receive(length - 11))
+        packet = _source.Reader(self._receive(length - 11))
         if flags == 0 and code == 0x4064:
             self._events.append(packet)
             return None
@@ -163,7 +164,7 @@ class Connection:
         payload: bytes = b"",
         *,
         max_reply_bytes: int | None = None,
-    ) -> Reader:
+    ) -> _source.Reader:
         """Sends a command and reads its reply.
 
         Args:
@@ -199,7 +200,7 @@ class Connection:
             15, 1, bytes([kind, 2]) + integer(int(bool(modifier))) + modifier
         )
 
-    def location(self, reader: Reader) -> tuple[int, int, int]:
+    def location(self, reader: _source.Reader) -> tuple[int, int, int]:
         """Reads a JDWP location, dropping the reference type tag.
 
         Args:

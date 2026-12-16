@@ -1,15 +1,15 @@
 """Prepare submitted sources and read executable locations from javac output."""
 
+import dataclasses
+import io
 import os
+import pathlib
 import posixpath
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
-from io import BytesIO
-from pathlib import Path
 from typing import Any
 
-from ._model import Job, Location, StopError
+from codevis_tracer_java import _model
 
 _MARK = re.compile(
     r"(?:\A|(?<=[\r\n\x85\u2028\u2029]))//[ \t]*[-=]{3,}[ \t]*"
@@ -28,7 +28,7 @@ _DECL = re.compile(
 _MAIN = {"([Ljava/lang/String;)V", "()V"}
 
 
-@dataclass
+@dataclasses.dataclass
 class Submission:
     """Source bytes fixed for one submission.
 
@@ -40,7 +40,7 @@ class Submission:
         sources: Text indexed by package-relative debug path.
     """
 
-    job: Job
+    job: _model.Job
     options: dict[str, Any]
     code: str
     files: dict[str, str]
@@ -68,11 +68,13 @@ def _public(text: str) -> str:
         else:
             depth += 1 if declaration[0] == "{" else -1
     if len(names) != 1:
-        raise StopError("compile_error", "Expected one public top-level type")
+        raise _model.StopError(
+            "compile_error", "Expected one public top-level type"
+        )
     return names[0] + ".java"
 
 
-def prepare(job: Job, options: dict[str, Any]) -> Submission:
+def prepare(job: _model.Job, options: dict[str, Any]) -> Submission:
     """Reads inputs and normalizes source paths before creating a workspace.
 
     Args:
@@ -87,7 +89,7 @@ def prepare(job: Job, options: dict[str, Any]) -> Submission:
         StopError: A source limit or content error prevents compilation.
     """
     for key in ("source_roots", "class_path"):
-        options[key] = tuple(Path(p).resolve() for p in options[key])
+        options[key] = tuple(pathlib.Path(p).resolve() for p in options[key])
     cap = options["max_source_bytes"]
     items = []
     total_bytes = 0
@@ -96,7 +98,7 @@ def prepare(job: Job, options: dict[str, Any]) -> Submission:
         total_bytes = len(job.source.encode())
     else:
         for path in job.paths:
-            with Path(path).open("rb") as source_stream:
+            with pathlib.Path(path).open("rb") as source_stream:
                 source_bytes = (
                     source_stream.read()
                     if cap is None
@@ -104,10 +106,12 @@ def prepare(job: Job, options: dict[str, Any]) -> Submission:
                 )
             total_bytes += len(source_bytes)
             if cap and total_bytes > cap:
-                raise StopError("source_limit")
-            items.append((Path(path).name, source_bytes.decode("utf-8")))
+                raise _model.StopError("source_limit")
+            items.append(
+                (pathlib.Path(path).name, source_bytes.decode("utf-8"))
+            )
     if cap and total_bytes > cap:
-        raise StopError("source_limit")
+        raise _model.StopError("source_limit")
     code = items[0][1]
     if len(items) == 1:
         markers = list(_MARK.finditer(code))
@@ -126,7 +130,7 @@ def prepare(job: Job, options: dict[str, Any]) -> Submission:
     else:
         code = "".join(f"// --- {name} ---\n{body}" for name, body in items)
     if options["max_source_files"] and len(items) > options["max_source_files"]:
-        raise StopError("source_file_limit")
+        raise _model.StopError("source_file_limit")
     files = {}
     sources = {}
     for name, body in items:
@@ -149,7 +153,7 @@ def prepare(job: Job, options: dict[str, Any]) -> Submission:
             or path in files
             or debug in sources
         ):
-            raise StopError(
+            raise _model.StopError(
                 "compile_error", f"Invalid or duplicate source path {name}"
             )
         files[path] = body
@@ -157,7 +161,7 @@ def prepare(job: Job, options: dict[str, Any]) -> Submission:
     return Submission(job, options, code, files, sources)
 
 
-class Reader(BytesIO):
+class Reader(io.BytesIO):
     """Big-endian reader shared by class file and debugger messages."""
 
     def take(self, byte_count: int) -> bytes:
@@ -204,7 +208,7 @@ class Reader(BytesIO):
         return result
 
 
-@dataclass
+@dataclasses.dataclass
 class ClassFile:
     """Compiled class metadata in declaration order.
 
@@ -267,7 +271,7 @@ class ClassFile:
         return candidates.pop() if len(candidates) == 1 else None
 
 
-def read_class(path: Path, root: Path) -> ClassFile:
+def read_class(path: pathlib.Path, root: pathlib.Path) -> ClassFile:
     """Decodes SourceFile and Code.LineNumberTable without loading a class.
 
     Args:
@@ -342,7 +346,7 @@ def read_class(path: Path, root: Path) -> ClassFile:
     return ClassFile(name.replace("/", "."), source_path, methods, empty)
 
 
-@dataclass
+@dataclasses.dataclass
 class Program:
     """Class files for the entry and submitted code only.
 
@@ -356,7 +360,7 @@ class Program:
     main: ClassFile
     descriptor: str
 
-    def locations(self) -> tuple[Location, ...]:
+    def locations(self) -> tuple[_model.Location, ...]:
         """Lists the executable lines of each submitted class.
 
         Returns:
@@ -365,7 +369,7 @@ class Program:
         return tuple(
             sorted(
                 {
-                    Location(c.file, line)
+                    _model.Location(c.file, line)
                     for c in self.classes.values()
                     for rows in c.methods.values()
                     for line, _ in rows
@@ -375,7 +379,7 @@ class Program:
 
 
 def program(
-    sub: Submission, root: Path, checkpoint: Callable[[], None]
+    sub: Submission, root: pathlib.Path, checkpoint: Callable[[], None]
 ) -> Program:
     """Selects an entry point in the first eligible submitted file.
 
@@ -409,13 +413,15 @@ def program(
         if len(entries) == 1:
             return Program(classes, *entries[0])
         if entries:
-            raise StopError("compile_error", f"Ambiguous main in {source_path}")
-    raise StopError(
+            raise _model.StopError(
+                "compile_error", f"Ambiguous main in {source_path}"
+            )
+    raise _model.StopError(
         "compile_error", "No matching main method in submitted sources"
     )
 
 
-def classpath(sub: Submission, output: Path) -> str:
+def classpath(sub: Submission, output: pathlib.Path) -> str:
     """Builds a class lookup path independent of host CLASSPATH.
 
     Args:
