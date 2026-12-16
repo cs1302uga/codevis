@@ -186,6 +186,14 @@ type State = (
 )
 type Call = tuple[str, str, Fields, str | None, int | None]
 type Stack = tuple[str, tuple[Call, ...]]
+type Cause = (
+    tuple[
+        Literal[
+            "line_step", "exception", "thread_start", "thread_death", "unknown"
+        ]
+    ]
+    | tuple[Literal["method_exit"], str, bool]
+)
 type Cursor = (
     tuple[Literal["unknown"], None, None]
     | tuple[Literal["exact", "upper_bound"], int, str]
@@ -198,7 +206,11 @@ type Outcome = tuple[
 
 
 class Step(Protocol):
-    """One committed Java observation. Records stay stable during adaptation."""
+    """One committed Java observation, stable during adaptation.
+
+    Producers supply a Cause tuple in cause when they observe the stop.
+    Older producers can omit this attribute for an unknown cause.
+    """
 
     @property
     def threads(self) -> tuple[Stack, ...]:
@@ -467,6 +479,7 @@ def _steps(source: Capture) -> tuple[core.Snapshot, ...]:
                 stdout,
                 stderr,
                 declarations=declarations,
+                cause=getattr(step, "cause", ("unknown",)),
             )
         )
     return tuple(result)

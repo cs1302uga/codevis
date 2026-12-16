@@ -313,6 +313,7 @@ class Snapshot:
         stdout_chunks: Number of retained stdout chunks visible at this step.
         stderr_chunks: Number of retained stderr chunks visible at this step.
         declarations: Java types and modifiers recorded for statics.
+        cause: Observed Java stop, or ("unknown",) without evidence.
     """
 
     threads: tuple[Thread, ...]
@@ -323,6 +324,7 @@ class Snapshot:
     )
     stdout_chunks: int = 0
     stderr_chunks: int = 0
+    cause: java.Cause = dataclasses.field(default=("unknown",), kw_only=True)
     declarations: Declarations = dataclasses.field(
         default_factory=dict, kw_only=True
     )
@@ -331,9 +333,9 @@ class Snapshot:
         """Checks every reference edge once, including those in cycles.
 
         Raises:
-            ValueError: A name or count is invalid, IDs repeat or a target
-                is absent.
-            TypeError: A binding, input or object state has an invalid type.
+            ValueError: A name, count or cause is invalid, IDs repeat or a
+                target is absent.
+            TypeError: A binding, input, cause or state has an invalid type.
         """
         if not isinstance(self.input, capture.InputCursor):
             raise TypeError("Expected an input observation")
@@ -355,6 +357,25 @@ class Snapshot:
         frames = [f for t in self.threads for f in t.frames]
         if len({f.id for f in frames}) != len(frames):
             raise ValueError("Duplicate invocation ID")
+        cause = self.cause
+        if not isinstance(cause, tuple):
+            raise TypeError("Expected a snapshot cause tuple")
+        if len(cause) == 3:
+            if cause[0] != "method_exit" or type(cause[2]) is not bool:
+                raise ValueError("Expected a return ID and boolean entry flag")
+            _name(cause[1])
+            if not any(
+                t.frames and t.frames[-1].id == cause[1] for t in self.threads
+            ):
+                raise ValueError("Return must identify a current top frame")
+        elif len(cause) != 1 or cause[0] not in (
+            "unknown",
+            "line_step",
+            "exception",
+            "thread_start",
+            "thread_death",
+        ):
+            raise ValueError("Invalid Java snapshot cause")
         for name, state in objects.items():
             _name(name)
             if not isinstance(state, ObjectState):
@@ -504,9 +525,12 @@ class Trace:
         stdout = stderr = 0
         calls: dict[str, tuple[str, str | None, str]] = {}
         active: dict[str, set[str]] = {}
+        entry_returned = False
         for step in self.steps:
             if not isinstance(step, Snapshot):
                 raise TypeError("Expected a snapshot")
+            if self.language != "java" and step.cause != ("unknown",):
+                raise ValueError("Snapshot causes require a Java trace")
             if not stdout <= step.stdout_chunks <= len(self.stdout.chunks):
                 raise ValueError("Invalid stdout boundary")
             if not stderr <= step.stderr_chunks <= len(self.stderr.chunks):
@@ -524,6 +548,13 @@ class Trace:
                     calls[frame.id] = call
                     parent = frame.id
                 active[thread.id] = {f.id for f in thread.frames}
+            if step.cause[0] == "method_exit":
+                _, call_id, is_entry = step.cause
+                # The exiting frame is visible here, but never active again.
+                active[calls[call_id][0]].remove(call_id)
+                if is_entry and entry_returned:
+                    raise ValueError("Multiple entry invocation returns")
+                entry_returned = entry_returned or is_entry
 
     def snapshot(self, step: int) -> Snapshot:
         """Selects an observation directly by its displayed step number.

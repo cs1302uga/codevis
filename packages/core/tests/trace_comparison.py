@@ -107,6 +107,9 @@ def observations(trace: core.Trace) -> tuple:
                 for f in thread.frames
             )
             stacks.append((threads.setdefault(thread.id, len(threads)), frames))
+        cause = step.cause
+        if cause[0] == "method_exit":
+            cause = (cause[0], calls[cause[1]], cause[2])
         statics = bindings(step.statics)
         heap = {}
         # Exhaust all references before seeding another disconnected graph.
@@ -130,6 +133,7 @@ def observations(trace: core.Trace) -> tuple:
                     state.lambda_method,
                 )
         return (
+            cause,
             step.input,
             step.stdout_chunks,
             step.stderr_chunks,
