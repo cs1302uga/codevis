@@ -627,6 +627,45 @@ class Frames:
         self._expand(pending)
         return bindings
 
+    def standard_input(self) -> int:
+        """Reads System.in at VM startup without retaining it in the heap.
+
+        Returns:
+            The original stream ID, or zero if it cannot be identified.
+        """
+        vm = self._vm
+        classes = vm.command(1, 2, _wire.string("Ljava/lang/System;"))
+        if classes.num(4) != 1:
+            return 0
+        classes.take(1)
+        class_id = classes.num(vm.type_id_bytes)
+        for field_id, name, signature, _ in self._declared_fields(class_id):
+            if (name, signature) == ("in", "Ljava/io/InputStream;"):
+                reply = self._field_values(
+                    class_id, (field_id,), is_static=True
+                )
+                reply.take(1)
+                return reply.num(vm.object_id_bytes)
+        return 0
+
+    def receiver(self, thread_id: int) -> int:
+        """Reads the receiver of the returning method.
+
+        Args:
+            thread_id: Suspended thread at a method exit.
+
+        Returns:
+            The receiver ID, or zero without a current instance.
+        """
+        vm = self._vm
+        thread = _wire.integer(thread_id, vm.object_id_bytes)
+        frames = vm.command(11, 6, thread + _wire.integer(0) + _wire.integer(1))
+        if frames.num(4) != 1:
+            return 0
+        reply = vm.command(16, 3, thread + frames.take(vm.frame_id_bytes))
+        reply.take(1)
+        return reply.num(vm.object_id_bytes)
+
     def _platform_fields(self, class_id: int) -> dict[tuple[str, str], int]:
         """Finds inherited instance fields of a known JDK class.
 
@@ -653,6 +692,90 @@ class Frames:
                 ).num(vm.type_id_bytes)
             self._platform_layouts[class_id] = field_by_signature
         return self._platform_layouts[class_id]
+
+    def _reader_field(
+        self, owner_id: int, owner_type: str, name: str, signature: str
+    ) -> int:
+        """Follows one reference in a known JDK reader layout.
+
+        Args:
+            owner_id: Object to inspect, possibly null.
+            owner_type: Required runtime descriptor.
+            name: Field name.
+            signature: Declared field descriptor.
+
+        Returns:
+            Target ID, or zero for null or an unrecognized layout.
+        """
+        if not owner_id:
+            return 0
+        class_id, actual = self.reference_type(owner_id)
+        if actual != owner_type:
+            return 0
+        field_id = self._platform_fields(class_id).get((name, signature))
+        if field_id is None:
+            return 0
+        reply = self._field_values(owner_id, (field_id,))
+        reply.take(1)
+        return reply.num(self._vm.object_id_bytes)
+
+    def reads_standard_input(self, reader_id: int, stream_id: int) -> bool:
+        """Checks for a UTF-8 BufferedReader over the original System.in.
+
+        Args:
+            reader_id: Newly constructed reader.
+            stream_id: Original non-null standard input stream.
+
+        Returns:
+            Whether the complete reader chain and charset match.
+        """
+        input_reader_id = self._reader_field(
+            reader_id, "Ljava/io/BufferedReader;", "in", "Ljava/io/Reader;"
+        )
+        decoder_type = "Lsun/nio/cs/StreamDecoder;"
+        decoder_id = self._reader_field(
+            input_reader_id, "Ljava/io/InputStreamReader;", "sd", decoder_type
+        )
+        if (
+            self._reader_field(
+                decoder_id, decoder_type, "in", "Ljava/io/InputStream;"
+            )
+            != stream_id
+        ):
+            return False
+        charset_id = self._reader_field(
+            decoder_id, decoder_type, "cs", "Ljava/nio/charset/Charset;"
+        )
+        return (
+            bool(charset_id)
+            and self.reference_type(charset_id)[1] == "Lsun/nio/cs/UTF_8;"
+        )
+
+    def line_position(
+        self, reader_id: int, class_id: int, input_units: int
+    ) -> int | None:
+        """Measures a line position only when one buffer holds all input.
+
+        Args:
+            reader_id: Verified standard input reader.
+            class_id: BufferedReader class ID.
+            input_units: Supplied length in UTF-16 units.
+
+        Returns:
+            Absolute UTF-16 position, or None for an unproven buffer origin.
+        """
+        field_by_signature = self._platform_fields(class_id)
+        position_id = field_by_signature.get(("nextChar", "I"))
+        count_id = field_by_signature.get(("nChars", "I"))
+        if position_id is None or count_id is None:
+            return None
+        reply = self._field_values(reader_id, (position_id, count_id))
+        reply.take(1)
+        position = reply.num(4)
+        reply.take(1)
+        if reply.num(4) != input_units or position > input_units:
+            return None
+        return position
 
     def _collection(
         self, object_id: int, class_id: int, descriptor: str, pending: Pending

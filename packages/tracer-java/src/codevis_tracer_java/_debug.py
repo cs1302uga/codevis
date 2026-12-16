@@ -35,6 +35,7 @@ class Recording:
         options: dict[str, Any],
         visible: Callable[[], tuple[int, int]],
         input_cursor: Callable[[], _model.Cursor],
+        stdin: str,
     ) -> None:
         """Creates an initially empty recording.
 
@@ -43,11 +44,19 @@ class Recording:
             options: Effective settings.
             visible: Measures retained output before each commit.
             input_cursor: Measures standard input while the guest is suspended.
+            stdin: Original standard input text for verifying reader positions.
         """
         self._program = program
         self._opts = options
         self._visible = visible
-        self._input_cursor = input_cursor
+        self._byte_bound = input_cursor
+        self._stdin = stdin
+        self._stream_id = 0
+        self._reader_watch_id = 0
+        self._reader_id = 0
+        self._input_units = 0
+        self._position_units = 0
+        self._reader_method_by_id: dict[int, tuple[str, str]] = {}
         self._multi = options["multithread"]
         self._chrono = options["all_breakpoints"]
         self._selectors = options["breakpoints"]
@@ -71,6 +80,24 @@ class Recording:
         if self._opts["timeout_ms"] is None and self.exit_due_seconds is None:
             self.exit_due_seconds = time.monotonic() + 30
 
+    def _methods(self, type_id: int) -> dict[int, tuple[str, str]]:
+        """Reads method names and signatures for one prepared type.
+
+        Args:
+            type_id: Runtime type ID.
+
+        Returns:
+            Name and descriptor pairs keyed by method ID.
+        """
+        vm = self._vm
+        reply = vm.command(2, 5, _wire.integer(type_id, vm.type_id_bytes))
+        method_by_id = {}
+        for _ in range(reply.num(4)):
+            method_id = reply.num(vm.method_id_bytes)
+            method_by_id[method_id] = _frames.text(reply), _frames.text(reply)
+            reply.take(4)
+        return method_by_id
+
     def _prepare(self, event: _wire.Event) -> None:
         """Installs the first matching instruction for each selected line.
 
@@ -92,12 +119,8 @@ class Recording:
         vm.watch(40, b"\x04" + encoded_type_id)
         if source is self._program.main:
             vm.watch(41, b"\x04" + encoded_type_id)
-        methods = vm.command(2, 5, encoded_type_id)
         method_id_by_key = {}
-        for _ in range(methods.num(4)):
-            method_id = methods.num(vm.method_id_bytes)
-            key = _frames.text(methods), _frames.text(methods)
-            methods.take(4)
+        for method_id, key in self._methods(class_id).items():
             self._frames.methods[class_id, method_id] = key
             method_id_by_key[key] = method_id
         bound_lines = set()
@@ -260,7 +283,7 @@ class Recording:
             tuple(threads),
             frames.statics(),
             frames.objects,
-            self._input_cursor(),
+            self.input_cursor(),
             self._visible(),
             cause,
             str(triggering_thread_id) if self._multi else None,
@@ -290,6 +313,68 @@ class Recording:
             self._latest[key] = (self.captured, size)
         self.steps[self.captured] = step
 
+    def input_cursor(self) -> _model.Cursor:
+        """Reports a verified reader position or the underlying byte bound.
+
+        Returns:
+            Independent input evidence for a step or the end of capture.
+        """
+        bound = self._byte_bound()
+        if (
+            self._reader_id
+            and self._stream_id
+            and bound[0] == "upper_bound"
+            and (self._position_units or bound[1] == 0)
+        ):
+            return "exact", self._position_units, "utf16"
+        return bound
+
+    def _stop_reader(self) -> None:
+        """Stops suspending the guest once only byte bounds remain useful."""
+        self._stream_id = 0
+        self._vm.command(15, 2, b"\x29" + _wire.integer(self._reader_watch_id))
+
+    def _reader_exit(self, event: _wire.Event) -> None:
+        """Updates the logical cursor without recording a library step.
+
+        Args:
+            event: Method exit in java.io.BufferedReader.
+        """
+        if not self._stream_id:
+            return
+        if not self._reader_method_by_id:
+            self._reader_method_by_id = self._methods(event.type_id)
+        name, signature = self._reader_method_by_id[event.method]
+        if name not in ("<init>", "readLine", "read", "skip", "reset"):
+            return
+        if name == "readLine" and signature != "()Ljava/lang/String;":
+            return
+        reader_id = self._frames.receiver(event.thread)
+        if name == "<init>":
+            if (
+                reader_id == self._reader_id
+                or not self._frames.reads_standard_input(
+                    reader_id, self._stream_id
+                )
+            ):
+                return
+            if self._reader_id or self._byte_bound()[1] != 0:
+                self._stop_reader()
+                return
+            self._reader_id = reader_id
+            self._input_units = len(self._stdin.encode("utf-16-le")) // 2
+        elif reader_id == self._reader_id and reader_id:
+            if name != "readLine":
+                self._stop_reader()
+                return
+            position = self._frames.line_position(
+                reader_id, event.type_id, self._input_units
+            )
+            if position is None or position < self._position_units:
+                self._stop_reader()
+            else:
+                self._position_units = position
+
     def _event(self, event: _wire.Event) -> None:
         """Dispatches one event before the enclosing set is resumed.
 
@@ -305,6 +390,12 @@ class Recording:
             self.has_started = True
             self._entry_thread = thread_id
             self._threads[thread_id] = None
+            if self._stdin and "\r" not in self._stdin:
+                self._stream_id = self._frames.standard_input()
+                if self._stream_id:
+                    self._reader_watch_id = vm.watch(
+                        41, b"\x05" + _wire.string("java.io.BufferedReader")
+                    )
             if self._multi:
                 self._group = vm.command(
                     11, 5, _wire.integer(thread_id, vm.object_id_bytes)
@@ -321,18 +412,11 @@ class Recording:
         elif event.kind == 40 and event.type_id in self._frames.classes:
             self._frames.enter(thread_id, key)
         elif event.kind == 40:
-            methods = vm.command(
-                2, 5, _wire.integer(event.type_id, vm.type_id_bytes)
-            )
-            for _ in range(methods.num(4)):
-                method_id = methods.num(vm.method_id_bytes)
-                name, signature = _frames.text(methods), _frames.text(methods)
-                methods.take(4)
-                if method_id == event.method and (name, signature) == (
-                    "exit",
-                    "(I)V",
-                ):
-                    self._wait()
+            if self._methods(event.type_id).get(event.method) == (
+                "exit",
+                "(I)V",
+            ):
+                self._wait()
         elif event.kind == 8:
             self._prepare(event)
         elif event.kind in (6, 7):
@@ -342,6 +426,8 @@ class Recording:
                 self._snapshot(event)
                 if event.kind == 7:
                     del self._threads[thread_id]
+        elif event.kind == 41 and event.type_id not in self._frames.classes:
+            self._reader_exit(event)
         elif event.kind == 41:
             if self._frames.classes[
                 event.type_id
