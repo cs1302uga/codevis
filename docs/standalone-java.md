@@ -80,6 +80,15 @@ Follow a reference value through its ID in `step.objects`. Two variables
 that share an object lead to the same entry, even when a field or array
 element leads back to that object. Each step retains its own observations.
 
+An object can disappear from view and return with the same ID. For
+example, a library can hold the object while no local variable refers
+to it. Under the
+[JDWP object ID rules](https://docs.oracle.com/en/java/javase/21/docs/specs/jdwp/jdwp-spec.html),
+an ID can be reused only after explicit disposal, even if the original
+object has been garbage collected. The tracer uses one debugger connection
+per recording and never disposes of IDs during capture. Compare IDs only
+within a recording.
+
 ### Local declarations
 
 Named locals and parameters now use the same

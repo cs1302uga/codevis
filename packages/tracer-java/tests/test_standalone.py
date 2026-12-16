@@ -512,7 +512,7 @@ class Parent {
         )
 
     def test_visibility_gap(self) -> None:
-        """An object held by a library keeps its ID when observed again."""
+        """A returning object keeps its ID alongside an identical new one."""
         source = """import java.util.concurrent.atomic.AtomicReference;
 public class Gap {
     public static void main(String[] args) {
@@ -520,21 +520,35 @@ public class Gap {
         AtomicReference<Gap> holder = new AtomicReference<>(node);
         node = null;
         node = holder.get();
-        System.out.print(node != null);
+        Gap peer = new Gap();
+        System.out.print(node == holder.get() && node != peer);
     }
 }
 """
         result = java.trace(
-            source, options=java.TraceOptions(breakpoints=(6, 7, 8))
+            source, options=java.TraceOptions(breakpoints=(6, 7, 9))
         )
         self.assertEqual(result.status, "completed", result.diagnostics)
         assert result.capture
+        self.assertEqual("".join(result.capture.stdout[0]), "true")
         before, gap, after = result.capture.steps
-        node = before.threads[0][1][-1][2]["node"][3]
-        self.assertEqual(before.objects[node[1]], ("fields", "Gap", {}))
-        self.assertNotIn(node[1], gap.objects)
-        self.assertEqual(after.threads[0][1][-1][2]["node"][3], node)
-        self.assertEqual(after.objects[node[1]], before.objects[node[1]])
+        frames = [step.threads[0][1][-1] for step in result.capture.steps]
+        self.assertEqual([frame[4] for frame in frames], [6, 7, 9])
+        original = frames[0][2]["node"][3]
+        self.assertEqual(before.objects[original[1]], ("fields", "Gap", {}))
+        self.assertEqual(frames[1][2]["node"][3], ("null", "Gap"))
+        self.assertNotIn(original[1], gap.objects)
+        binding_by_name = frames[2][2]
+        returned = binding_by_name["node"][3]
+        peer = binding_by_name["peer"][3]
+        self.assertEqual(original[0], "ref")
+        self.assertEqual(peer[0], "ref")
+        self.assertEqual(returned, original)
+        self.assertNotEqual(peer[1], original[1])
+        self.assertEqual(
+            after.objects[returned[1]], before.objects[original[1]]
+        )
+        self.assertEqual(after.objects[peer[1]], before.objects[original[1]])
 
     def test_initializer(self) -> None:
         """Separates initialization from repeated calls and tracks statics."""

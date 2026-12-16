@@ -88,6 +88,54 @@ class JavaAdapterTest(unittest.TestCase):
                     trace_comparison.observations(expected),
                 )
 
+    def test_object_lifetimes(self) -> None:
+        """Preserves a returning object, a reused handle and uncertainty."""
+        steps = []
+        for object_id in ("17.1", None, "17.1", "17.2"):
+            objects = examples.Heap()
+            binding_by_name: dict[str, tuple] = {
+                "Demo.maybe": ("uncertain", "17")
+            }
+            if object_id is not None:
+                objects[object_id] = ("box", "Integer", 4)
+                reference = ("ref", object_id)
+                binding_by_name["Demo.left"] = reference
+                binding_by_name["Demo.right"] = reference
+            steps.append(examples.Step(objects, binding_by_name))
+
+        capture = examples.Recording(tuple(steps))
+        for producer in examples.PRODUCERS:
+            with self.subTest(producer=producer):
+                result = producer(capture, (), None, ("success", None))
+                trace = java.adapt(result).trace
+                assert trace is not None
+                for recording in (trace, native.loads(native.dumps(trace))):
+                    first, gap, returned, replacement = recording.steps
+                    self.assertEqual(gap.objects, {})
+                    self.assertEqual(set(gap.statics), {"Demo.maybe"})
+                    for step in recording.steps:
+                        uncertain = step.statics["Demo.maybe"]
+                        self.assertEqual(
+                            uncertain, core.UncertainReference("17")
+                        )
+                        with self.assertRaises(core.UncertainIdentityError):
+                            step.resolve(uncertain)
+                    for step, expected_id in (
+                        (first, "17.1"),
+                        (returned, "17.1"),
+                        (replacement, "17.2"),
+                    ):
+                        self.assertEqual(set(step.objects), {expected_id})
+                        left = step.statics["Demo.left"]
+                        self.assertEqual(left, core.Reference(expected_id))
+                        self.assertTrue(
+                            step.aliases(left, step.statics["Demo.right"])
+                        )
+                        self.assertEqual(
+                            step.resolve(left).contents,
+                            java.Primitive("int", 4),
+                        )
+
     def test_changed_cursor_meaning(self) -> None:
         """Detects semantic drift even when the field and count survive."""
         exact = ("exact", 5, "byte")
