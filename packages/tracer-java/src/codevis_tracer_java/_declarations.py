@@ -2,14 +2,14 @@
 
 import hashlib
 import json
+import pathlib
 import sys
-from pathlib import Path
 from typing import Any
 
 import jpype
 
 # Unmodified com.github.javaparser:javaparser-core:3.28.2 (Apache-2.0).
-_PARSER = Path(__file__).with_name("javaparser-core-3.28.2.jar")
+_PARSER = pathlib.Path(__file__).with_name("javaparser-core-3.28.2.jar")
 _DIGEST = "b5499a3b1c40b16c0671fabe478c9aafeab38160c6fde74a6c13f42d86716ecd"
 
 

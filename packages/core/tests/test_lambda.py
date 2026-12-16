@@ -6,8 +6,8 @@ import unittest
 
 import codevis_core as core
 import java_examples as examples
+import trace_comparison
 from codevis_core import java, native
-from trace_comparison import observations
 
 _METHOD = "int read() {\r\n    return word.length(); // keep me\r\n}"
 _FEATURE = "java.lambda"
@@ -99,19 +99,25 @@ class LambdaTest(unittest.TestCase):
         )
         self.assertEqual(objects["2"]["kind"], "object")
         saved = core.loads(json.dumps(doc))
-        self.assertEqual(observations(trace), observations(saved))
+        self.assertEqual(
+            trace_comparison.observations(trace),
+            trace_comparison.observations(saved),
+        )
         step = saved.snapshot(1)
-        a, alias, bound = step.threads[0].frames[0].locals.values()
-        self.assertTrue(step.aliases(a, alias))
-        self.assertEqual(step.resolve(a).lambda_method, java.Lambda(_METHOD))
-        self.assertEqual(step.resolve(a).contents, core.Unavailable())
+        lambda_ref, alias, bound = step.threads[0].frames[0].locals.values()
+        self.assertTrue(step.aliases(lambda_ref, alias))
+        self.assertEqual(
+            step.resolve(lambda_ref).lambda_method, java.Lambda(_METHOD)
+        )
+        self.assertEqual(step.resolve(lambda_ref).contents, core.Unavailable())
         self.assertIsNone(step.resolve(bound).lambda_method)
         self.assertEqual(
             step.resolve(bound).contents, {"receiver": core.Reference("3")}
         )
         doc["steps"][0]["objects"]["1"]["sam"] += " "
         self.assertNotEqual(
-            observations(core.loads(json.dumps(doc))), observations(saved)
+            trace_comparison.observations(core.loads(json.dumps(doc))),
+            trace_comparison.observations(saved),
         )
 
     def test_modern_fields(self) -> None:
@@ -148,7 +154,10 @@ class LambdaTest(unittest.TestCase):
             trace = java.adapt(result).trace
             assert trace is not None
             saved = native.loads(native.dumps(trace))
-            self.assertEqual(observations(saved), observations(trace))
+            self.assertEqual(
+                trace_comparison.observations(saved),
+                trace_comparison.observations(trace),
+            )
             states = [s.objects["f"] for s in saved.steps]
             for state in states:
                 self.assertEqual(state.lambda_method, java.Lambda(_METHOD))
@@ -198,9 +207,11 @@ class LambdaTest(unittest.TestCase):
         changed = dataclasses.replace(trace, steps=(updated,))
         with self.assertRaises(native.UnsafeEditError):
             native.dumps(changed)
-        data = native.dumps(changed, discard_extensions=True)
-        self.assertEqual(json.loads(data)["required_features"], [_FEATURE])
-        self.assertEqual(native.loads(data), changed)
+        native_bytes = native.dumps(changed, discard_extensions=True)
+        self.assertEqual(
+            json.loads(native_bytes)["required_features"], [_FEATURE]
+        )
+        self.assertEqual(native.loads(native_bytes), changed)
 
     def test_invalid(self) -> None:
         """Rejects malformed text, contradictory state and dangling fields."""

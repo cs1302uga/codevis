@@ -1,32 +1,28 @@
 """Discover breakpoints and trace trusted Java programs in fresh guest JVMs."""
 
+import concurrent.futures
 import os
+import pathlib
 import shutil
 import subprocess
 import tempfile
 import threading
 import time
 from collections.abc import Iterable
-from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from typing import Any, Self
 
-from ._model import (
-    LIMITS,
+from codevis_tracer_java import _model, _run, _source
+from codevis_tracer_java._model import (
     Capture,
     Context,
     DiscoveryError,
     Job,
     Location,
-    PathLike,
     Result,
     SessionOptions,
     Step,
-    StopError,
     TraceOptions,
 )
-from ._run import _JVM_PATHS, Guest, analyze_locals, compile_java
-from ._source import Submission, prepare, program
 
 __all__ = [
     "Capture",
@@ -45,7 +41,7 @@ __all__ = [
 ]
 
 
-def _jdk(home: PathLike | None) -> Path:
+def _jdk(home: _model.PathLike | None) -> pathlib.Path:
     """Selects one full JDK before launching any jobs.
 
     Args:
@@ -63,17 +59,20 @@ def _jdk(home: PathLike | None) -> Path:
         java = shutil.which("java")
         if java is None:
             raise ValueError("No JDK found")
-        home = Path(java).resolve().parent.parent
-        if str(home) == "/usr" and Path("/usr/libexec/java_home").exists():
+        home = pathlib.Path(java).resolve().parent.parent
+        if (
+            str(home) == "/usr"
+            and pathlib.Path("/usr/libexec/java_home").exists()
+        ):
             home = subprocess.check_output(
                 ["/usr/libexec/java_home"], text=True
             ).strip()
-    root = Path(home).resolve()
+    root = pathlib.Path(home).resolve()
     bin_dir = root / "bin"
     ext = ".exe" if os.name == "nt" else ""
     if not all(
         os.access(bin_dir / (tool + ext), os.X_OK) for tool in ("java", "javac")
-    ) or not any((root / f).is_file() for f in _JVM_PATHS):
+    ) or not any((root / f).is_file() for f in _run._JVM_PATHS):
         raise ValueError(f"Expected a full JDK at {home}")
     return bin_dir
 
@@ -97,7 +96,7 @@ def _context(job: Job, opts: dict[str, Any]) -> Context:
         )
     return Context(
         selection,
-        {k: opts[k] for k in LIMITS},
+        {k: opts[k] for k in _model.LIMITS},
         {
             "snapshotsCaptured": 0,
             "snapshotsRetained": 0,
@@ -117,7 +116,7 @@ def _context(job: Job, opts: dict[str, Any]) -> Context:
     )
 
 
-def _failure(stop: StopError, context: Context) -> Result:
+def _failure(stop: _model.StopError, context: Context) -> Result:
     """Classifies a pre-guest failure without a recording.
 
     Args:
@@ -203,7 +202,7 @@ class Session:
             self._closed.set()
             self._condition.wait_for(lambda: self._active == 0)
 
-    def _prepare(self, job: Job) -> Submission | Result:
+    def _prepare(self, job: Job) -> _source.Submission | Result:
         """Freezes source inputs and converts content errors to job results.
 
         Args:
@@ -220,22 +219,22 @@ class Session:
             raise TypeError("Expected Job")
         opts = self._settings.resolve(job.options)
         try:
-            return prepare(job, opts)
+            return _source.prepare(job, opts)
         except UnicodeDecodeError as exc:
             return _failure(
-                StopError("compile_error", str(exc)), _context(job, opts)
+                _model.StopError("compile_error", str(exc)), _context(job, opts)
             )
-        except StopError as exc:
+        except _model.StopError as exc:
             return _failure(exc, _context(job, opts))
 
     def _execute(
-        self, sub: Submission | Result, discovery: bool = False
+        self, sub: _source.Submission | Result, is_discovery: bool = False
     ) -> Result | tuple[Location, ...]:
         """Compiles and optionally runs one validated request under one slot.
 
         Args:
             sub: Frozen sources or their admission failure.
-            discovery: Stop after reading executable lines.
+            is_discovery: Stop after reading executable lines.
 
         Returns:
             Discovery locations or the typed result.
@@ -246,14 +245,18 @@ class Session:
         with self._slots:
             with self._condition:
                 if self._closed.is_set():
-                    return _failure(StopError("cancelled"), context)
+                    return _failure(_model.StopError("cancelled"), context)
                 self._active += 1
             try:
                 with tempfile.TemporaryDirectory(prefix="codevis-") as folder:
-                    work = Path(folder)
-                    output = compile_java(sub, work, self._java, self._closed)
-                    start = time.monotonic()
-                    limit = None if discovery else sub.options["timeout_ms"]
+                    work = pathlib.Path(folder)
+                    output = _run.compile_java(
+                        sub, work, self._java, self._closed
+                    )
+                    start_seconds = time.monotonic()
+                    timeout_ms = (
+                        None if is_discovery else sub.options["timeout_ms"]
+                    )
 
                     def checkpoint() -> None:
                         """Stops mapping before a cancelled or late launch.
@@ -262,31 +265,33 @@ class Session:
                             StopError: Session closed or tracing budget spent.
                         """
                         if self._closed.is_set():
-                            raise StopError("cancelled")
-                        if limit is None:
+                            raise _model.StopError("cancelled")
+                        if timeout_ms is None:
                             return
-                        elapsed = int((time.monotonic() - start) * 1000)
-                        if elapsed >= limit:
-                            context.counters["elapsedMillis"] = elapsed
+                        elapsed_ms = int(
+                            (time.monotonic() - start_seconds) * 1000
+                        )
+                        if elapsed_ms >= timeout_ms:
+                            context.counters["elapsedMillis"] = elapsed_ms
                             count = len(sub.files)
                             unit = "unit" if count == 1 else "units"
-                            raise StopError(
+                            raise _model.StopError(
                                 "source_analysis_timeout",
                                 f"Tracing deadline reached while analyzing "
                                 f"{count} compilation {unit}.",
                             )
 
-                    compiled = program(sub, output, checkpoint)
-                    if discovery:
+                    compiled = _source.program(sub, output, checkpoint)
+                    if is_discovery:
                         return compiled.locations()
                     checkpoint()
-                    quality = analyze_locals(
+                    quality = _run.analyze_locals(
                         sub, compiled, work, self._java, checkpoint
                     )
                     checkpoint()
-                    result = Guest(sub, compiled, self._closed, start).run(
-                        work, self._java, context
-                    )
+                    result = _run.Guest(
+                        sub, compiled, self._closed, start_seconds
+                    ).run(work, self._java, context)
                     diagnostics = result.diagnostics
                     if quality not in (None, "resolved"):
                         notice = (
@@ -297,7 +302,7 @@ class Session:
                     return result._replace(
                         label_quality=quality, diagnostics=diagnostics
                     )
-            except StopError as exc:
+            except _model.StopError as exc:
                 return _failure(exc, context)
             finally:
                 with self._condition:
@@ -340,7 +345,7 @@ class Session:
             raise DiscoveryError(result)
         return result
 
-    def _one(self, sub: Submission | Result) -> Result:
+    def _one(self, sub: _source.Submission | Result) -> Result:
         """Executes one validated tracing job.
 
         Args:
@@ -385,7 +390,9 @@ class Session:
         """
         self._check()
         inputs = [self._prepare(job) for job in jobs]
-        with ThreadPoolExecutor(max_workers=self._max) as pool:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=self._max
+        ) as pool:
             try:
                 return tuple(pool.map(self._one, inputs))
             except KeyboardInterrupt:
@@ -423,7 +430,7 @@ def trace(source: str, **kwargs: Any) -> Result:
         return session.trace(Job.from_text(source, **kwargs))
 
 
-def trace_file(path: PathLike, **kwargs: Any) -> Result:
+def trace_file(path: _model.PathLike, **kwargs: Any) -> Result:
     """Traces a Java file in a temporary session.
 
     Args:

@@ -117,8 +117,8 @@ def _bindings(
     """
     result = {}
     declarations = {}
-    for item in _json.array(raw):
-        field = _json.record(item)
+    for raw_field in _json.array(raw):
+        field = _json.record(raw_field)
         key = field["name"]
         if key in result:
             raise ValueError(f"Duplicate modern binding {key!r}")
@@ -271,7 +271,9 @@ def _ordered(doc: _Record) -> list[_Record]:
         ValueError: A key or step number is invalid, or order is missing.
     """
     if doc.get("steps") is not None:
-        steps = [_json.record(item) for item in _json.array(doc["steps"])]
+        steps = [
+            _json.record(raw_step) for raw_step in _json.array(doc["steps"])
+        ]
         numbers = _step_numbers(steps)
         if numbers and len(numbers) != len(steps):
             raise ValueError("Invalid modern step number")
@@ -290,7 +292,7 @@ def _ordered(doc: _Record) -> list[_Record]:
         if not items:
             continue
         nonempty += 1
-        hits = [_json.record(item) for item in items]
+        hits = [_json.record(raw_hit) for raw_hit in items]
         numbers = _step_numbers(hits)
         if len(set(numbers)) != len(numbers):
             raise ValueError("Modern step numbers must increase")

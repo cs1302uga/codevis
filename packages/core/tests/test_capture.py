@@ -5,8 +5,8 @@ import itertools
 import unittest
 
 import codevis_core as core
+import trace_comparison
 from codevis_core import java
-from trace_comparison import observations
 
 
 def interrupted() -> core.Trace:
@@ -228,7 +228,10 @@ class ComparisonTest(unittest.TestCase):
         )
         for changed in changes:
             with self.subTest(trace=changed):
-                self.assertNotEqual(observations(trace), observations(changed))
+                self.assertNotEqual(
+                    trace_comparison.observations(trace),
+                    trace_comparison.observations(changed),
+                )
 
     def test_consistent_renaming(self) -> None:
         """Accepts renamed aliases and detects changed lifetimes."""
@@ -247,38 +250,50 @@ class ComparisonTest(unittest.TestCase):
             Returns:
                 A snapshot with one active frame.
             """
-            a = core.Reference(node)
-            c = core.Reference(other)
-            frame = core.Frame(call, "run", {"a": a, "b": a, "c": c})
+            first_ref = core.Reference(node)
+            second_ref = core.Reference(other)
+            frame = core.Frame(
+                call, "run", {"a": first_ref, "b": first_ref, "c": second_ref}
+            )
             heap = {
-                node: core.ObjectState("Node", {"next": a, "child": c}),
+                node: core.ObjectState(
+                    "Node", {"next": first_ref, "child": second_ref}
+                ),
                 other: core.ObjectState("Node", core.Omitted("depth")),
             }
             return core.Snapshot((core.Thread(thread, (frame,)),), heap)
 
         first = step("T", "F", "A", "B")
         second = step("T", "F", "A", "B")
-        expected = observations(core.Trace("java", (first, second)))
+        expected = trace_comparison.observations(
+            core.Trace("java", (first, second))
+        )
         renamed = step("1", "1", "B", "A")
         renamed = dataclasses.replace(
             renamed, objects=dict(reversed(tuple(renamed.objects.items())))
         )
         self.assertEqual(
-            expected, observations(core.Trace("java", (renamed, renamed)))
+            expected,
+            trace_comparison.observations(
+                core.Trace("java", (renamed, renamed))
+            ),
         )
         frame = second.threads[0].frames[0]
-        a, c = core.Reference("A"), core.Reference("B")
+        first_ref, second_ref = core.Reference("A"), core.Reference("B")
         for names in (
-            {"a": a, "b": c, "c": c},
-            {"a": c, "b": c, "c": a},
-            {"b": a, "a": a, "c": c},
+            {"a": first_ref, "b": second_ref, "c": second_ref},
+            {"a": second_ref, "b": second_ref, "c": first_ref},
+            {"b": first_ref, "a": first_ref, "c": second_ref},
         ):
             changed = dataclasses.replace(frame, locals=names)
             last = dataclasses.replace(
                 second, threads=(core.Thread("T", (changed,)),)
             )
             self.assertNotEqual(
-                expected, observations(core.Trace("java", (first, last)))
+                expected,
+                trace_comparison.observations(
+                    core.Trace("java", (first, last))
+                ),
             )
         for last in (
             step("T", "new", "A", "B"),
@@ -288,13 +303,19 @@ class ComparisonTest(unittest.TestCase):
             step("T", "F", "B", "A"),
         ):
             self.assertNotEqual(
-                expected, observations(core.Trace("java", (first, last)))
+                expected,
+                trace_comparison.observations(
+                    core.Trace("java", (first, last))
+                ),
             )
         for missing in (core.Omitted("limit"), core.Unavailable()):
             heap = dict(second.objects, B=core.ObjectState("Node", missing))
             last = dataclasses.replace(second, objects=heap)
             self.assertNotEqual(
-                expected, observations(core.Trace("java", (first, last)))
+                expected,
+                trace_comparison.observations(
+                    core.Trace("java", (first, last))
+                ),
             )
 
     def test_heap_table_order(self) -> None:
@@ -311,22 +332,28 @@ class ComparisonTest(unittest.TestCase):
             step, objects=dict(reversed(heap.items()))
         )
         self.assertEqual(
-            observations(core.Trace("java", (step,))),
-            observations(core.Trace("java", (reordered,))),
+            trace_comparison.observations(core.Trace("java", (step,))),
+            trace_comparison.observations(core.Trace("java", (reordered,))),
         )
 
     def test_order(self) -> None:
         """Detects swapped steps and reordered calls."""
         outer = core.Frame("x", "outer", {})
         inner = core.Frame("y", "inner", {})
-        a = core.Snapshot((core.Thread("T", (outer,)),), {})
-        b = core.Snapshot((core.Thread("T", (outer, inner)),), {})
-        c = core.Snapshot((core.Thread("T", (inner, outer)),), {})
+        outer_only = core.Snapshot((core.Thread("T", (outer,)),), {})
+        nested = core.Snapshot((core.Thread("T", (outer, inner)),), {})
+        reversed_frames = core.Snapshot((core.Thread("T", (inner, outer)),), {})
         self.assertNotEqual(
-            observations(core.Trace("java", (a, b))),
-            observations(core.Trace("java", (b, a))),
+            trace_comparison.observations(
+                core.Trace("java", (outer_only, nested))
+            ),
+            trace_comparison.observations(
+                core.Trace("java", (nested, outer_only))
+            ),
         )
         self.assertNotEqual(
-            observations(core.Trace("java", (b,))),
-            observations(core.Trace("java", (c,))),
+            trace_comparison.observations(core.Trace("java", (nested,))),
+            trace_comparison.observations(
+                core.Trace("java", (reversed_frames,))
+            ),
         )

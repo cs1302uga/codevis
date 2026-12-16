@@ -58,9 +58,9 @@ class TraceOptions:
             raise TypeError("Pass source_roots as a sequence of directories")
         roots = tuple(pathlib.Path(root) for root in self.source_roots)
         object.__setattr__(self, "source_roots", roots)
-        for key, value in vars(self).items():
+        for key, component in vars(self).items():
             if key != "source_roots" and (
-                type(value) is not int or not 0 < value < 2**31
+                type(component) is not int or not 0 < component < 2**31
             ):
                 raise ValueError(f"{key} must be a positive 32-bit integer")
 
@@ -327,10 +327,12 @@ def trace(
         RuntimeError: A tracer with global cancellation is already busy.
         KeyboardInterrupt: Interrupted while tracing, after cleanup.
     """
-    from codevis._session import Session  # noqa: PLC0415 - import cycle
+    from codevis import _session  # noqa: PLC0415 - import cycle
 
     job = _as_job(source, stdin, args, options)
-    with Session(tracer=tracer, cache=cache, cache_dir=cache_dir) as session:
+    with _session.Session(
+        tracer=tracer, cache=cache, cache_dir=cache_dir
+    ) as session:
         return session.trace(job)
 
 
@@ -444,14 +446,14 @@ def breakpoints(
         RuntimeError: A tracer with global cancellation is already busy.
         KeyboardInterrupt: The caller interrupted discovery.
     """
-    from codevis._session import Session  # noqa: PLC0415 - import cycle
+    from codevis import _session  # noqa: PLC0415 - import cycle
 
     job = _as_job(source, stdin, args, options)
     if tracer is not None and not callable(tracer):
         return tracer.breakpoints(job)
     # Keep cancellation ownership on the original callable. Discovery
     # uses only its breakpoints method, never its tracing signature.
-    with Session(tracer=cast(Tracer | None, tracer)) as session:
+    with _session.Session(tracer=cast(Tracer | None, tracer)) as session:
         return session.breakpoints(job)
 
 
