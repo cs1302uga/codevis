@@ -26,7 +26,11 @@ else:
 
 
 class _Recorder:
-    """Records the exact job dispatched and gives each execution a token."""
+    """Records the exact job dispatched and gives each execution a token.
+
+    Attributes:
+        calls: Jobs received in dispatch order, including repeated inputs.
+    """
 
     def __init__(self, prefix: str = "") -> None:
         """Starts with no executions and one stable input fingerprint.
@@ -209,36 +213,43 @@ class BatchTest(unittest.TestCase):
         with codevis.Session(
             tracer=self.tracer, cache="reuse", cache_dir=self.cache
         ) as session:
-            a, b = session.trace(first), session.trace(last)
+            first_result, second_result = (
+                session.trace(first),
+                session.trace(last),
+            )
             with mock.patch.object(executor, "submit", dispatch):
                 results = session.trace_all([self.job, first, self.job, last])
         self.assertEqual(removed, [2])
         self.assertEqual(self.tracer.calls, [first, last, self.job, self.job])
         self.assertEqual([r.cached for r in results], [False, True] * 2)
-        self.assertEqual(results[1].trace, a.trace)
-        self.assertEqual(results[3].trace, b.trace)
+        self.assertEqual(results[1].trace, first_result.trace)
+        self.assertEqual(results[3].trace, second_result.trace)
         self.assertNotEqual(results[0].trace, results[2].trace)
 
     def test_overlapping_refresh(self) -> None:
         """Retains both original hits while a writer refreshes both keys."""
-        self._race_selection(remove=False)
+        self._race_selection(should_remove=False)
 
     def test_overlapping_removal(self) -> None:
         """Retains the selected entry even when the next batch must miss."""
-        self._race_selection(remove=True)
+        self._race_selection(should_remove=True)
 
-    def _race_selection(self, *, remove: bool) -> None:
+    def _race_selection(self, *, should_remove: bool) -> None:
         """Requires real lock contention between the two successful reads.
 
         Args:
-            remove: Delete A instead of publishing replacements for A and B.
+            should_remove: Delete A or publish replacements for A and B.
         """
         jobs = [codevis.Job.from_text(name) for name in ("A", "B")]
         with codevis.Session(
             tracer=self.tracer, cache="reuse", cache_dir=self.cache
         ) as session:
             first = session.trace(jobs[0])
-            key = codevis.inspect_cache(self.cache)[0].key if remove else None
+            key = (
+                codevis.inspect_cache(self.cache)[0].key
+                if should_remove
+                else None
+            )
             second = session.trace(jobs[1])
         self.tracer.calls.clear()
         context = multiprocessing.get_context("spawn")
@@ -288,7 +299,7 @@ class BatchTest(unittest.TestCase):
                 self.assertEqual(selected, original)
                 writer.join(15)
                 self.assertEqual(writer.exitcode, 0)
-                if remove:
+                if should_remove:
                     self.assertIs(events.recv(), True)
                 else:
                     self.assertEqual(events.recv(), ("A", ()))
@@ -304,17 +315,21 @@ class BatchTest(unittest.TestCase):
         with codevis.Session(
             tracer=self.tracer, cache="reuse", cache_dir=self.cache
         ) as session:
-            a, b = session.trace_all(jobs)
-        self.assertTrue(b.cached)
-        if remove:
-            self.assertFalse(a.cached)
+            first_result, second_result = session.trace_all(jobs)
+        self.assertTrue(second_result.cached)
+        if should_remove:
+            self.assertFalse(first_result.cached)
             self.assertEqual(self.tracer.calls, jobs[:1])
-            self.assertEqual(b.trace, second.trace)
+            self.assertEqual(second_result.trace, second.trace)
         else:
-            self.assertTrue(a.cached)
+            self.assertTrue(first_result.cached)
             self.assertFalse(self.tracer.calls)
             self.assertEqual(
-                [r.trace.provenance["token"] for r in (a, b) if r.trace],
+                [
+                    r.trace.provenance["token"]
+                    for r in (first_result, second_result)
+                    if r.trace
+                ],
                 ["new-1", "new-2"],
             )
 
@@ -338,16 +353,16 @@ class BatchTest(unittest.TestCase):
             with self.subTest(fail_second=fail_second):
                 self._reverse_pair(fail_second)
 
-    def _reverse_pair(self, fail_second: bool) -> None:
+    def _reverse_pair(self, should_fail_second: bool) -> None:
         """Delays position one until position two's future has finished.
 
         Args:
-            fail_second: Make the second result ineligible for publication.
+            should_fail_second: Prevent publication of the second result.
         """
         jobs = (self.job, dataclasses.replace(self.job))
         self.assertEqual(*jobs)
         self.assertIsNot(*jobs)
-        cache = self.cache / str(fail_second)
+        cache = self.cache / str(should_fail_second)
         overlap = threading.Barrier(2, timeout=10)
         finished = threading.Event()
         completion = []
@@ -374,7 +389,7 @@ class BatchTest(unittest.TestCase):
                 if job is jobs[0]:
                     if not finished.wait(10):
                         raise AssertionError("No witnessed reversal")
-                elif fail_second:
+                elif should_fail_second:
                     result = dataclasses.replace(
                         result, failure="tracer_failure"
                     )
@@ -432,11 +447,13 @@ class BatchTest(unittest.TestCase):
         self.assertEqual(actual, tokens)
         self.assertNotEqual(actual[::-1], tokens)
         self.assertFalse(any(r.cached for r in results))
-        self.assertEqual(bool(results[1].failure), fail_second)
+        self.assertEqual(bool(results[1].failure), should_fail_second)
         with codevis.Session(
             tracer=recorder, cache="reuse", cache_dir=cache
         ) as session:
             hit = session.trace(self.job)
         self.assertTrue(hit.cached)
-        self.assertEqual(hit.trace, results[0 if fail_second else 1].trace)
+        self.assertEqual(
+            hit.trace, results[0 if should_fail_second else 1].trace
+        )
         self.assertEqual(len(recorder.calls), 2)

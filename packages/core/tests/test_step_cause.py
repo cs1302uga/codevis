@@ -13,18 +13,18 @@ from trace_comparison import observations
 _FEATURE = "java.step_cause"
 
 
-def _returned(key: str, entry: bool) -> core.Snapshot:
+def _returned(key: str, is_entry: bool) -> core.Snapshot:
     """Builds a final-only return with an opaque invocation ID.
 
     Args:
         key: Returning invocation.
-        entry: Whether this invocation launched the job.
+        is_entry: Whether this invocation launched the job.
 
     Returns:
         A snapshot with the returning frame still present.
     """
     thread = core.Thread("t", (core.Frame(key, "main", {}),))
-    return core.Snapshot((thread,), {}, cause=("method_exit", key, entry))
+    return core.Snapshot((thread,), {}, cause=("method_exit", key, is_entry))
 
 
 class StepCauseTest(unittest.TestCase):
@@ -102,12 +102,12 @@ class StepCauseTest(unittest.TestCase):
         for steps in ((), (unknown,), (ret,)):
             edited = dataclasses.replace(trace, steps=steps)
             raw = native.dumps(edited)
-            data = json.loads(raw)
+            document = json.loads(raw)
             self.assertEqual(
-                _FEATURE in data["required_features"], ret in steps
+                _FEATURE in document["required_features"], ret in steps
             )
-            self.assertIn("guest.exit_code", data["required_features"])
-            for row in data["steps"]:
+            self.assertIn("guest.exit_code", document["required_features"])
+            for row in document["steps"]:
                 self.assertEqual("cause" in row, ret in steps)
             self.assertEqual(native.loads(raw), edited)
         doc["steps"][1]["cause"]["extensions"] = {"extra": {"id": "entry"}}
@@ -134,8 +134,8 @@ class StepCauseTest(unittest.TestCase):
         assert trace is not None
         self.assertEqual(trace.steps[0].cause, ("unknown",))
         for event in ("step_line", "main_exit", "exception"):
-            data = {"steps": [{"callStack": [], "event": event}]}
-            imported = core.loads(json.dumps(data))
+            document = {"steps": [{"callStack": [], "event": event}]}
+            imported = core.loads(json.dumps(document))
             self.assertEqual(imported.steps[0].cause, ("unknown",))
             self.assertNotIn(b'"cause"', native.dumps(imported))
 

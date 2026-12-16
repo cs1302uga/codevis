@@ -15,19 +15,19 @@ _CHECKER = _ROOT / ".github/scripts/check_docstrings.py"
 class DocumentationChecks(unittest.TestCase):
     """Checks the same Python policy commands as the local hooks."""
 
-    def _run(self, source: str, *, ruff: bool = False) -> str:
+    def _run(self, source: str, *, should_run_ruff: bool = False) -> str:
         """Checks a temporary module without importing it.
 
         Args:
             source: Python source with optional common indentation.
-            ruff: Run Ruff instead of the coverage checker.
+            should_run_ruff: Run Ruff instead of the coverage checker.
 
         Returns:
             Coverage messages or Ruff rule codes, empty on success.
         """
         command = (
             ["ruff", "check", "--config", "ruff.toml", "--output-format=json"]
-            if ruff
+            if should_run_ruff
             else [sys.executable, str(_CHECKER)]
         )
         with tempfile.TemporaryDirectory() as directory:
@@ -44,9 +44,10 @@ class DocumentationChecks(unittest.TestCase):
         self.assertIn(result.returncode, (0, 1), output)
         if result.returncode:
             self.assertTrue(output)
-            if ruff:
+            if should_run_ruff:
                 return "\n".join(
-                    item["code"] for item in json.loads(result.stdout)
+                    diagnostic["code"]
+                    for diagnostic in json.loads(result.stdout)
                 )
             return output
         return ""
@@ -106,7 +107,7 @@ class DocumentationChecks(unittest.TestCase):
                     return first, *items, extra, options
         '''
         self.assertEqual(self._run(source), "")
-        self.assertEqual(self._run(source, ruff=True), "")
+        self.assertEqual(self._run(source, should_run_ruff=True), "")
 
     def test_short_summaries(self) -> None:
         """Requires explicit result sections even with descriptive summaries."""
@@ -159,10 +160,10 @@ class DocumentationChecks(unittest.TestCase):
                     return 42
         '''
         for ruff in (False, True):
-            self.assertEqual(self._run(source, ruff=ruff), "")
+            self.assertEqual(self._run(source, should_run_ruff=ruff), "")
         missing = source.replace("limit (int): Maximum number of values.", "")
         self.assertIn("entry for limit", self._run(missing))
-        self.assertIn("D417", self._run(missing, ruff=True))
+        self.assertIn("D417", self._run(missing, should_run_ruff=True))
         empty = source.replace("Maximum number of values.", "")
         self.assertIn("entry for limit", self._run(empty))
 
@@ -198,7 +199,7 @@ class DocumentationChecks(unittest.TestCase):
                 """Rejects the request."""
                 raise ValueError
         ''',
-            ruff=True,
+            should_run_ruff=True,
         )
         for code in ("DOC201", "DOC402", "DOC501"):
             self.assertIn(code, errors.splitlines())

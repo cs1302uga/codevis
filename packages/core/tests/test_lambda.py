@@ -101,10 +101,12 @@ class LambdaTest(unittest.TestCase):
         saved = core.loads(json.dumps(doc))
         self.assertEqual(observations(trace), observations(saved))
         step = saved.snapshot(1)
-        a, alias, bound = step.threads[0].frames[0].locals.values()
-        self.assertTrue(step.aliases(a, alias))
-        self.assertEqual(step.resolve(a).lambda_method, java.Lambda(_METHOD))
-        self.assertEqual(step.resolve(a).contents, core.Unavailable())
+        lambda_ref, alias, bound = step.threads[0].frames[0].locals.values()
+        self.assertTrue(step.aliases(lambda_ref, alias))
+        self.assertEqual(
+            step.resolve(lambda_ref).lambda_method, java.Lambda(_METHOD)
+        )
+        self.assertEqual(step.resolve(lambda_ref).contents, core.Unavailable())
         self.assertIsNone(step.resolve(bound).lambda_method)
         self.assertEqual(
             step.resolve(bound).contents, {"receiver": core.Reference("3")}
@@ -198,9 +200,11 @@ class LambdaTest(unittest.TestCase):
         changed = dataclasses.replace(trace, steps=(updated,))
         with self.assertRaises(native.UnsafeEditError):
             native.dumps(changed)
-        data = native.dumps(changed, discard_extensions=True)
-        self.assertEqual(json.loads(data)["required_features"], [_FEATURE])
-        self.assertEqual(native.loads(data), changed)
+        native_bytes = native.dumps(changed, discard_extensions=True)
+        self.assertEqual(
+            json.loads(native_bytes)["required_features"], [_FEATURE]
+        )
+        self.assertEqual(native.loads(native_bytes), changed)
 
     def test_invalid(self) -> None:
         """Rejects malformed text, contradictory state and dangling fields."""

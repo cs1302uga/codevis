@@ -88,11 +88,11 @@ class JavaCollectionTest(unittest.TestCase):
             before = first.resolve(owner).contents
             after = second.resolve(owner).contents
             assert isinstance(before, java.Map) and isinstance(after, java.Map)
-            (k1, value), (k2, missing), (null_key, cycle) = before.entries
+            (k1, set_ref), (k2, missing), (null_key, cycle) = before.entries
             self.assertTrue(first.aliases(k1, first.statics["Main.first"]))
             self.assertFalse(first.aliases(k1, k2))
             self.assertEqual(first.resolve(k1), first.resolve(k2))
-            self.assertTrue(first.aliases(value, shared))
+            self.assertTrue(first.aliases(set_ref, shared))
             self.assertEqual(missing, java.Null("Integer"))
             self.assertEqual(null_key, java.Null("String"))
             self.assertTrue(first.aliases(owner, cycle))
@@ -108,8 +108,11 @@ class JavaCollectionTest(unittest.TestCase):
         first, second = trace.steps
         table = first.objects["m"].contents
         assert isinstance(table, java.Map)
-        key, value = table.entries[0]
-        for pair in ((core.Reference("a"), value), (key, core.Reference("a"))):
+        key, mapped_ref = table.entries[0]
+        for pair in (
+            (core.Reference("a"), mapped_ref),
+            (key, core.Reference("a")),
+        ):
             changed = java.Map((pair, *table.entries[1:]))
             objects = dict(first.objects)
             objects["m"] = dataclasses.replace(objects["m"], contents=changed)
@@ -176,14 +179,14 @@ class JavaCollectionTest(unittest.TestCase):
         """Rejects untagged keys, missing values and invalid pair shapes."""
         doc = json.loads(native.dumps(_adapt(_recording())))
         table = doc["steps"][0]["objects"]["m"]
-        key, value = table["entries"][0]
+        key, mapped_record = table["entries"][0]
         for entry in (
             [],
             [key],
-            [key, value, value],
-            ["z", value],
+            [key, mapped_record, mapped_record],
+            ["z", mapped_record],
             [key, None],
-            {"key": key, "value": value},
+            {"key": key, "value": mapped_record},
         ):
             table["entries"] = [entry]
             with self.assertRaises((ValueError, TypeError)):

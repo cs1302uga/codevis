@@ -55,18 +55,18 @@ def _aliases() -> core.Trace:
         "2": core.ObjectState("Person", {"name": name}),
     }
     steps = []
-    for i in range(5):
-        caller = core.Frame("c", "main", {} if i == 3 else people)
+    for index in range(5):
+        caller = core.Frame("c", "main", {} if index == 3 else people)
         frames = [caller]
-        if i == 1:
+        if index == 1:
             frames.append(
                 core.Frame("f", "inspectLongParameterName", {"s": name})
             )
         steps.append(
             core.Snapshot(
                 (core.Thread("t", tuple(frames)),),
-                {} if i == 3 else objects,
-                statics={"LIMIT": java.Primitive("int", 19)} if i else {},
+                {} if index == 3 else objects,
+                statics={"LIMIT": java.Primitive("int", 19)} if index else {},
             )
         )
     return core.Trace("java", tuple(steps))
@@ -79,8 +79,8 @@ class DesktopTest(unittest.TestCase):
         """Keeps the caller, divider and aliased string fixed through a gap."""
         trace = _aliases()
         callers, names, axes = set(), set(), set()
-        for i in range(1, 6):
-            root = _view(trace, i)
+        for index in range(1, 6):
+            root = _view(trace, index)
             labels = _positions(root)
             callers.add(labels["main"])
             axis = next(
@@ -90,19 +90,19 @@ class DesktopTest(unittest.TestCase):
             )
             axes.add(axis)
             self.assertLess(labels["main"][0], axis)
-            self.assertEqual("s" in labels, i == 2)
-            self.assertEqual("Static fields" in labels, i > 1)
-            if i > 1:
+            self.assertEqual("s" in labels, index == 2)
+            self.assertEqual("Static fields" in labels, index > 1)
+            if index > 1:
                 self.assertGreater(labels["LIMIT"][0], axis)
-            if i == 4:
+            if index == 4:
                 self.assertNotIn("String@1", labels)
             else:
                 names.add(labels["String@1"])
                 self.assertEqual(
-                    len(root.findall("{*}circle")), 3 if i == 2 else 2
+                    len(root.findall("{*}circle")), 3 if index == 2 else 2
                 )
             self.assertIn("executing", labels)
-            if i == 2:
+            if index == 2:
                 self.assertEqual(labels["executing"][0], labels["waiting"][0])
                 self.assertEqual(
                     labels["inspectLongParameterName"][0], labels["main"][0]
@@ -153,39 +153,42 @@ class DesktopTest(unittest.TestCase):
         """Preserves the original tail through prepends and a back edge."""
         objects: dict[str, core.ObjectState] = {}
         steps = []
-        for i in range(1, 5):
-            objects[str(i)] = core.ObjectState(
+        for index in range(1, 5):
+            objects[str(index)] = core.ObjectState(
                 "Node",
                 {
-                    "next": core.Reference(str(i - 1))
-                    if i > 1
+                    "next": core.Reference(str(index - 1))
+                    if index > 1
                     else java.Null("Node")
                 },
             )
-            if i == 4:
+            if index == 4:
                 objects["1"] = core.ObjectState(
                     "Node", {"next": core.Reference("4")}
                 )
             frame = core.Frame(
                 "c",
                 "main",
-                {"head": core.Reference(str(i)), "tail": core.Reference("1")},
+                {
+                    "head": core.Reference(str(index)),
+                    "tail": core.Reference("1"),
+                },
             )
             steps.append(
                 core.Snapshot((core.Thread("t", (frame,)),), objects.copy())
             )
         trace = core.Trace("java", tuple(steps))
         seen = {}
-        for i in range(1, 5):
-            root = _view(trace, i)
+        for index in range(1, 5):
+            root = _view(trace, index)
             labels = _positions(root)
-            for j in range(1, i + 1):
-                pos = labels[f"Node@{j}"]
-                self.assertEqual(seen.setdefault(j, pos), pos)
-                if j > 1:
-                    self.assertLess(pos[1], seen[j - 1][1])
+            for inner_index in range(1, index + 1):
+                pos = labels[f"Node@{inner_index}"]
+                self.assertEqual(seen.setdefault(inner_index, pos), pos)
+                if inner_index > 1:
+                    self.assertLess(pos[1], seen[inner_index - 1][1])
             self.assertEqual(
-                len(root.findall("{*}circle")), i + 1 + int(i == 4)
+                len(root.findall("{*}circle")), index + 1 + int(index == 4)
             )
 
     def test_long_array(self) -> None:
@@ -204,10 +207,10 @@ class DesktopTest(unittest.TestCase):
         )
         self.assertLessEqual(int(root.attrib["width"]), 640)
         labels = _positions(root)
-        for i in range(28):
-            x, y = labels[str(i)]
-            self.assertEqual(x, labels[str(10000 + i)][0])
-            self.assertLess(y, labels[str(10000 + i)][1])
+        for index in range(28):
+            label_x, label_y = labels[str(index)]
+            self.assertEqual(label_x, labels[str(10000 + index)][0])
+            self.assertLess(label_y, labels[str(10000 + index)][1])
 
     def test_distinct_invocations_at_one_depth(self) -> None:
         """A tall constructor and a nested setter both clear their caller."""
@@ -225,8 +228,8 @@ class DesktopTest(unittest.TestCase):
             ),
         )
         positions = set()
-        for i in (1, 2, 3):
-            root = _view(trace, i)
+        for index in (1, 2, 3):
+            root = _view(trace, index)
             positions.add(_positions(root)["main"])
             frames = sorted(
                 (
@@ -238,7 +241,7 @@ class DesktopTest(unittest.TestCase):
                 if r.get("x") == "10"
             )
             self.assertEqual(
-                len(frames), len(trace.snapshot(i).threads[0].frames)
+                len(frames), len(trace.snapshot(index).threads[0].frames)
             )
             self.assertEqual({w for _, _, w in frames}, {168})
             for upper, lower in itertools.pairwise(frames):
@@ -281,8 +284,8 @@ class DesktopTest(unittest.TestCase):
             guest_outcome=core.GuestOutcome("uncaught_exception", error),
             stderr=core.OutputStream((message,), False),
         )
-        for n in (1, 2):
-            result = maps.render(trace, step=n, allow_incomplete=True)
+        for step_number in (1, 2):
+            result = maps.render(trace, step=step_number, allow_incomplete=True)
             assert result.image
             root = ET.fromstring(result.image.svg)
             for text in (
@@ -290,8 +293,8 @@ class DesktopTest(unittest.TestCase):
                 " ".join(_positions(root)),
             ):
                 self.assertIn("Incomplete run", text)
-                self.assertEqual("Index 3" in text, n == 2)
-                self.assertEqual("stopped at line 14" in text, n == 2)
+                self.assertEqual("Index 3" in text, step_number == 2)
+                self.assertEqual("stopped at line 14" in text, step_number == 2)
 
     def test_width_budget(self) -> None:
         """Uses the host budget for wrapping without enlarging cells."""
@@ -405,13 +408,13 @@ class DesktopTest(unittest.TestCase):
         """A host cannot widen array rows beyond the default budget."""
         frame = core.Frame("f", "main", {"data": core.Reference("a")})
         row = core.ObjectState("int[]", (java.Primitive("int", 1),) * 50)
-        t = core.Trace(
+        trace = core.Trace(
             "java", (core.Snapshot((core.Thread("t", (frame,)),), {"a": row}),)
         )
-        default = _view(t, 1)
+        default = _view(trace, 1)
         self.assertLessEqual(int(default.attrib["width"]), 1216)
         self.assertGreater(int(default.attrib["width"]), 928)
-        self.assertEqual(_positions(default), _positions(_view(t, 1, 3000)))
+        self.assertEqual(_positions(default), _positions(_view(trace, 1, 3000)))
 
     def test_independent_outer_arrays(self) -> None:
         """Groups whole arrays while preserving vertical rows and order."""

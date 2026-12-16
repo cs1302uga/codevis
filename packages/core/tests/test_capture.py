@@ -247,11 +247,15 @@ class ComparisonTest(unittest.TestCase):
             Returns:
                 A snapshot with one active frame.
             """
-            a = core.Reference(node)
-            c = core.Reference(other)
-            frame = core.Frame(call, "run", {"a": a, "b": a, "c": c})
+            first_ref = core.Reference(node)
+            second_ref = core.Reference(other)
+            frame = core.Frame(
+                call, "run", {"a": first_ref, "b": first_ref, "c": second_ref}
+            )
             heap = {
-                node: core.ObjectState("Node", {"next": a, "child": c}),
+                node: core.ObjectState(
+                    "Node", {"next": first_ref, "child": second_ref}
+                ),
                 other: core.ObjectState("Node", core.Omitted("depth")),
             }
             return core.Snapshot((core.Thread(thread, (frame,)),), heap)
@@ -267,11 +271,11 @@ class ComparisonTest(unittest.TestCase):
             expected, observations(core.Trace("java", (renamed, renamed)))
         )
         frame = second.threads[0].frames[0]
-        a, c = core.Reference("A"), core.Reference("B")
+        first_ref, second_ref = core.Reference("A"), core.Reference("B")
         for names in (
-            {"a": a, "b": c, "c": c},
-            {"a": c, "b": c, "c": a},
-            {"b": a, "a": a, "c": c},
+            {"a": first_ref, "b": second_ref, "c": second_ref},
+            {"a": second_ref, "b": second_ref, "c": first_ref},
+            {"b": first_ref, "a": first_ref, "c": second_ref},
         ):
             changed = dataclasses.replace(frame, locals=names)
             last = dataclasses.replace(
@@ -319,14 +323,14 @@ class ComparisonTest(unittest.TestCase):
         """Detects swapped steps and reordered calls."""
         outer = core.Frame("x", "outer", {})
         inner = core.Frame("y", "inner", {})
-        a = core.Snapshot((core.Thread("T", (outer,)),), {})
-        b = core.Snapshot((core.Thread("T", (outer, inner)),), {})
-        c = core.Snapshot((core.Thread("T", (inner, outer)),), {})
+        outer_only = core.Snapshot((core.Thread("T", (outer,)),), {})
+        nested = core.Snapshot((core.Thread("T", (outer, inner)),), {})
+        reversed_frames = core.Snapshot((core.Thread("T", (inner, outer)),), {})
         self.assertNotEqual(
-            observations(core.Trace("java", (a, b))),
-            observations(core.Trace("java", (b, a))),
+            observations(core.Trace("java", (outer_only, nested))),
+            observations(core.Trace("java", (nested, outer_only))),
         )
         self.assertNotEqual(
-            observations(core.Trace("java", (b,))),
-            observations(core.Trace("java", (c,))),
+            observations(core.Trace("java", (nested,))),
+            observations(core.Trace("java", (reversed_frames,))),
         )

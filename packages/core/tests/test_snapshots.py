@@ -14,18 +14,22 @@ class SnapshotTest(unittest.TestCase):
 
     def test_java_mutation_then_reassignment(self) -> None:
         """Keeps the old array unchanged when aliases mutate and separate."""
-        a = core.Reference("A")
-        b = core.Reference("B")
+        first_ref = core.Reference("A")
+        second_ref = core.Reference("B")
         steps = []
-        for line, target, number in [(4, a, 10), (5, a, 20), (6, b, 20)]:
-            value = java.Primitive("int", number)
-            objects = {"A": core.ObjectState("int[]", (value,))}
-            if target == b:
-                objects["B"] = core.ObjectState("int[]", (value,))
+        for line, target, number in [
+            (4, first_ref, 10),
+            (5, first_ref, 20),
+            (6, second_ref, 20),
+        ]:
+            counter = java.Primitive("int", number)
+            objects = {"A": core.ObjectState("int[]", (counter,))}
+            if target == second_ref:
+                objects["B"] = core.ObjectState("int[]", (counter,))
             frame = core.Frame(
                 "f1",
                 "Main.main",
-                {"a": target, "b": core.Reference("A"), "n": value},
+                {"a": target, "b": core.Reference("A"), "n": counter},
                 file="Main.java",
                 line=line,
             )
@@ -41,16 +45,18 @@ class SnapshotTest(unittest.TestCase):
         self.assertEqual(left.contents, (java.Primitive("int", 20),))
         self.assertEqual(right.contents, left.contents)
         old = trace.snapshot(1)
-        n = old.threads[0].frames[0].locals["n"]
-        self.assertEqual(n, java.Primitive("int", 10))
-        self.assertEqual(old.resolve(a).contents, (n,))
-        self.assertEqual(trace.snapshot(2).resolve(a).contents, left.contents)
+        local_number = old.threads[0].frames[0].locals["n"]
+        self.assertEqual(local_number, java.Primitive("int", 10))
+        self.assertEqual(old.resolve(first_ref).contents, (local_number,))
+        self.assertEqual(
+            trace.snapshot(2).resolve(first_ref).contents, left.contents
+        )
         with self.assertRaises(TypeError):
-            old.resolve(n)
+            old.resolve(local_number)
 
     def test_primitive_payloads(self) -> None:
         """Rejects coercion, integer overflow and imprecise floating values."""
-        for name, value in (
+        for name, binding in (
             ("byte", -128),
             ("short", 32767),
             ("int", 0),
@@ -61,8 +67,8 @@ class SnapshotTest(unittest.TestCase):
             ("double", "7ff8000000000042"),
         ):
             with self.subTest(name=name):
-                self.assertEqual(java.Primitive(name, value).value, value)
-        for name, value in (
+                self.assertEqual(java.Primitive(name, binding).value, binding)
+        for name, binding in (
             ("int", True),
             ("boolean", 1),
             ("long", 2**63),
@@ -73,7 +79,7 @@ class SnapshotTest(unittest.TestCase):
             ("Object", 42),
         ):
             with self.subTest(name=name), self.assertRaises(ValueError):
-                java.Primitive(name, value)
+                java.Primitive(name, binding)
         with self.assertRaises(ValueError):
             python.Integer(True)
 
@@ -104,8 +110,10 @@ class SnapshotTest(unittest.TestCase):
             [["call1"], ["call1", "call2"], ["call1"], ["call1", "call3"]],
         )
         snapshot = trace.snapshot(2)
-        n = snapshot.threads[0].frames[-1].locals["n"]
-        self.assertEqual(snapshot.resolve(n).contents, python.Integer(10))
+        local_number = snapshot.threads[0].frames[-1].locals["n"]
+        self.assertEqual(
+            snapshot.resolve(local_number).contents, python.Integer(10)
+        )
         if not isinstance(left.contents, tuple):
             self.fail("Expected list elements")
         self.assertEqual(snapshot.resolve(left.contents[1]), left)
@@ -131,17 +139,17 @@ class SnapshotTest(unittest.TestCase):
                 ),
             ),
         )
-        shared, a, b = inspect_pair(trace, 2)
+        shared, first_state, second_state = inspect_pair(trace, 2)
         self.assertTrue(shared)
-        self.assertEqual(a.contents, core.Omitted("capture_limit"))
-        self.assertEqual(b.contents, a.contents)
+        self.assertEqual(first_state.contents, core.Omitted("capture_limit"))
+        self.assertEqual(second_state.contents, first_state.contents)
         with self.assertRaisesRegex(ValueError, "o1"):
             core.Snapshot(threads, {})
 
     def test_handle_after_gap(self) -> None:
         """Distinguishes confirmed handle reuse from an observation gap."""
         first = core.Reference.from_handle("42", generation=0)
-        value = core.ObjectState("Cell", {"n": java.Primitive("int", 7)})
+        cell = core.ObjectState("Cell", {"n": java.Primitive("int", 7)})
 
         def recorded(ref: core.Reference) -> core.Snapshot:
             """Records two aliases to a cell.
@@ -154,7 +162,7 @@ class SnapshotTest(unittest.TestCase):
             """
             frame = core.Frame("main", "main", {"a": ref, "b": ref})
             return core.Snapshot(
-                (core.Thread("t", (frame,)),), {ref.object_id: value}
+                (core.Thread("t", (frame,)),), {ref.object_id: cell}
             )
 
         start = recorded(first)
@@ -166,10 +174,10 @@ class SnapshotTest(unittest.TestCase):
             with self.subTest(generation=generation):
                 later = core.Reference.from_handle("42", generation)
                 trace = core.Trace("java", (start, gap, recorded(later)))
-                self.assertEqual(inspect_pair(trace, 3), (True, value, value))
+                self.assertEqual(inspect_pair(trace, 3), (True, cell, cell))
                 self.assertEqual(first == later, same)
                 if same:
-                    self.assertEqual(trace.snapshot(3).resolve(first), value)
+                    self.assertEqual(trace.snapshot(3).resolve(first), cell)
                 else:
                     with self.assertRaises(KeyError):
                         trace.snapshot(3).resolve(first)
@@ -225,20 +233,22 @@ class SnapshotTest(unittest.TestCase):
 
     def test_threads_and_steps(self) -> None:
         """Preserves thread order and rejects duplicate or moved calls."""
-        a = core.Thread("a", (core.Frame("x", "run", {}),))
-        b = core.Thread("b", (core.Frame("y", "run", {}),))
-        start = core.Snapshot((a, b), {})
-        end = core.Snapshot((b, a), {})
+        first_thread = core.Thread("a", (core.Frame("x", "run", {}),))
+        second_thread = core.Thread("b", (core.Frame("y", "run", {}),))
+        start = core.Snapshot((first_thread, second_thread), {})
+        end = core.Snapshot((second_thread, first_thread), {})
         trace = core.Trace("java", (start, end))
-        self.assertEqual(trace.snapshot(2).threads, (b, a))
+        self.assertEqual(
+            trace.snapshot(2).threads, (second_thread, first_thread)
+        )
         for invalid in (-1, 0, 3):
             with self.assertRaises(IndexError):
                 trace.snapshot(invalid)
         with self.assertRaisesRegex(ValueError, "thread"):
-            core.Snapshot((a, a), {})
-        moved = core.Thread("b", a.frames)
+            core.Snapshot((first_thread, first_thread), {})
+        moved = core.Thread("b", first_thread.frames)
         with self.assertRaisesRegex(ValueError, "invocation"):
-            core.Snapshot((a, moved), {})
+            core.Snapshot((first_thread, moved), {})
         with self.assertRaisesRegex(ValueError, "invocation"):
             core.Trace("java", (start, core.Snapshot((moved,), {})))
 

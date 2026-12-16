@@ -20,7 +20,15 @@ from codevis import _preview
 
 
 class _Tracer:
-    """Records calls and holds selected jobs until released or cancelled."""
+    """Records calls and holds selected jobs until released or cancelled.
+
+    Attributes:
+        calls: Source names recorded when each job begins.
+        stopped: Running jobs that observed cancellation.
+        other: Signals that the other job has started.
+        release: Allows the other job to finish.
+        running: Synchronizes the running job with the test before close.
+    """
 
     def __init__(self) -> None:
         """Starts with no calls and separate gates for each session."""
@@ -241,14 +249,14 @@ class SessionTest(unittest.TestCase):
 
         renderer.render.side_effect = draw
         jobs = [self.job, codevis.Job.from_text("second")]
-        a, b = session.visualize_all(jobs)
-        self.assertIsNotNone(a.image)
-        self.assertIs(b.trace, seen[1])
-        self.assertIn("cancel", b.reason or "")
-        self.assertIsNone(b.image)
-        assert b.render_result
-        self.assertEqual(b.render_result.status, "failed")
-        self.assertEqual([a.trace, b.trace], seen)
+        first_result, second_result = session.visualize_all(jobs)
+        self.assertIsNotNone(first_result.image)
+        self.assertIs(second_result.trace, seen[1])
+        self.assertIn("cancel", second_result.reason or "")
+        self.assertIsNone(second_result.image)
+        assert second_result.render_result
+        self.assertEqual(second_result.render_result.status, "failed")
+        self.assertEqual([first_result.trace, second_result.trace], seen)
         hits = self._session().trace_all(jobs)
         self.assertTrue(all(hit.cached for hit in hits))
         self.assertEqual([hit.trace for hit in hits], seen)

@@ -80,9 +80,9 @@ class Admission(unittest.TestCase):
                 continue
             opts = SessionOptions(**{key: default * 2})
             self.assertEqual(opts.resolve(None)[key], default * 2)
-            for value in (None, default):
-                resolved = opts.resolve(TraceOptions(**{key: value}))
-                self.assertEqual(resolved, builtins | {key: value})
+            for limit in (None, default):
+                resolved = opts.resolve(TraceOptions(**{key: limit}))
+                self.assertEqual(resolved, builtins | {key: limit})
             for bad in (0, -1, True, 0.5):
                 with self.assertRaises((ValueError, TypeError)):
                     TraceOptions(**{key: bad})
@@ -144,31 +144,31 @@ class Admission(unittest.TestCase):
 
     def test_validation(self) -> None:
         """Rejects an entire batch before compilation if a file vanished."""
-        with tempfile.TemporaryDirectory() as d, Session() as s:
-            path = Path(d) / "Demo.java"
+        with tempfile.TemporaryDirectory() as temp_dir, Session() as session:
+            path = Path(temp_dir) / "Demo.java"
             path.write_text(_SOURCE, encoding="utf-8")
             job = Job.from_file(path)
             path.unlink()
             with mock.patch("subprocess.Popen") as launch:
                 with self.assertRaises(FileNotFoundError):
-                    s.trace_all([Job.from_text(_SOURCE), job])
+                    session.trace_all([Job.from_text(_SOURCE), job])
                 with self.assertRaises(ValueError):
-                    s.breakpoints(
+                    session.breakpoints(
                         Job.from_text(
                             _SOURCE, options=TraceOptions(all_breakpoints=False)
                         )
                     )
                 with self.assertRaises(java.DiscoveryError) as failed:
-                    s.breakpoints(
+                    session.breakpoints(
                         Job.from_text("// --- ../Out.java ---\n" + _SOURCE)
                     )
                 self.assertEqual(
                     failed.exception.result.reason, "compile_error"
                 )
                 launch.assert_not_called()
-        s.close()
+        session.close()
         with self.assertRaises(RuntimeError):
-            s.trace(Job.from_text(_SOURCE))
+            session.trace(Job.from_text(_SOURCE))
 
 
 class Live(unittest.TestCase):
@@ -186,8 +186,8 @@ class Live(unittest.TestCase):
     public static void main(String[] args) { }
 }
 """
-        with tempfile.TemporaryDirectory() as d, Session() as s:
-            marker = Path(d) / "written"
+        with tempfile.TemporaryDirectory() as temp_dir, Session() as session:
+            marker = Path(temp_dir) / "written"
             job = Job.from_text(source)
             with mock.patch.dict(
                 os.environ, {"JAVA_TOOL_OPTIONS": f'-Dmarker="{marker}"'}
@@ -195,7 +195,7 @@ class Live(unittest.TestCase):
                 with mock.patch(
                     "subprocess.Popen", wraps=subprocess.Popen
                 ) as launch:
-                    locs = s.breakpoints(job)
+                    locs = session.breakpoints(job)
                 self.assertEqual(launch.call_count, 1)
                 args = launch.call_args.args[0]
                 self.assertEqual(Path(args[0]).stem, "javac")
@@ -203,16 +203,16 @@ class Live(unittest.TestCase):
                 self.assertEqual(args[args.index("-processorpath") + 1], "")
                 self.assertIn(("Probe.java", 8), locs)
                 self.assertFalse(marker.exists())
-                self.assertEqual(s.trace(job).status, "completed")
+                self.assertEqual(session.trace(job).status, "completed")
                 self.assertEqual(marker.read_bytes(), b"hit")
 
     def test_order(self) -> None:
         """Separates invocation lifetimes, local values and output prefixes."""
         result = java.trace(_SOURCE, options=_ALL)
         self.assertEqual(result.status, "completed", result.diagnostics)
-        c = result.capture
-        assert c
-        calls = [step.threads[0][1] for step in c.steps]
+        capture = result.capture
+        assert capture
+        calls = [step.threads[0][1] for step in capture.steps]
         self.assertEqual([f[-1][4] for f in calls], [6, 3, 3, 7, 8, 8])
         self.assertEqual(len({f[0][0] for f in calls}), 1)
         self.assertNotEqual(calls[1][-1][0], calls[2][-1][0])
@@ -225,10 +225,13 @@ class Live(unittest.TestCase):
             ("declared", "int", False, ("primitive", "int", 22)),
         )
         self.assertEqual(
-            c.steps[-1].cause, ("method_exit", calls[0][0][0], True)
+            capture.steps[-1].cause, ("method_exit", calls[0][0][0], True)
         )
         self.assertEqual(
-            ["".join(c.stdout[0][: s.visible_chunks[0]]) for s in c.steps],
+            [
+                "".join(capture.stdout[0][: s.visible_chunks[0]])
+                for s in capture.steps
+            ],
             [""] * 4 + ["22", "22"],
         )
         self.assertEqual(result.guest_exit_code, 0)
@@ -646,16 +649,18 @@ public class Gap {
             options=TraceOptions(all_breakpoints=True, breakpoints=(4,)),
         )
         self.assertEqual(result.reason, "guest_exception")
-        c = result.capture
-        assert c
-        self.assertEqual([s.threads[0][1][-1][4] for s in c.steps], [4, 7, 5])
-        inner = c.steps[1].threads[0][1][-1][0]
+        capture = result.capture
+        assert capture
         self.assertEqual(
-            [s.cause for s in c.steps],
+            [s.threads[0][1][-1][4] for s in capture.steps], [4, 7, 5]
+        )
+        inner = capture.steps[1].threads[0][1][-1][0]
+        self.assertEqual(
+            [s.cause for s in capture.steps],
             [("line_step",), ("method_exit", inner, False), ("exception",)],
         )
-        self.assertEqual(c.steps[-1].visible_chunks[1], 0)
-        self.assertIn("IllegalStateException", "".join(c.stderr[0]))
+        self.assertEqual(capture.steps[-1].visible_chunks[1], 0)
+        self.assertIn("IllegalStateException", "".join(capture.stderr[0]))
 
     def test_outcomes(self) -> None:
         """Distinguishes return, exit, throw and a neighbor's compile error."""
@@ -666,8 +671,8 @@ public class Gap {
             Job.from_text(_EXIT, args=(arg,)) for arg in ("", "0", "1", "throw")
         ]
         jobs.insert(2, Job.from_text(bad))
-        with Session(SessionOptions(max_jvms=2)) as s:
-            results = s.trace_all(jobs)
+        with Session(SessionOptions(max_jvms=2)) as session:
+            results = session.trace_all(jobs)
         self.assertEqual(
             [x.reason for x in results],
             [None, None, "compile_error", "guest_exit", "guest_exception"],
@@ -803,7 +808,7 @@ public class Gap {
 
     def test_limits(self) -> None:
         """Retains a prefix, an empty recording or no recording by phase."""
-        with Session() as s:
+        with Session() as session:
             jobs = [
                 Job.from_text(
                     _SOURCE,
@@ -816,7 +821,7 @@ public class Gap {
                     ("max_output_bytes", 1),
                 )
             ]
-            partial, empty, absent, truncated = s.trace_all(jobs)
+            partial, empty, absent, truncated = session.trace_all(jobs)
         self.assertEqual(partial.reason, "snapshot_limit")
         assert partial.capture and empty.capture and truncated.capture
         self.assertEqual(len(partial.capture.steps), 5)
@@ -849,10 +854,10 @@ public class Gap {
 """
         result = java.trace(src, options=TraceOptions(multithread=True))
         self.assertEqual(result.status, "completed", result.diagnostics)
-        c = result.capture
-        assert c and c.multithread
+        capture = result.capture
+        assert capture and capture.multithread
         names = {}
-        for step in c.steps:
+        for step in capture.steps:
             assert step.thread_details
             self.assertIn(step.triggering_thread_id, step.thread_details)
             self.assertEqual(
@@ -872,7 +877,7 @@ public class Gap {
                     name == "main" for name, _ in step.thread_details.values()
                 )
                 == 2
-                for step in c.steps
+                for step in capture.steps
             )
         )
         self.assertTrue(
@@ -880,7 +885,7 @@ public class Gap {
                 s.cause == ("thread_death",)
                 and s.triggering_thread_id == child
                 and not dict(s.threads)[child]
-                for s in c.steps
+                for s in capture.steps
             )
         )
 
@@ -894,20 +899,20 @@ public class Gap {
 }
 """
         with (
-            tempfile.TemporaryDirectory() as d,
+            tempfile.TemporaryDirectory() as temp_dir,
             ThreadPoolExecutor(1) as pool,
-            Session(SessionOptions(max_jvms=1, timeout_ms=None)) as s,
+            Session(SessionOptions(max_jvms=1, timeout_ms=None)) as session,
         ):
-            first, second = (Path(d) / n for n in ("first", "second"))
+            first, second = (Path(temp_dir) / n for n in ("first", "second"))
             jobs = tuple(
                 Job.from_text(src, args=(str(p),)) for p in (first, second)
             )
-            batch = pool.submit(s.trace_all, jobs)
+            batch = pool.submit(session.trace_all, jobs)
             end = time.monotonic() + 10
             while not first.exists() and time.monotonic() < end:
                 time.sleep(0.02)
             self.assertTrue(first.exists())
-            s.close()
+            session.close()
             running, queued = batch.result()
             self.assertEqual(running.status, "cancelled")
             self.assertIsNone(running.guest_exit_code)
@@ -940,11 +945,11 @@ public class Gap {
                     ),
                 )
                 self.assertEqual(result.status, "completed", result.diagnostics)
-                c = result.capture
-                assert c
-                self.assertEqual("".join(c.stdout[0]), "ok")
+                capture = result.capture
+                assert capture
+                self.assertEqual("".join(capture.stdout[0]), "ok")
                 self.assertIn(
-                    "".join(c.stderr[0]), (notice + "\n", notice + "\r\n")
+                    "".join(capture.stderr[0]), (notice + "\n", notice + "\r\n")
                 )
 
     def test_empty_entry(self) -> None:
@@ -963,8 +968,8 @@ public class Gap {
                 {"all_breakpoints": True},
             )
         ]
-        with Session() as s:
-            final, filtered, limited = s.trace_all(jobs)
+        with Session() as session:
+            final, filtered, limited = session.trace_all(jobs)
         for result in (final, filtered, limited):
             self.assertEqual(result.context.counters["snapshotsCaptured"], 1)
             assert result.capture
@@ -990,8 +995,8 @@ public class Gap {
             source = _NESTED.replace("throw new IllegalStateException();", body)
             jobs.append(Job.from_text(source))
         jobs.append(Job.from_text(jobs[0].source or "", options=_ALL))
-        with Session() as s:
-            results = s.trace_all(jobs)
+        with Session() as session:
+            results = session.trace_all(jobs)
         self.assertEqual(
             [x.reason for x in results],
             [None, None, None, "guest_exception", None],
@@ -1005,10 +1010,14 @@ public class Gap {
             ([True], [False, True], [False], [False], [False, True]),
             strict=True,
         ):
-            c = result.capture
-            assert c
+            capture = result.capture
+            assert capture
             self.assertEqual(
-                [s.cause[2] for s in c.steps if s.cause[0] == "method_exit"],
+                [
+                    s.cause[2]
+                    for s in capture.steps
+                    if s.cause[0] == "method_exit"
+                ],
                 flags,
             )
 
@@ -1037,18 +1046,18 @@ public class Gap {
                     options=TraceOptions(breakpoints=("Other.java:4",)),
                 )
             )
-        with Session() as s:
-            results = s.trace_all(jobs)
-        for x in results:
-            self.assertEqual(x.status, "completed", x.diagnostics)
-            c = x.capture
-            assert c
-            self.assertEqual(len(c.steps), 1)
+        with Session() as session:
+            results = session.trace_all(jobs)
+        for result in results:
+            self.assertEqual(result.status, "completed", result.diagnostics)
+            capture = result.capture
+            assert capture
+            self.assertEqual(len(capture.steps), 1)
             self.assertEqual(
-                c.steps[0].threads[0][1][-1][3:], ("Other.java", 4)
+                capture.steps[0].threads[0][1][-1][3:], ("Other.java", 4)
             )
-            self.assertEqual(c.steps[0].visible_chunks, (0, 0))
-            self.assertEqual("".join(c.stdout[0]).strip(), "42")
+            self.assertEqual(capture.steps[0].visible_chunks, (0, 0))
+            self.assertEqual("".join(capture.stdout[0]).strip(), "42")
 
     def test_timeout(self) -> None:
         """A finite tracing deadline interrupts a guest waiting for exit."""
@@ -1072,7 +1081,7 @@ public class Gap {
     def test_compiler_evidence(self) -> None:
         """Requires a compiler stack for a heap stop, beyond a numeric exit."""
         heap = b"java.lang.OutOfMemoryError: Java heap space\n"
-        for data, reason in (
+        for compiler_output, reason in (
             (b"", "compile_error"),
             (heap, "compile_error"),
             (
@@ -1081,11 +1090,11 @@ public class Gap {
                 "compiler_heap_limit",
             ),
         ):
-            with Session() as s, mock.patch("subprocess.Popen") as launch:
+            with Session() as session, mock.patch("subprocess.Popen") as launch:
                 compiler = launch.return_value.__enter__.return_value
-                compiler.communicate.return_value = (data, None)
+                compiler.communicate.return_value = (compiler_output, None)
                 compiler.returncode = 3
-                result = s.trace(Job.from_text(_SOURCE))
+                result = session.trace(Job.from_text(_SOURCE))
                 self.assertEqual(result.reason, reason)
                 if reason == "compiler_heap_limit":
                     self.assertIn("512 MiB", result.diagnostics[0])
@@ -1108,16 +1117,16 @@ public class Gap {
 '''
         qualified = "package a /* comment */ .\n b;\n" + _SOURCE
         with Session() as session:
-            for source, file, line in (
+            for source, source_file, line in (
                 (block, "Demo.java", 7),
                 (qualified, "a/b/Demo.java", 9),
             ):
                 job = Job.from_text(source)
-                self.assertIn((file, line), session.breakpoints(job))
+                self.assertIn((source_file, line), session.breakpoints(job))
                 result = session.trace(job)
                 self.assertEqual(result.status, "completed", result.diagnostics)
-                self.assertEqual(result.context.entry_file, file)
-                self.assertEqual(result.context.sources, {file: source})
+                self.assertEqual(result.context.entry_file, source_file)
+                self.assertEqual(result.context.sources, {source_file: source})
 
     def test_unicode_source(self) -> None:
         """Resolves escaped Java keywords without rewriting the source."""

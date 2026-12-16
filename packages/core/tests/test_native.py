@@ -59,10 +59,10 @@ class NativeTest(unittest.TestCase):
         """Reads the interrupted fixture without borrowing earlier state."""
         trace = native.load(_EXAMPLE)
         self.assertEqual(len(trace.steps), 3)
-        shared, a, b = inspect_pair(trace, 3)
+        shared, first_state, second_state = inspect_pair(trace, 3)
         self.assertTrue(shared)
-        self.assertEqual(a.contents, core.Omitted("capture_limit"))
-        self.assertEqual(b.contents, a.contents)
+        self.assertEqual(first_state.contents, core.Omitted("capture_limit"))
+        self.assertEqual(second_state.contents, first_state.contents)
         self.assertEqual(
             trace.snapshot(2).resolve(core.Reference("o1")).contents,
             (java.Primitive("int", 10),),
@@ -86,29 +86,29 @@ class NativeTest(unittest.TestCase):
 
     def test_write_independent_recording(self) -> None:
         """Inspects wire types and facts with the standard JSON parser."""
-        data = json.loads(native.dumps(_constructed()))
-        self.assertEqual(data["format"], "codevis.trace")
-        self.assertEqual(data["version"], {"major": 1, "minor": 0})
-        self.assertEqual(data["required_features"], [])
-        self.assertEqual(data["language"], "java")
+        document = json.loads(native.dumps(_constructed()))
+        self.assertEqual(document["format"], "codevis.trace")
+        self.assertEqual(document["version"], {"major": 1, "minor": 0})
+        self.assertEqual(document["required_features"], [])
+        self.assertEqual(document["language"], "java")
         self.assertEqual(
-            data["provenance"], {"producer": "test", "version": "3"}
+            document["provenance"], {"producer": "test", "version": "3"}
         )
-        (step,) = data["steps"]
+        (step,) = document["steps"]
         self.assertEqual(
             step["input"], {"kind": "exact", "unit": "byte", "position": 5}
         )
         self.assertEqual(step["visible_chunks"], {"stdout": 1, "stderr": 0})
         self.assertEqual(
-            data["streams"]["stdout"],
+            document["streams"]["stdout"],
             {"chunks": ["A", "B"], "truncated": False},
         )
         self.assertEqual(
-            data["streams"]["stderr"],
+            document["streams"]["stderr"],
             {"chunks": ["warning"], "truncated": True},
         )
         self.assertEqual(
-            data["capture"],
+            document["capture"],
             {
                 "completeness": "incomplete",
                 "stop_reason": "cancelled",
@@ -120,7 +120,7 @@ class NativeTest(unittest.TestCase):
             },
         )
         self.assertEqual(
-            data["guest_outcome"],
+            document["guest_outcome"],
             {"kind": "uncaught_exception", "type": "Error"},
         )
         self.assertEqual(
@@ -134,19 +134,20 @@ class NativeTest(unittest.TestCase):
             slots["c"], {"kind": "null", "type": "java.lang.Object"}
         )
         self.assertEqual(slots["d"], {"kind": "unavailable"})
-        for name, kind, value in (
+        for name, kind, payload in (
             ("large", "long", "9223372036854775807"),
             ("zero", "float", "80000000"),
             ("nan", "double", "7ff8000000000042"),
         ):
             self.assertEqual(
-                slots[name], {"kind": "primitive", "type": kind, "value": value}
+                slots[name],
+                {"kind": "primitive", "type": kind, "value": payload},
             )
 
     def test_read_numeric_payloads_and_cursors(self) -> None:
         """Reads exact bits and distinguishes equally numbered cursor kinds."""
-        data = json.loads(_EXAMPLE.read_bytes())
-        step = data["steps"][2]
+        document = json.loads(_EXAMPLE.read_bytes())
+        step = document["steps"][2]
         step["threads"][0]["frames"][0]["locals"].update(
             {
                 "large": {
@@ -167,12 +168,12 @@ class NativeTest(unittest.TestCase):
             }
         )
         for kind in ("exact", "upper_bound"):
-            data["capture"]["final_input"] = {
+            document["capture"]["final_input"] = {
                 "kind": kind,
                 "unit": "byte",
                 "position": 5,
             }
-            trace = native.loads(json.dumps(data))
+            trace = native.loads(json.dumps(document))
             self.assertEqual(
                 trace.final_input, core.InputCursor(kind, 5, "byte")
             )
@@ -189,9 +190,9 @@ class NativeTest(unittest.TestCase):
     def test_python_integer_and_none(self) -> None:
         """Preserves a large Python integer and None through separate paths."""
         digits = "1" + "0" * 5000
-        data = json.loads(_EXAMPLE.read_bytes())
-        data["language"] = "python"
-        step = data["steps"][0]
+        document = json.loads(_EXAMPLE.read_bytes())
+        document["language"] = "python"
+        step = document["steps"][0]
         step["objects"] = {
             "n": {"kind": "integer", "type": "int", "value": digits}
         }
@@ -200,8 +201,8 @@ class NativeTest(unittest.TestCase):
             "b": {"kind": "ref", "id": "n"},
             "empty": {"kind": "none"},
         }
-        data["steps"] = [step]
-        trace = native.loads(json.dumps(data))
+        document["steps"] = [step]
+        trace = native.loads(json.dumps(document))
         self.assertEqual(
             inspect_pair(trace, 1)[1].contents, python.Integer(10**5000)
         )
@@ -259,19 +260,19 @@ class NativeTest(unittest.TestCase):
 
     def test_scoped_extensions_and_edit(self) -> None:
         """Keeps optional fields in place and refuses an unsafe ID change."""
-        data = json.loads(_EXAMPLE.read_bytes())
-        data["version"]["minor"] = 1
+        document = json.loads(_EXAMPLE.read_bytes())
+        document["version"]["minor"] = 1
         extension = {
             "example.org/teaching": {"highlight": "o1", "tags": [1, None, "x"]}
         }
-        step = data["steps"][2]
+        step = document["steps"][2]
         step["extensions"] = extension
         step["objects"]["o1"]["extensions"] = extension
         step["threads"][0]["frames"][0]["extensions"] = extension
-        data["extensions"] = {"example.org/display": {"mode": "demo"}}
-        trace = native.loads(json.dumps(data))
+        document["extensions"] = {"example.org/display": {"mode": "demo"}}
+        trace = native.loads(json.dumps(document))
         self.assertEqual(
-            json.loads(native.dumps(dataclasses.replace(trace))), data
+            json.loads(native.dumps(dataclasses.replace(trace))), document
         )
         # Consistently rename every known ID. The opaque highlight still
         # points to the old ID, so even this edit needs permission.
@@ -281,9 +282,9 @@ class NativeTest(unittest.TestCase):
             frame = thread.frames[0]
             names = {
                 key: core.Reference("x")
-                if isinstance(value, core.Reference)
-                else value
-                for key, value in frame.locals.items()
+                if isinstance(binding, core.Reference)
+                else binding
+                for key, binding in frame.locals.items()
             }
             new_frame = dataclasses.replace(frame, locals=names)
             changed.append(
@@ -312,7 +313,7 @@ class NativeTest(unittest.TestCase):
 
     def test_malformed_native(self) -> None:
         """Rejects corrupt known records without trying another format."""
-        for keys, value in (
+        for keys, replacement in (
             (("steps", 2, "objects"), {}),
             (("steps", 2, "visible_chunks", "stdout"), 3),
             (("steps", 2, "visible_chunks", "stdout"), True),
@@ -332,12 +333,12 @@ class NativeTest(unittest.TestCase):
             (("required_features",), {}),
             (("language",), "python"),
         ):
-            with self.subTest(keys=keys, value=value):
+            with self.subTest(keys=keys, value=replacement):
                 doc = json.loads(_EXAMPLE.read_bytes())
                 target = doc
                 for key in keys[:-1]:
                     target = target[key]
-                target[keys[-1]] = value
+                target[keys[-1]] = replacement
                 with self.assertRaises(ValueError) as caught:
                     native.loads(json.dumps(doc))
                 self.assertNotIsInstance(

@@ -52,20 +52,20 @@ class ModernTest(unittest.TestCase):
             doc: Ordinary modern document that must fail validation.
             message: Expected diagnostic pattern.
         """
-        data = json.dumps(doc).encode()
+        modern_bytes = json.dumps(doc).encode()
         with tempfile.TemporaryDirectory() as directory:
             path = pathlib.Path(directory) / "input.json"
-            path.write_bytes(data)
+            path.write_bytes(modern_bytes)
             for fmt in (None, "modern"):
                 with (
                     self.subTest(format=fmt, api="loads"),
                     self.assertRaisesRegex(ValueError, message),
                 ):
-                    core.loads(data, format=fmt)
+                    core.loads(modern_bytes, format=fmt)
                 with self.subTest(format=fmt, api="load"):
                     with self.assertRaisesRegex(ValueError, message):
                         core.load(path, format=fmt)
-                    self.assertEqual(path.read_bytes(), data)
+                    self.assertEqual(path.read_bytes(), modern_bytes)
             self.assertEqual(list(path.parent.iterdir()), [path])
 
     def test_person(self) -> None:
@@ -168,8 +168,8 @@ class ModernTest(unittest.TestCase):
         """Checks the scalar wire records independently before reloading."""
         for path in (_PERSON, _COMPLEX):
             trace = core.load(path)
-            data = native.dumps(trace)
-            objects = json.loads(data)["steps"][-1]["objects"]
+            native_bytes = native.dumps(trace)
+            objects = json.loads(native_bytes)["steps"][-1]["objects"]
             if path == _PERSON:
                 self.assertEqual(
                     objects["89"],
@@ -193,7 +193,7 @@ class ModernTest(unittest.TestCase):
                     },
                 )
             self.assertEqual(
-                observations(core.loads(data)), observations(trace)
+                observations(core.loads(native_bytes)), observations(trace)
             )
 
     def test_missing_observations(self) -> None:
@@ -232,10 +232,13 @@ class ModernTest(unittest.TestCase):
 
     def test_group_order_and_streams(self) -> None:
         """Orders by step first and keeps cumulative output once."""
-        a, b = _step(line=10), _step(line=2)
-        a.update(step=1, stdout="A", stdinOffset=3)
-        b.update(step=9, stdout="AB", stderr="Exception in thread main")
-        doc = {"format": "modern", "breakpoints": {"2": [b], "10": a}}
+        line_ten, line_two = _step(line=10), _step(line=2)
+        line_ten.update(step=1, stdout="A", stdinOffset=3)
+        line_two.update(step=9, stdout="AB", stderr="Exception in thread main")
+        doc = {
+            "format": "modern",
+            "breakpoints": {"2": [line_two], "10": line_ten},
+        }
         trace = core.loads(json.dumps(doc))
         self.assertEqual(trace.snapshot(1).threads[0].frames[0].line, 10)
         self.assertEqual(trace.snapshot(1).input.kind, "upper_bound")
@@ -261,14 +264,14 @@ class ModernTest(unittest.TestCase):
 
     def test_missing_group_order(self) -> None:
         """Requires shared order before comparing streams or call lifetimes."""
-        a = _step(line=5)
-        a["stdout"] = "AB"
-        a["callStack"][0]["methodName"] = "<clinit>"
-        b = _step(line=7) | {"stdout": "A"}
+        line_five = _step(line=5)
+        line_five["stdout"] = "AB"
+        line_five["callStack"][0]["methodName"] = "<clinit>"
+        line_seven = _step(line=7) | {"stdout": "A"}
         for first, last in (
-            (a, b),
-            (a | {"step": 1}, b),
-            (a | {"step": 1}, b | {"step": 1}),
+            (line_five, line_seven),
+            (line_five | {"step": 1}, line_seven),
+            (line_five | {"step": 1}, line_seven | {"step": 1}),
         ):
             groups = {"5": [first], "B.java:7": last}
             for order in (groups, dict(reversed(groups.items()))):

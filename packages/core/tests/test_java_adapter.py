@@ -196,11 +196,11 @@ class JavaAdapterTest(unittest.TestCase):
 
     def test_invalid_declarations(self) -> None:
         """Rejects malformed, contradictory and misplaced declarations."""
-        value = ("primitive", "int", 7)
+        counter = ("primitive", "int", 7)
         for binding, message in (
-            (("declared", " ", None, value), "declared Java type"),
-            (("declared", "int", 1, value), "boolean final flag"),
-            (("declared", "long", False, value), "Declared type disagrees"),
+            (("declared", " ", None, counter), "declared Java type"),
+            (("declared", "int", 1, counter), "boolean final flag"),
+            (("declared", "long", False, counter), "Declared type disagrees"),
             (
                 ("declared", "Box", None, ("null", "Other")),
                 "Declared type disagrees",
@@ -216,7 +216,7 @@ class JavaAdapterTest(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, message),
             ):
                 java.adapt(result)
-        element = ("declared", "int", True, value)
+        element = ("declared", "int", True, counter)
         heap = examples.Heap(items=("array", "int[]", (element,)))
         source = examples.Recording((examples.Step(heap, {}),))
         with self.assertRaisesRegex(ValueError, "Invalid Java slot"):
@@ -286,9 +286,13 @@ class JavaAdapterTest(unittest.TestCase):
                 self.assertTrue(step.aliases(first, alias))
                 self.assertFalse(step.aliases(first, other))
                 for ref in (first, other):
-                    obj = step.resolve(ref)
-                    self.assertEqual(obj.type_name, "java.lang.String")
-                    self.assertEqual(obj.contents, java.String(text))
+                    resolved_object = step.resolve(ref)
+                    self.assertEqual(
+                        resolved_object.type_name, "java.lang.String"
+                    )
+                    self.assertEqual(
+                        resolved_object.contents, java.String(text)
+                    )
 
     def test_boxed_primitives(self) -> None:
         """Preserves wrapper identities and exact payloads through reload."""
@@ -303,7 +307,10 @@ class JavaAdapterTest(unittest.TestCase):
             ("Double", "double", "7ff8000000000042"),
         )
         heap = examples.Heap(
-            {key: ("box", wrapper, value) for wrapper, key, value in cases}
+            {
+                key: ("box", wrapper, primitive)
+                for wrapper, key, primitive in cases
+            }
         )
         fields: dict[str, java.Slot] = {
             f"C.{key}Value": ("ref", key) for key in heap
@@ -320,12 +327,14 @@ class JavaAdapterTest(unittest.TestCase):
                 self.assertEqual(
                     step.statics["C.amount"], java.Primitive("int", 42)
                 )
-                for wrapper, key, value in cases:
+                for wrapper, key, primitive in cases:
                     ref = step.statics[f"C.{key}Value"]
                     self.assertEqual(ref, core.Reference(key))
-                    obj = step.resolve(ref)
-                    self.assertEqual(obj.type_name, wrapper)
-                    self.assertEqual(obj.contents, java.Primitive(key, value))
+                    boxed_object = step.resolve(ref)
+                    self.assertEqual(boxed_object.type_name, wrapper)
+                    self.assertEqual(
+                        boxed_object.contents, java.Primitive(key, primitive)
+                    )
 
     def test_invalid_scalar_objects(self) -> None:
         """Rejects incompatible types and lossy scalar payloads."""
