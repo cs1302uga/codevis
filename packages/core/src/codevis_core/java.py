@@ -29,23 +29,25 @@ class Primitive:
         Raises:
             ValueError: The type is unknown or the payload does not fit.
         """
-        value = self.value
+        payload = self.value
         if self.type_name in _SIGNED_WIDTHS:
             bound = 1 << (_SIGNED_WIDTHS[self.type_name] - 1)
-            if type(value) is int and -bound <= value < bound:
+            if type(payload) is int and -bound <= payload < bound:
                 return
-        elif self.type_name == "boolean" and type(value) is bool:
+        elif self.type_name == "boolean" and type(payload) is bool:
             return
-        elif isinstance(value, str):
+        elif isinstance(payload, str):
             if (
                 self.type_name == "char"
-                and len(value) == 1
-                and ord(value) <= 65535
+                and len(payload) == 1
+                and ord(payload) <= 65535
             ):
                 return
             if self.type_name in ("float", "double"):
                 digits = 8 if self.type_name == "float" else 16
-                if len(value) == digits and re.fullmatch("[0-9a-fA-F]+", value):
+                if len(payload) == digits and re.fullmatch(
+                    "[0-9a-fA-F]+", payload
+                ):
                     return
         raise ValueError(f"Invalid Java primitive for {self.type_name!r}")
 
@@ -413,8 +415,8 @@ def _value(slot: Slot) -> core.Value:
             return core.Reference(target)
         case ("uncertain", handle):
             return core.UncertainReference(handle)
-        case ("primitive", name, value):
-            return Primitive(name, value)
+        case ("primitive", name, primitive_payload):
+            return Primitive(name, primitive_payload)
         case ("null", name):
             return Null(name)
         case ("omitted", reason):
@@ -477,13 +479,15 @@ def _state(state: State) -> core.ObjectState:
             for entry in entries:
                 if not isinstance(entry, tuple) or len(entry) != 2:
                     raise ValueError("Expected a Java map key and value")
-                key, value = entry
-                pairs.append((_value(key), _value(value)))
+                key, mapped_slot = entry
+                pairs.append((_value(key), _value(mapped_slot)))
             return core.ObjectState(name, Map(tuple(pairs)))
         case ("string", name, text):
             return core.ObjectState(name, String(text))
-        case ("box", str() as name, value):
-            return core.ObjectState(name, Primitive(box_type(name), value))
+        case ("box", str() as name, boxed_payload):
+            return core.ObjectState(
+                name, Primitive(box_type(name), boxed_payload)
+            )
         case ("lambda", name, sam, captured):
             method = Lambda(sam)
             if captured is None:
@@ -516,10 +520,10 @@ def _frame(record: Call) -> core.Frame:
     Raises:
         ValueError: A declaration contradicts its value or the call is invalid.
     """
-    call, method, bindings, file, line = record
+    call, method, bindings, source_file, line = record
     values, declarations = _fields(bindings)
     return core.Frame(
-        call, method, values, file, line, declarations=declarations
+        call, method, values, source_file, line, declarations=declarations
     )
 
 
@@ -612,7 +616,7 @@ def adapt(result: Result) -> AdaptedResult:
     messages = result.diagnostics
     quality = result.label_quality
     if not isinstance(messages, tuple) or not all(
-        isinstance(item, str) for item in messages
+        isinstance(message, str) for message in messages
     ):
         raise TypeError("Expected a tuple of diagnostics")
     if quality is not None and not isinstance(quality, str):

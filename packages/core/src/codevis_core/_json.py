@@ -36,11 +36,11 @@ def _invalid_number(token: str) -> None:
     raise ValueError(f"Invalid JSON number {token}")
 
 
-def array(value: Any) -> list:
+def array(raw: Any) -> list:
     """Validates a JSON array without coercing strings or objects.
 
     Args:
-        value: Parsed input.
+        raw: Parsed input.
 
     Returns:
         The validated list.
@@ -48,16 +48,16 @@ def array(value: Any) -> list:
     Raises:
         TypeError: The input is not an array.
     """
-    if not isinstance(value, list):
+    if not isinstance(raw, list):
         raise TypeError("Expected a JSON array")
-    return value
+    return raw
 
 
-def record(value: Any) -> _Record:
+def record(raw: Any) -> _Record:
     """Checks the container for a record or a map with arbitrary keys.
 
     Args:
-        value: Parsed input.
+        raw: Parsed input.
 
     Returns:
         The validated object.
@@ -65,16 +65,16 @@ def record(value: Any) -> _Record:
     Raises:
         TypeError: The input is not an object.
     """
-    if not isinstance(value, dict):
+    if not isinstance(raw, dict):
         raise TypeError("Expected a JSON object")
-    return value
+    return raw
 
 
-def parse(data: bytes | str) -> tuple[Any, bytes]:
+def parse(encoded_document: bytes | str) -> tuple[Any, bytes]:
     """Parses UTF-8 JSON once, rejecting duplicate keys at every level.
 
     Args:
-        data: Original bytes or decoded text.
+        encoded_document: Original bytes or decoded text.
 
     Returns:
         The top-level value and original bytes for compatible resaves.
@@ -83,9 +83,13 @@ def parse(data: bytes | str) -> tuple[Any, bytes]:
         TypeError: Input is neither bytes nor text.
         ValueError: The encoding or document is invalid.
     """
-    if not isinstance(data, (bytes, str)):
+    if not isinstance(encoded_document, (bytes, str)):
         raise TypeError("Expected UTF-8 bytes or text")
-    original = data.encode() if isinstance(data, str) else data
+    original = (
+        encoded_document.encode()
+        if isinstance(encoded_document, str)
+        else encoded_document
+    )
     doc = json.loads(
         original.decode("utf-8"),
         object_pairs_hook=_unique,

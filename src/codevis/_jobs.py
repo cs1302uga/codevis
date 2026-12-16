@@ -58,9 +58,9 @@ class TraceOptions:
             raise TypeError("Pass source_roots as a sequence of directories")
         roots = tuple(pathlib.Path(root) for root in self.source_roots)
         object.__setattr__(self, "source_roots", roots)
-        for key, value in vars(self).items():
+        for key, component in vars(self).items():
             if key != "source_roots" and (
-                type(value) is not int or not 0 < value < 2**31
+                type(component) is not int or not 0 < component < 2**31
             ):
                 raise ValueError(f"{key} must be a positive 32-bit integer")
 

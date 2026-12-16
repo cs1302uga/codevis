@@ -188,19 +188,22 @@ def _destination(args: argparse.Namespace) -> pathlib.Path | None:
         if os.environ.get("CODEVIS_PREVIEW_JAR"):
             inputs.append(pathlib.Path(os.environ["CODEVIS_PREVIEW_JAR"]))
         if target.suffix.lower() == ".java" or any(
-            item.exists() and target.samefile(item) for item in inputs
+            input_path.exists() and target.samefile(input_path)
+            for input_path in inputs
         ):
             raise OSError(f"Refusing to overwrite input {target}")
     return target
 
 
-def _write(data: bytes, target: pathlib.Path | None, force: bool) -> None:
+def _write(
+    payload: bytes, target: pathlib.Path | None, should_overwrite: bool
+) -> None:
     """Flushes stdout or publishes a staged file without partial replacement.
 
     Args:
-        data: Complete document or image bytes.
+        payload: Complete document or image bytes.
         target: File path or None for stdout.
-        force: Allow replacing an existing destination.
+        should_overwrite: Allow replacing an existing destination.
 
     Raises:
         BrokenPipeError: The stdout consumer closed the pipe.
@@ -209,7 +212,7 @@ def _write(data: bytes, target: pathlib.Path | None, force: bool) -> None:
     """
     if target is None:
         try:
-            remaining = memoryview(data)
+            remaining = memoryview(payload)
             while remaining:
                 written = sys.stdout.buffer.write(remaining)
                 if not written:
@@ -226,9 +229,9 @@ def _write(data: bytes, target: pathlib.Path | None, force: bool) -> None:
     with tempfile.NamedTemporaryFile(
         dir=target.parent, delete_on_close=False
     ) as stage:
-        stage.write(data)
+        stage.write(payload)
         stage.close()
-        if force:
+        if should_overwrite:
             os.replace(stage.name, target)
         else:
             os.link(stage.name, target)
@@ -239,7 +242,7 @@ def _recover(
     target: pathlib.Path | None,
     *,
     step: int = 1,
-    data: bytes | None = None,
+    native_bytes: bytes | None = None,
 ) -> None:
     """Attempts one private native save without rerunning a guest.
 
@@ -247,10 +250,10 @@ def _recover(
         trace: Validated observations from the original execution.
         target: Requested file or None when writing to stdout.
         step: Preferred snapshot for the suggested retry.
-        data: Original native bytes when already prepared for delivery.
+        native_bytes: Original native bytes when already prepared for delivery.
     """
-    if data is None:
-        data = native.dumps(trace)
+    if native_bytes is None:
+        native_bytes = native.dumps(trace)
     folders = [None] if target is None else [target.parent, None]
     for folder in folders:
         try:
@@ -264,7 +267,7 @@ def _recover(
                     # Windows requires closing the handle before removal.
                     path = pathlib.Path(recovery.name)
                     cleanup.callback(path.unlink, missing_ok=True)
-                    recovery.write(data)
+                    recovery.write(native_bytes)
                 cleanup.pop_all()
         except OSError as exc:
             print(f"Recovery failed: {exc}", file=sys.stderr)
@@ -568,9 +571,9 @@ def _execute(args: argparse.Namespace, guest: list[str]) -> int:
     if args.command == "visualize":
         status = _draw(args, result.trace, target)
         return status or (1 if result.failure else 0)
-    data = native.dumps(result.trace)
+    native_bytes = native.dumps(result.trace)
     try:
-        payload = data
+        payload = native_bytes
         if args.format == "modern":
             losses = _losses(result.trace)
             if losses:
@@ -583,7 +586,7 @@ def _execute(args: argparse.Namespace, guest: list[str]) -> int:
         _write(payload, target, args.force)
     except (OSError, KeyboardInterrupt) as exc:
         print(f"Trace delivery failed: {exc}", file=sys.stderr)
-        _recover(result.trace, target, data=data)
+        _recover(result.trace, target, native_bytes=native_bytes)
         if isinstance(exc, KeyboardInterrupt):
             raise
         return 3

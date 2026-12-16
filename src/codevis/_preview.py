@@ -102,9 +102,9 @@ def neighbor_roots(files: tuple[pathlib.Path, ...]) -> tuple[pathlib.Path, ...]:
         OSError: An input is unreadable.
     """
     roots = {}
-    for file in files:
-        parent = file.resolve(strict=True).parent
-        code = _LITERAL.sub(" ", file.read_text(encoding="utf-8"))
+    for source_path in files:
+        parent = source_path.resolve(strict=True).parent
+        code = _LITERAL.sub(" ", source_path.read_text(encoding="utf-8"))
         package = _PACKAGE.search(code)
         if package:
             parts = package[1].split(".")
@@ -115,13 +115,13 @@ def neighbor_roots(files: tuple[pathlib.Path, ...]) -> tuple[pathlib.Path, ...]:
 
 
 def _source(
-    job: _jobs.Job, *, listing: bool = False
+    job: _jobs.Job, *, is_listing: bool = False
 ) -> tuple[bytes, str | None]:
     """Streams text or bundles files so Python never infers source roots.
 
     Args:
         job: Explicit text or the files to compile together.
-        listing: Keep a single file unwrapped for accurate line numbers.
+        is_listing: Keep a single file unwrapped for accurate line numbers.
 
     Returns:
         UTF-8 payload and the logical name of a single unwrapped file.
@@ -167,7 +167,7 @@ def _source(
             )
         order.remove(entry)
         order.insert(0, entry)
-    if listing and len(order) == 1:
+    if is_listing and len(order) == 1:
         # A single bundle header counts as a source line in the listing.
         return files[order[0]].encode(), order[0]
     bundle = "\n".join(f"// --- {name} ---\n{files[name]}" for name in order)
@@ -175,14 +175,14 @@ def _source(
 
 
 def _stream(
-    observed: core.OutputStream, final: str, truncated: bool
+    observed: core.OutputStream, final: str, is_truncated: bool
 ) -> core.OutputStream:
     """Retains post-snapshot bytes without advancing any step's boundary.
 
     Args:
         observed: Output already committed at steps.
         final: Cumulative stream at termination.
-        truncated: Whether the engine stopped at this stream's limit.
+        is_truncated: Whether the engine stopped at this stream's limit.
 
     Returns:
         The retained stream with any suffix in a separate chunk.
@@ -195,7 +195,7 @@ def _stream(
         raise ValueError("Inconsistent preview output")
     suffix = final[len(prefix) :]
     return core.OutputStream(
-        observed.chunks + ((suffix,) if suffix else ()), truncated
+        observed.chunks + ((suffix,) if suffix else ()), is_truncated
     )
 
 
@@ -273,13 +273,13 @@ def _adapt(
         stop = "limit"
     else:
         stop = "tracer_failure"
-    capped = reason == "output_limit"
+    is_capped = reason == "output_limit"
     budget = job.options.max_output_bytes
     err = result["stderr"]
     notice = notice.rstrip("\n") + (
         "\r\n" if err.startswith(notice.rstrip("\n") + "\r\n") else "\n"
     )
-    if capped and notice.startswith(err):
+    if is_capped and notice.startswith(err):
         err = ""
     else:
         err = err.removeprefix(notice)
@@ -304,10 +304,10 @@ def _adapt(
         stdout=_stream(
             raw.stdout,
             result["stdout"],
-            capped and counts["stdoutBytes"] >= budget,
+            is_capped and counts["stdoutBytes"] >= budget,
         ),
         stderr=_stream(
-            raw.stderr, err, capped and counts["stderrBytes"] >= budget
+            raw.stderr, err, is_capped and counts["stderrBytes"] >= budget
         ),
     )
     return _jobs.TraceResult(trace, tuple(diagnostics), reason, _modern=modern)
@@ -394,13 +394,13 @@ def prepare(
     java, jar, roots, env, _ = engine
     # Discovered sources can be absent from the engine's source inventory.
     initial = jar.stat() if identify and not roots else None
-    with jar.open("rb") as file:
+    with jar.open("rb") as jar_stream:
         # Check identity by handle, but compare timestamps only path to path.
         if initial is not None and not os.path.samestat(
-            initial, os.fstat(file.fileno())
+            initial, os.fstat(jar_stream.fileno())
         ):
             initial = None
-        digest = hashlib.file_digest(file, "sha256").hexdigest()
+        digest = hashlib.file_digest(jar_stream, "sha256").hexdigest()
     identity = None
     if initial is not None:
         try:
@@ -460,16 +460,21 @@ def prepare(
     return identity, execute
 
 
-def _stamp(info: os.stat_result) -> tuple[int, int, int, int]:
+def _stamp(file_stat: os.stat_result) -> tuple[int, int, int, int]:
     """Identifies an installed artifact across build checks.
 
     Args:
-        info: Metadata from an open file or its path.
+        file_stat: Metadata from an open file or its path.
 
     Returns:
         Device, file identity and change timestamps.
     """
-    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns
+    return (
+        file_stat.st_dev,
+        file_stat.st_ino,
+        file_stat.st_ctime_ns,
+        file_stat.st_mtime_ns,
+    )
 
 
 def _stamps(paths: list[pathlib.Path]) -> list[tuple[int, int, int, int]]:
@@ -593,8 +598,8 @@ def _launch(
     budgets = [
         f"--{key.replace('_', '-')}={getattr(options, key)}" for key in LIMITS
     ]
-    with tempfile.TemporaryDirectory() as tmp:
-        stdin = pathlib.Path(tmp) / "stdin"
+    with tempfile.TemporaryDirectory() as temp_dir:
+        stdin = pathlib.Path(temp_dir) / "stdin"
         stdin.write_bytes(job.stdin.encode())
         command = [
             java,
@@ -651,12 +656,12 @@ def _launch(
 
 
 def _locations(
-    data: bytes, filename: str | None
+    listing_bytes: bytes, filename: str | None
 ) -> tuple[_jobs.Breakpoint, ...]:
     """Reads executable rows without deriving locations from source text.
 
     Args:
-        data: Preview engine JSON for every listed source line.
+        listing_bytes: Preview engine JSON for every listed source line.
         filename: Logical name when the engine leaves a single file unnamed.
 
     Returns:
@@ -666,7 +671,7 @@ def _locations(
         TypeError: The engine did not return an array.
         ValueError: The document or a location is malformed.
     """
-    rows = json.loads(data)
+    rows = json.loads(listing_bytes)
     if not isinstance(rows, list):
         raise TypeError("Expected an array of breakpoint rows")
     locations = []
@@ -678,13 +683,15 @@ def _locations(
             raise ValueError("Invalid breakpoint flag")
         if not row["validBreakpoint"]:
             continue
-        file = row.get("file")
+        source_file = row.get("file")
         line = row.get("lineNumber")
-        if file is not None and (not isinstance(file, str) or not file.strip()):
+        if source_file is not None and (
+            not isinstance(source_file, str) or not source_file.strip()
+        ):
             raise ValueError("Invalid breakpoint file")
         if type(line) is not int or line < 1:
             raise ValueError("Invalid breakpoint line")
-        locations.append(_jobs.Breakpoint(file or filename, line))
+        locations.append(_jobs.Breakpoint(source_file or filename, line))
     return tuple(locations)
 
 
@@ -701,7 +708,7 @@ def breakpoints(job: _jobs.Job) -> _jobs.BreakpointResult:
         OSError: An input file or executable is unavailable.
         ValueError: The preview configuration or source selection is invalid.
     """
-    source, filename = _source(job, listing=True)
+    source, filename = _source(job, is_listing=True)
     options = job.options
     java, jar, roots, env, notice = _engine(options)
     file_count = len(job.files)

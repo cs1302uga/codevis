@@ -79,8 +79,8 @@ def _key(job: _jobs.Job, identity: _jobs.CacheIdentity) -> str:
         "stdin": job.stdin,
         "options": vars(job.options),
     }
-    data = json.dumps(settings, default=str, sort_keys=True).encode()
-    return hashlib.sha256(data).hexdigest()
+    settings_bytes = json.dumps(settings, default=str, sort_keys=True).encode()
+    return hashlib.sha256(settings_bytes).hexdigest()
 
 
 @contextlib.contextmanager
@@ -97,13 +97,16 @@ def _locked(directory: pathlib.Path) -> Generator[None]:
         OSError: The directory is unsafe or the lock is unavailable.
     """
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = directory.lstat()
+    directory_stat = directory.lstat()
     if (
         directory.is_symlink()
         or directory.is_junction()
         or (
             os.name != "nt"
-            and (info.st_uid != os.getuid() or info.st_mode & 0o077)
+            and (
+                directory_stat.st_uid != os.getuid()
+                or directory_stat.st_mode & 0o077
+            )
         )
     ):
         raise OSError("Expected a private cache directory")
@@ -138,20 +141,20 @@ def _read(
     try:
         if not stat.S_ISREG(path.lstat().st_mode):
             raise OSError("Expected a regular cache entry")
-        data = path.read_bytes()
+        entry_bytes = path.read_bytes()
     except FileNotFoundError:
         return None
-    return _decode(path, data, identity)
+    return _decode(path, entry_bytes, identity)
 
 
 def _decode(
-    path: pathlib.Path, data: bytes, identity: _jobs.CacheIdentity | None
+    path: pathlib.Path, entry_bytes: bytes, identity: _jobs.CacheIdentity | None
 ) -> _jobs.TraceResult:
     """Checks a retained record without running or resolving its guest.
 
     Args:
         path: Entry location bound to the checksum.
-        data: Complete stored bytes.
+        entry_bytes: Complete stored bytes.
         identity: Matching builds and inputs, absent for inspection.
 
     Returns:
@@ -162,7 +165,7 @@ def _decode(
         KeyError: Required metadata is missing.
         TypeError: A record has the wrong shape.
     """
-    checksum, _, payload = data.partition(b"\n")
+    checksum, _, payload = entry_bytes.partition(b"\n")
     if checksum != _checksum(path, payload):
         raise ValueError("Cache checksum mismatch")
     entry = json.loads(payload)
@@ -285,8 +288,8 @@ def _prepare(
     if root is None:
         return Request(execute)
     if not isinstance(identity, _jobs.CacheIdentity) or not all(
-        isinstance(value, str) and value.strip()
-        for value in vars(identity).values()
+        isinstance(component, str) and component.strip()
+        for component in vars(identity).values()
     ):
         reason = (
             "preview source discovery cannot verify dependencies"
@@ -400,9 +403,9 @@ def _entries(root: pathlib.Path) -> Generator[tuple[pathlib.Path, int]]:
     """
     for path in sorted(root.iterdir()):
         if path.suffix == ".entry" and _KEY.fullmatch(path.stem):
-            info = path.lstat()
-            if stat.S_ISREG(info.st_mode):
-                yield path, info.st_size
+            entry_stat = path.lstat()
+            if stat.S_ISREG(entry_stat.st_mode):
+                yield path, entry_stat.st_size
 
 
 def inspect_cache(cache_dir: _jobs.PathInput) -> tuple[CacheEntry, ...]:
