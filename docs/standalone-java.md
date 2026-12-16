@@ -320,9 +320,13 @@ across all its files. Discovery and jobs that skip the parser count zero.
 The session keeps the last result and starts a replacement only when
 another job needs one.
 
-Idle workers count toward `max_jvms`. The session releases them when
-another job needs capacity. With one slot, the worker exits before the
-guest starts. Closing the session also reaps its idle workers.
+Concurrent calls to `breakpoints`, `trace` and `trace_all` share the same
+`max_jvms` limit within a session. Idle workers count toward that limit.
+The session releases them when another job needs capacity. With one slot,
+the compiler exits before analysis and any declaration worker exits before
+the guest starts. The next compilation waits for the current job to finish
+cleanup. Discovery runs only the compiler. Closing the session also reaps
+its idle workers.
 
 Each analysis gets a fresh five-second allowance by default
 (`analysis_timeout_ms=5000`), including startup for a new worker.
