@@ -1066,7 +1066,13 @@ class Frames:
             self._can_read_pool = bool(vm.command(1, 17).take(20)[19])
         if not self._can_read_pool:
             return unknown
-        pool_reply = vm.command(2, 18, request)
+        try:
+            pool_reply = vm.command(2, 18, request)
+        except _wire.ProtocolError as error:
+            # NOT_IMPLEMENTED or ABSENT_INFORMATION for this optional query.
+            if error.args not in ((99,), (101,)):
+                raise
+            return unknown
         constant_count = pool_reply.num(4)
         pool_size_bytes = pool_reply.num(4)
         try:

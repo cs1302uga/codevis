@@ -171,6 +171,9 @@ the receiver field from the suspended object. An unbound reference such
 as `String::length` has an empty field set. These ordinary field records
 use the runtime interface name with a `λ` suffix. They require no lambda
 feature on their own. Each reported field counts toward `max_elements`.
+If the JVM cannot provide the generated class's constant pool, the
+tracer keeps the object ID and reports its contents as unavailable.
+Guest execution can continue without this metadata.
 
 ### Linked collections and boxed primitives
 

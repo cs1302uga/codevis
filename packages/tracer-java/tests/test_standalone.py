@@ -727,13 +727,18 @@ public class Actions {
             self.assertEqual(
                 first.objects[title[1]], ("string", "java.lang.String", "piano")
             )
-            self.assertEqual(first.objects[bound[1]][0], "fields")
+            self.assertEqual(
+                first.objects[bound[1]][:2],
+                ("fields", "java.util.function.IntSupplierλ"),
+            )
             self.assertEqual(
                 first.objects[bound[1]][2],
                 {"arg$1": ("declared", "java.lang.String", True, title)},
             )
-            self.assertEqual(first.objects[length[1]][0], "fields")
-            self.assertEqual(first.objects[length[1]][2], {})
+            self.assertEqual(
+                first.objects[length[1]],
+                ("fields", "java.util.function.ToIntFunctionλ", {}),
+            )
             for reference, expected in (
                 (count, "int getAsInt() { return title.length(); }"),
                 (
@@ -748,6 +753,84 @@ public class Actions {
                     self.assertEqual(record[:2], ("lambda", "lambda"))
                     self.assertEqual(" ".join(record[2].split()), expected)
                     self.assertIsNone(record[3])
+
+    def test_lambda_reachability(self) -> None:
+        """Only an observed receiver adds its target to the snapshot."""
+        source = """import java.util.function.IntSupplier;
+public class Kept {
+    static IntSupplier action() {
+        String hidden = new String("extra");
+        return () -> hidden.length();
+    }
+    public static void main(String[] args) {
+        IntSupplier bound = new String("abc")::length;
+        IntSupplier count = action();
+        System.out.print(bound.getAsInt() + count.getAsInt());
+    }
+}
+"""
+        options = java.TraceOptions(breakpoints=(10,))
+        result = java.trace(source, options=options)
+        self.assertEqual(result.status, "completed", result.diagnostics)
+        self.assertEqual(result.label_quality, "resolved")
+        assert result.capture
+        (step,) = result.capture.steps
+        locals_by_name = step.threads[0][1][-1][2]
+        bound = locals_by_name["bound"][3]
+        count = locals_by_name["count"][3]
+        receiver = step.objects[bound[1]][2]["arg$1"][3]
+        self.assertEqual(receiver[0], "ref")
+        self.assertEqual(
+            step.objects[receiver[1]], ("string", "java.lang.String", "abc")
+        )
+        method = step.objects[count[1]]
+        self.assertEqual(method[:2], ("lambda", "lambda"))
+        self.assertIn("hidden.length()", method[2])
+        self.assertIsNone(method[3])
+        self.assertEqual(
+            set(step.objects),
+            {locals_by_name["args"][3][1], bound[1], count[1], receiver[1]},
+        )
+
+        command = _wire.Connection.command
+
+        def missing_pool(
+            connection: _wire.Connection,
+            group: int,
+            command_id: int,
+            *args: Any,
+            **kwargs: Any,
+        ) -> _source.Reader:
+            """Simulates absent constant pool metadata on a live connection.
+
+            Args:
+                connection: Guest debugger connection.
+                group: Command set number.
+                command_id: Command within the set.
+                *args: Original command payload.
+                **kwargs: Reply limits.
+
+            Returns:
+                The real reply for all other commands.
+
+            Raises:
+                ProtocolError: The pool is absent or another command failed.
+            """
+            if (group, command_id) == (2, 18):
+                raise _wire.ProtocolError(101)
+            return command(connection, group, command_id, *args, **kwargs)
+
+        with mock.patch.object(_wire.Connection, "command", missing_pool):
+            fallback = java.trace(source, options=options)
+        self.assertEqual(fallback.status, "completed", fallback.diagnostics)
+        assert fallback.capture
+        self.assertEqual("".join(fallback.capture.stdout[0]), "8")
+        (step,) = fallback.capture.steps
+        for name in ("bound", "count"):
+            reference = step.threads[0][1][-1][2][name][3]
+            self.assertEqual(
+                step.objects[reference[1]], ("unavailable", "lambda")
+            )
 
     def test_lambda_ambiguity(self) -> None:
         """Rejects a shared line and keeps a real lambda$ method's receiver."""
