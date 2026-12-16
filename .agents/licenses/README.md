@@ -6,12 +6,12 @@ one file per row, including files bundled with a skill. Share a license
 file between rows only if it covers each file.
 
 - Use the asset's exact repository-relative path. For original work, use
-  `First-party` as the source. Record `NOASSERTION` and `None` until the
-  project adopts a license. Revisit those rows when it does.
+  `First-party` as the source, `MIT` as the SPDX identifier and `LICENSE`
+  as the path to the [project license](../../LICENSE).
 - For imported work, record the upstream HTTPS URL followed by a space
   and the pinned tag or commit. Preserve the upstream author and SPDX
   expression. Record modifications or write `Unmodified`.
-- Keep each license verbatim in `.agents/licenses/<asset-name>.LICENSE`.
+- Keep each upstream license verbatim in `.agents/licenses/<asset-name>.LICENSE`.
   Retain accompanying notices, copyright headers and any additional
   license texts. Use distinct filenames for different versions or terms.
   Keep older notices while covered files remain. Never replace upstream

@@ -3,6 +3,14 @@ name = "codevis"
 version = "0.0.0"
 description = "Python and command-line interfaces for Codevis"
 readme = "README.md"
+authors = [
+    { name = "Michael E. Cotterell", email = "mepcotterell@gmail.com" },
+]
+maintainers = [
+    { name = "Michael E. Cotterell", email = "mepcotterell@gmail.com" },
+]
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.14"
 dependencies = [
     "codevis-core>=0.0.0,<0.1.0",
