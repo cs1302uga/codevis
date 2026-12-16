@@ -115,7 +115,7 @@ class Admission(unittest.TestCase):
         frames = Frames(connection, SessionOptions().resolve(None))
         with (
             mock.patch.object(
-                frames, "signature", return_value="Ljava/lang/String;"
+                frames, "reference_type", return_value=(2, "Ljava/lang/String;")
             ),
             self.assertRaisesRegex(StopError, "snapshot_byte_limit"),
         ):
@@ -237,6 +237,194 @@ class Live(unittest.TestCase):
         self.assertNotEqual(one[0], two[0])
         self.assertEqual(first.cause, ("line_step",))
         self.assertEqual(second.cause, first.cause)
+
+    def test_changing_fields(self) -> None:
+        """Keeps distinct peers, static aliases and cycles across mutation."""
+        source = """public class Node {
+    static Node saved;
+    final int tag = 4;
+    private int score = 4;
+    Node peer;
+    Object[] links;
+    public static void main(String[] args) {
+        Node first = new Node();
+        Node twin = new Node();
+        Node alias = first;
+        first.peer = twin;
+        twin.links = new Object[]{alias, twin};
+        saved = alias;
+        alias.score++;
+        System.out.print(saved.score);
+    }
+}
+"""
+        result = java.trace(
+            source, options=TraceOptions(breakpoints=(11, 14, 15))
+        )
+        self.assertEqual(result.status, "completed", result.diagnostics)
+        assert result.capture
+        initial, linked, changed = result.capture.steps
+        bindings = initial.threads[0][1][-1][2]
+        first = bindings["first"]
+        twin = bindings["twin"]
+        self.assertNotEqual(first, twin)
+        self.assertEqual(first, bindings["alias"])
+        self.assertEqual(
+            initial.statics["Node.saved"],
+            ("declared", "Node", False, ("null", "Node")),
+        )
+        for step in (initial, linked, changed):
+            fields = step.objects[first[1]][2]
+            self.assertEqual(list(fields), ["tag", "score", "peer", "links"])
+            self.assertEqual(
+                fields["tag"],
+                ("declared", "int", True, ("primitive", "int", 4)),
+            )
+            self.assertEqual(fields["score"][3][2], 5 if step is changed else 4)
+            other = step.objects[twin[1]][2]
+            self.assertEqual(other["score"][3][2], 4)
+            if step is initial:
+                self.assertEqual(fields, other)
+                self.assertEqual(fields["peer"][3], ("null", "Node"))
+                continue
+            self.assertEqual(step.statics["Node.saved"][3], first)
+            self.assertEqual(fields["peer"][3], twin)
+            links = other["links"][3]
+            self.assertEqual(step.objects[links[1]][2], (first, twin))
+
+    def test_static_root_limit(self) -> None:
+        """Drops an over-budget graph while retaining its earlier state."""
+        source = """public class Chain {
+    static final Chain root = new Chain();
+    Chain next;
+    public static void main(String[] args) {
+        root.next = new Chain();
+        System.out.print(root.next);
+    }
+}
+"""
+        result = java.trace(
+            source,
+            options=TraceOptions(
+                breakpoints=(5, 6), max_heap_objects=1, remove_main_args=True
+            ),
+        )
+        self.assertEqual(result.reason, "heap_limit", result.diagnostics)
+        self.assertEqual(result.context.counters["droppedSnapshots"], 1)
+        assert result.capture
+        (step,) = result.capture.steps
+        root = step.statics["Chain.root"]
+        self.assertEqual(root[:3], ("declared", "Chain", True))
+        self.assertEqual(list(step.objects), [root[3][1]])
+        self.assertEqual(
+            step.objects[root[3][1]][2]["next"][3], ("null", "Chain")
+        )
+
+    def test_inherited_fields(self) -> None:
+        """Preserves hidden fields and qualifies statics by declaring class."""
+        source = """package sample;
+public class Child extends Parent {
+    static int last = 6;
+    int mark = 7;
+    public static void main(String[] args) {
+        Child child = new Child();
+        System.out.print(child.mark);
+    }
+}
+class Parent {
+    static int first = 5;
+    int mark = 1;
+    int shared = 2;
+}
+"""
+        result = java.trace(
+            source, options=TraceOptions(breakpoints=(7,), type_style="simple")
+        )
+        self.assertEqual(result.status, "completed", result.diagnostics)
+        assert result.capture
+        (step,) = result.capture.steps
+        self.assertEqual(
+            list(step.statics), ["sample.Child.last", "sample.Parent.first"]
+        )
+        child_id = step.threads[0][1][-1][2]["child"][1]
+        kind, name, fields = step.objects[child_id]
+        self.assertEqual((kind, name), ("fields", "Child"))
+        self.assertEqual(list(fields), ["mark", "sample.Parent.mark", "shared"])
+        self.assertEqual(
+            [binding[3][2] for binding in fields.values()], [7, 1, 2]
+        )
+
+    def test_visibility_gap(self) -> None:
+        """An object held by a library keeps its ID when observed again."""
+        source = """import java.util.concurrent.atomic.AtomicReference;
+public class Gap {
+    public static void main(String[] args) {
+        Gap node = new Gap();
+        AtomicReference<Gap> holder = new AtomicReference<>(node);
+        node = null;
+        node = holder.get();
+        System.out.print(node != null);
+    }
+}
+"""
+        result = java.trace(source, options=TraceOptions(breakpoints=(6, 7, 8)))
+        self.assertEqual(result.status, "completed", result.diagnostics)
+        assert result.capture
+        before, gap, after = result.capture.steps
+        node = before.threads[0][1][-1][2]["node"]
+        self.assertEqual(before.objects[node[1]], ("fields", "Gap", {}))
+        self.assertNotIn(node[1], gap.objects)
+        self.assertEqual(after.threads[0][1][-1][2]["node"], node)
+        self.assertEqual(after.objects[node[1]], before.objects[node[1]])
+
+    def test_initializer(self) -> None:
+        """Separates initialization from repeated calls and tracks statics."""
+        source = """public class Start {
+    static int mark = begin();
+    static int begin() {
+        return 3;
+    }
+    static void again() {
+        System.out.print(mark);
+    }
+    public static void main(String[] args) {
+        again();
+        again();
+    }
+}
+"""
+        result = java.trace(source, options=_ALL)
+        self.assertEqual(result.status, "completed", result.diagnostics)
+        assert result.capture
+        steps = result.capture.steps
+        stacks = [step.threads[0][1] for step in steps]
+        self.assertEqual(
+            [stack[-1][4] for stack in stacks],
+            [2, 4, 10, 7, 8, 11, 7, 8, 12, 12],
+        )
+        self.assertEqual(
+            [step.statics["Start.mark"][3][2] for step in steps],
+            [0] * 2 + [3] * 8,
+        )
+        roles = (
+            (0,),
+            (0, 1),
+            (2,),
+            (2, 3),
+            (2, 3),
+            (2,),
+            (2, 4),
+            (2, 4),
+            (2,),
+            (2,),
+        )
+        names = ("<clinit>", "begin", "main", "again", "again")
+        calls = {}
+        for stack, expected in zip(stacks, roles, strict=True):
+            for frame, role in zip(stack, expected, strict=True):
+                self.assertEqual(frame[1], names[role])
+                self.assertEqual(calls.setdefault(role, frame[0]), frame[0])
+        self.assertEqual(len(set(calls.values())), 5)
 
     def test_large_array(self) -> None:
         """Rejects an oversized array before requesting its contents."""
@@ -502,11 +690,13 @@ class Live(unittest.TestCase):
     def test_multithread(self) -> None:
         """Keeps thread identity even across renaming and empty stacks."""
         src = """public class Child {
+    static Thread saved;
     public static void main(String[] args) throws Exception {
         Thread child = new Thread(() -> {
             Thread.currentThread().setName("second");
             System.out.print("child");
         }, "main");
+        saved = child;
         child.start();
         child.join();
     }
@@ -530,6 +720,8 @@ class Live(unittest.TestCase):
             any(
                 step.thread_details
                 and child in step.objects
+                and step.statics.get("Child.saved")
+                == ("declared", "java.lang.Thread", False, ("ref", child))
                 and step.thread_details.get(child, (None, None))[0] == "main"
                 and sum(
                     name == "main" for name, _ in step.thread_details.values()

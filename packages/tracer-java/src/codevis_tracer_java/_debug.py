@@ -85,7 +85,7 @@ class Recording:
             self._loader = loader
         if loader != self._loader or cls in self._frames.classes:
             return
-        self._frames.classes[cls] = source
+        self._frames.prepare(cls, source)
         ref = integer(cls, vm.ref)
         vm.watch(40, b"\x04" + ref)
         if source is self._program.main:
@@ -229,7 +229,7 @@ class Recording:
             )
         step = Step(
             tuple(threads),
-            {},
+            frames.statics(),
             frames.objects,
             UNKNOWN,
             self._visible(),
@@ -316,7 +316,7 @@ class Recording:
         else:
             if event.kind == 4:
                 self.exception = typename(
-                    self._frames.signature(int(event.data))
+                    self._frames.reference_type(int(event.data))[1]
                 )
                 if tid == self._entry_thread:
                     self._wait()

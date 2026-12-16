@@ -75,11 +75,28 @@ including a successful explicit exit under default capture.
   invocation. Use `visible_chunks` for output visible at a stop. Later
   output remains available on the capture.
 
-This increment reads primitive locals, strings and arrays. Other object
-bodies are marked unavailable. Static fields, full heap inspection,
-source label analysis, logical input cursors and standalone JSON writers
-remain under development. Input text is sent as UTF-8. An unknown cursor
-gives no evidence of consumption. Use the [core adapter](java-results.md)
+Each step records locals, strings, arrays and fields of submitted classes.
+Follow a reference value through its ID in `step.objects`. Two variables
+that share an object lead to the same entry, even when a field or array
+element leads back to that object. Each step retains its own observations.
+
+The tracer reads fields without calling guest methods. It lists instance
+fields from the subclass through its submitted superclasses. If a child
+declares `mark` and hides a field of the same name in `Parent`, the two
+bindings are `mark` and `Parent.mark`. The qualifier uses the parent's
+binary name, including its package. Each field records its declared type
+and whether it is final.
+
+`step.statics` includes fields of prepared submitted classes, ordered by
+binary class name and then by declaration. Each name includes its declaring
+class, as in `Links.kept`. An object reachable only through a static field
+still counts toward the heap limit. A limit that interrupts inspection
+discards the unfinished step and preserves earlier steps.
+
+Other library object bodies remain unavailable. Source label analysis,
+logical collection views, input cursors and standalone JSON writers remain
+under development. Input text is sent as UTF-8. An unknown cursor gives
+no evidence of consumption. Use the [core adapter](java-results.md)
 separately for native trace conversion.
 
 ## Jobs and resources
