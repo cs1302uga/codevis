@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 import codevis_tracer_java as java
-from codevis_tracer_java import _frames, _model, _source, _wire
+from codevis_tracer_java import _frames, _model, _run, _source, _wire
 
 _SOURCE = """public class Demo {
     static int twice(int value) {
@@ -1047,6 +1047,47 @@ public class Gap {
         self.assertEqual(absent.phase, "source")
         self.assertEqual(truncated.capture.stdout, (("2",), True))
         self.assertEqual(truncated.reason, "output_limit")
+
+    def test_stop_before_disconnect(self) -> None:
+        """Keeps the debugger connected until the stopped guest is reaped."""
+        source = """public class Stop {
+    public static void main(String[] args) {
+        System.out.print("before");
+        System.out.print("after");
+    }
+}
+"""
+        finish = _run._finish
+        socket_states = []
+
+        def observe_cleanup(process: subprocess.Popen) -> None:
+            """Checks the connected socket at the end of guest cleanup.
+
+            Args:
+                process: Owned compiler, worker or guest.
+            """
+            finish(process)
+            if connect.called:
+                self.assertIsNotNone(process.returncode)
+                socket_states.append(connect.call_args.args[0].fileno() != -1)
+
+        with (
+            mock.patch.object(
+                _wire, "Connection", wraps=_wire.Connection
+            ) as connect,
+            mock.patch.object(_run, "_finish", side_effect=observe_cleanup),
+        ):
+            result = java.trace(
+                source,
+                options=java.TraceOptions(breakpoints=(3, 4), max_snapshots=1),
+            )
+        self.assertEqual(socket_states, [True])
+        self.assertEqual(connect.call_args.args[0].fileno(), -1)
+        self.assertEqual(result.reason, "snapshot_limit")
+        self.assertIsNone(result.guest_exit_code)
+        assert result.capture
+        self.assertEqual(len(result.capture.steps), 1)
+        self.assertEqual("".join(result.capture.stdout[0]), "before")
 
     def test_multithread(self) -> None:
         """Keeps thread identity even across renaming and empty stacks."""
