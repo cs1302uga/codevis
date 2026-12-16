@@ -511,6 +511,141 @@ class Parent {
             [binding[3][2] for binding in fields.values()], [7, 1, 2]
         )
 
+    def test_linked_collections(self) -> None:
+        """Keeps ordered pairs, aliases and cycles without exposing nodes."""
+        source = """import java.util.*;
+public class Shelf {
+    public static void main(String[] args) {
+        var ids = new LinkedHashSet<Object>();
+        var labels = new LinkedHashMap<Object, Object>();
+        Integer shared = 17;
+        String key = "z";
+        String copy = new String("z");
+        ids.add(shared);
+        ids.add(5);
+        ids.add(copy);
+        ids.add(null);
+        labels.put(key, shared);
+        labels.put("a", null);
+        labels.put(null, labels);
+        System.out.print(labels.size());
+    }
+}
+"""
+        jobs = [
+            java.Job.from_text(
+                source,
+                options=java.TraceOptions(
+                    breakpoints=(9, 16), remove_main_args=True, **settings
+                ),
+            )
+            # One frame, five locals, two boxes, four members and six map slots.
+            for settings in (
+                {"max_elements": 18},
+                {"inspection": "FIELDS"},
+                {"max_elements": 17},
+            )
+        ]
+        with java.Session() as session:
+            single = session.trace(jobs[0])
+            batch, raw, limited = session.trace_all(jobs)
+        set_type = "java.util.LinkedHashSet"
+        map_type = "java.util.LinkedHashMap"
+        for result in (single, batch, raw):
+            self.assertEqual(result.status, "completed", result.diagnostics)
+            assert result.capture
+            empty, filled = result.capture.steps
+            self.assertEqual(
+                [step.threads[0][1][-1][4] for step in result.capture.steps],
+                [9, 16],
+            )
+            if result is raw:
+                for type_name in (set_type, map_type, "java.lang.Integer"):
+                    self.assertIn(
+                        ("unavailable", type_name), filled.objects.values()
+                    )
+                continue
+            binding_by_name = filled.threads[0][1][-1][2]
+            ids, labels, shared, key, copy = (
+                binding_by_name[name][3]
+                for name in ("ids", "labels", "shared", "key", "copy")
+            )
+            self.assertEqual(empty.objects[ids[1]], ("set", set_type, ()))
+            self.assertEqual(empty.objects[labels[1]], ("map", map_type, ()))
+            self.assertNotEqual(key, copy)
+            for reference in (key, copy):
+                self.assertEqual(
+                    filled.objects[reference[1]],
+                    ("string", "java.lang.String", "z"),
+                )
+            null = ("null", "java.lang.Object")
+            _, five, _, _ = filled.objects[ids[1]][2]
+            self.assertEqual(
+                filled.objects[ids[1]],
+                ("set", set_type, (shared, five, copy, null)),
+            )
+            for reference, expected in ((shared, 17), (five, 5)):
+                self.assertEqual(
+                    filled.objects[reference[1]],
+                    ("box", "java.lang.Integer", expected),
+                )
+            second_key = filled.objects[labels[1]][2][1][0]
+            self.assertEqual(
+                filled.objects[second_key[1]],
+                ("string", "java.lang.String", "a"),
+            )
+            pairs = ((key, shared), (second_key, null), (null, labels))
+            self.assertEqual(
+                filled.objects[labels[1]], ("map", map_type, pairs)
+            )
+            references = (ids, labels, key, copy, shared, five, second_key)
+            self.assertEqual({ref[0] for ref in references}, {"ref"})
+            self.assertEqual(
+                set(filled.objects), {ref[1] for ref in references}
+            )
+            self.assertEqual(len(filled.objects), 7)
+        self.assertEqual(limited.status, "stopped")
+        self.assertEqual(limited.reason, "element_limit")
+        assert limited.capture
+        (retained,) = limited.capture.steps
+        self.assertEqual(retained.threads[0][1][-1][4], 9)
+        self.assertIn(("map", map_type, ()), retained.objects.values())
+
+    def test_boxed_elements(self) -> None:
+        """Preserves all wrapper payloads, including floating-point bits."""
+        source = """import java.util.*;
+public class Boxes {
+    public static void main(String[] args) {
+        var members = new LinkedHashSet<Object>();
+        Collections.addAll(members, true, (byte)-8, 'x', (short)-3,
+                           -1, 8L, 0.1f, -0.0d);
+        System.out.print(members.size());
+    }
+}
+"""
+        result = java.trace(
+            source,
+            options=java.TraceOptions(breakpoints=(7,), type_style="simple"),
+        )
+        self.assertEqual(result.status, "completed", result.diagnostics)
+        assert result.capture
+        (step,) = result.capture.steps
+        members = step.threads[0][1][-1][2]["members"][3]
+        elements = step.objects[members[1]][2]
+        self.assertEqual(
+            [step.objects[reference[1]] for reference in elements],
+            [
+                ("box", "Boolean", True),
+                ("box", "Byte", -8),
+                ("box", "Character", "x"),
+                ("box", "Short", -3),
+                ("box", "Integer", -1),
+                ("box", "Long", 8),
+                ("box", "Float", "3dcccccd"),
+                ("box", "Double", "8000000000000000"),
+            ],
+        )
+
     def test_visibility_gap(self) -> None:
         """A returning object keeps its ID alongside an identical new one."""
         source = """import java.util.concurrent.atomic.AtomicReference;

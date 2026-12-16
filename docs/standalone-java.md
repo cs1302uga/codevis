@@ -134,8 +134,30 @@ class, as in `Links.kept`. An object reachable only through a static field
 still counts toward the heap limit. A limit that interrupts inspection
 discards the unfinished step and preserves earlier steps.
 
+### Linked collections and boxed primitives
+
+With the default `inspection="TRUSTED"`, the tracer records
+`java.util.LinkedHashSet` elements and `java.util.LinkedHashMap` entries
+in iteration order. It reads each key and value together while the guest
+is suspended. It never calls `get`, which could change the order.
+The [typed records](java-results.md) keep shared objects, cycles and
+nulls. A null key, value or element has the erased type `Object`.
+The tracer also records the primitive payload of each of Java's eight
+primitive wrapper classes.
+
+These logical views use the field layouts of the exact JDK classes
+tested on Temurin 21 and 25. If the expected fields are missing or the
+entry chain disagrees with the size, the contents remain unavailable.
+Submitted subclasses retain their submitted fields. Field-only inspection
+(`inspection="FIELDS"`) and multithread capture skip these logical views.
+
+Each set element, map key, map value and boxed payload counts once toward
+`max_elements`. Backing nodes stay out of the recorded heap. A native
+save containing a set or map requires the existing
+[`java.collections` feature](native-traces.md#java-collections).
+
 Other library object bodies remain unavailable. Generic type labels,
-logical collection views, input cursors and standalone JSON writers remain
+other logical collection views, input cursors and standalone JSON writers remain
 under development. Input text is sent as UTF-8. An unknown cursor gives
 no evidence of consumption. Use the [core adapter](java-results.md)
 separately for native trace conversion.
