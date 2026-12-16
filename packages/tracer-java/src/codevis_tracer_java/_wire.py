@@ -6,6 +6,7 @@ from collections import deque
 from collections.abc import Callable
 from typing import NamedTuple
 
+from ._model import StopError
 from ._source import Reader
 
 
@@ -121,16 +122,28 @@ class Connection:
             buf.extend(data)
         return bytes(buf)
 
-    def _packet(self) -> Reader | None:
+    def _packet(self, max_reply_bytes: int | None = None) -> Reader | None:
         """Queues a VM event or returns a matching reply.
+
+        Args:
+            max_reply_bytes: Snapshot allowance for a successful reply body.
 
         Returns:
             Reply data or None after queuing an event.
 
         Raises:
             ProtocolError: Invalid or unexpected packet or failed command.
+            StopError: A successful reply would overflow the snapshot.
         """
         length, seq, flags, code = struct.unpack(">IIBH", self._receive(11))
+        if (
+            max_reply_bytes is not None
+            and flags == 128
+            and seq == self._seq
+            and code == 0
+            and length - 11 > max_reply_bytes
+        ):
+            raise StopError("snapshot_byte_limit")
         if not 11 <= length <= 64 * 1024 * 1024:
             raise ProtocolError("Invalid packet length")
         data = Reader(self._receive(length - 11))
@@ -143,23 +156,35 @@ class Connection:
             raise ProtocolError(code)
         return data
 
-    def command(self, group: int, cmd: int, payload: bytes = b"") -> Reader:
+    def command(
+        self,
+        group: int,
+        cmd: int,
+        payload: bytes = b"",
+        *,
+        max_reply_bytes: int | None = None,
+    ) -> Reader:
         """Sends a command and reads its reply.
 
         Args:
             group: JDWP command set.
             cmd: Command number.
             payload: Encoded arguments.
+            max_reply_bytes: Optional snapshot allowance for the reply body.
 
         Returns:
             Reader positioned at the first response field.
+
+        Raises:
+            StopError: Reply exceeds the snapshot allowance. Close the socket.
+            ProtocolError: Invalid reply or failed command.
         """
         self._seq += 1
         self._sock.sendall(
             struct.pack(">IIBBB", 11 + len(payload), self._seq, 0, group, cmd)
             + payload
         )
-        while (reply := self._packet()) is None:
+        while (reply := self._packet(max_reply_bytes)) is None:
             pass
         return reply
 

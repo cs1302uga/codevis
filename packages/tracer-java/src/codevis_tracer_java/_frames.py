@@ -79,6 +79,8 @@ class Frames:
         methods: Method names and signatures indexed by VM IDs.
         objects: Objects for the current observation.
         elements: Number of observed frames, locals and elements.
+        string_bytes: Modified UTF-8 bytes of strings read in this snapshot.
+        minimum_bytes: Lower bound on the accounted size of the snapshot.
     """
 
     def __init__(self, vm: Connection, options: dict[str, Any]) -> None:
@@ -97,6 +99,12 @@ class Frames:
         self._next = 0
         self.objects: dict[str, tuple] = {}
         self.elements = 0
+        self.string_bytes = 0
+
+    @property
+    def minimum_bytes(self) -> int:
+        """Minimum accounted bytes before encoding the completed step."""
+        return 256 + 128 * len(self.objects) + 64 * self.elements
 
     def identify(self, thread: int, stack: list[Frame]) -> list[str]:
         """Keeps a stable prefix and allocates new IDs for new invocations.
@@ -183,6 +191,12 @@ class Frames:
         """
         self.elements += n
         check(self._options, "max_elements", self.elements, "element_limit")
+        check(
+            self._options,
+            "max_snapshot_bytes",
+            self.minimum_bytes,
+            "snapshot_byte_limit",
+        )
 
     def _value(
         self, r: Reader, tag: str, sig: str, arrays: list[tuple[int, str]]
@@ -224,13 +238,20 @@ class Frames:
             actual = self.signature(oid)
             kind = typename(actual)
             self.objects[key] = ("unavailable", kind)
-            arg = integer(oid, vm.obj)
+            limit_bytes = self._options["max_snapshot_bytes"]
             if actual == "Ljava/lang/String;":
-                self.objects[key] = (
-                    "string",
-                    kind,
-                    text(vm.command(10, 1, arg)),
+                # Each UTF-16 unit uses at most three modified UTF-8 bytes.
+                # The reply includes a four-byte length before the string.
+                remaining_bytes = (
+                    None
+                    if limit_bytes is None
+                    else limit_bytes - self.string_bytes + 4
                 )
+                reply = vm.command(
+                    10, 1, integer(oid, vm.obj), max_reply_bytes=remaining_bytes
+                )
+                self.string_bytes += reply.getbuffer().nbytes - 4
+                self.objects[key] = ("string", kind, text(reply))
             elif actual.startswith("["):
                 arrays.append((oid, actual))
         return ("ref", key)

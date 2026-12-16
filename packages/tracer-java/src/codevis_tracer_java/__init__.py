@@ -2,6 +2,7 @@
 
 import os
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -64,8 +65,6 @@ def _jdk(home: PathLike | None) -> Path:
             raise ValueError("No JDK found")
         home = Path(java).resolve().parent.parent
         if str(home) == "/usr" and Path("/usr/libexec/java_home").exists():
-            import subprocess
-
             home = subprocess.check_output(
                 ["/usr/libexec/java_home"], text=True
             ).strip()

@@ -1,6 +1,7 @@
 """Exercise the standalone API against an installed full JDK."""
 
 import os
+import struct
 import subprocess
 import tempfile
 import time
@@ -17,6 +18,9 @@ from codevis_tracer_java import (
     TraceOptions,
     _source,
 )
+from codevis_tracer_java._frames import Frames
+from codevis_tracer_java._model import StopError
+from codevis_tracer_java._wire import Connection
 
 _SOURCE = """public class Demo {
     static int twice(int value) {
@@ -97,6 +101,31 @@ class Admission(unittest.TestCase):
                 SessionOptions().resolve(TraceOptions(**change)),
                 defaults | change,
             )
+
+    def test_oversized_string_header(self) -> None:
+        """Stops on a valid oversized string header without reading its body."""
+        transport = mock.Mock()
+        transport.recv.side_effect = [
+            b"JDWP-Handshake",
+            struct.pack(">IIBH", 31, 1, 128, 0),
+            struct.pack(">5I", 8, 8, 8, 8, 8),
+            struct.pack(">IIBH", 70_000_015, 2, 128, 0),
+        ]
+        connection = Connection(transport, lambda: None)
+        frames = Frames(connection, SessionOptions().resolve(None))
+        with (
+            mock.patch.object(
+                frames, "signature", return_value="Ljava/lang/String;"
+            ),
+            self.assertRaisesRegex(StopError, "snapshot_byte_limit"),
+        ):
+            frames._value(
+                _source.Reader(struct.pack(">Q", 1)),
+                "s",
+                "Ljava/lang/String;",
+                [],
+            )
+        self.assertEqual(transport.recv.call_count, 4)
 
     def test_validation(self) -> None:
         """Rejects an entire batch before compilation if a file vanished."""
@@ -209,6 +238,25 @@ class Live(unittest.TestCase):
         self.assertEqual(first.cause, ("line_step",))
         self.assertEqual(second.cause, first.cause)
 
+    def test_large_array(self) -> None:
+        """Rejects an oversized array before requesting its contents."""
+        source = """public class Large {
+    public static void main(String[] args) {
+        int[] numbers = new int[50_000];
+        System.out.print(numbers.length);
+    }
+}
+"""
+        options = TraceOptions(breakpoints=(4,), max_snapshot_bytes=4096)
+        with mock.patch.object(
+            Connection, "command", autospec=True, side_effect=Connection.command
+        ) as send:
+            result = java.trace(source, options=options)
+        self.assertEqual(result.reason, "snapshot_byte_limit")
+        self.assertNotIn(
+            (13, 2), [call.args[1:3] for call in send.call_args_list]
+        )
+
     def test_deep_arrays(self) -> None:
         """Deep arrays and cycles preserve identity and batch neighbors."""
         source = """public class Deep {
@@ -225,22 +273,36 @@ class Live(unittest.TestCase):
             Job.from_text(
                 source, options=TraceOptions(breakpoints=(7,), **limits)
             )
-            for limits in ({}, {"max_heap_objects": 10}, {"max_elements": 10})
+            for limits in (
+                {},
+                {"max_heap_objects": 10},
+                {"max_elements": 10},
+                {"max_snapshot_bytes": 2048},
+            )
         ]
         with Session() as session:
-            deep, objects, elements, other = session.trace_all(
+            deep, objects, elements, limited, other = session.trace_all(
                 [*jobs, Job.from_text(_SOURCE)]
             )
         self.assertEqual(other.status, "completed")
         self.assertEqual(objects.reason, "heap_limit")
         self.assertEqual(elements.reason, "element_limit")
+        self.assertEqual(limited.reason, "snapshot_byte_limit")
+        for stopped in (objects, elements, limited):
+            self.assertEqual(stopped.status, "stopped")
+            self.assertEqual(stopped.context.counters["droppedSnapshots"], 1)
+            assert stopped.capture
+            self.assertEqual(stopped.capture.steps, ())
         self.assertEqual(deep.status, "completed", deep.diagnostics)
         assert deep.capture
         (step,) = deep.capture.steps
         bindings = step.threads[0][1][-1][2]
         ref = bindings["x"]
+        seen_ids = {ref[1]}
         for _ in range(1500):
             (ref,) = step.objects[ref[1]][2]
+            seen_ids.add(ref[1])
+        self.assertEqual(len(seen_ids), 1501)
         self.assertEqual(ref, bindings["base"])
         self.assertEqual(step.objects[ref[1]][2], (ref,))
 
