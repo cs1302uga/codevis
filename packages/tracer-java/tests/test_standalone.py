@@ -1,6 +1,7 @@
 """Exercise the standalone API against an installed full JDK."""
 
 import concurrent.futures
+import contextlib
 import os
 import pathlib
 import struct
@@ -389,6 +390,147 @@ class Live(unittest.TestCase):
         for result in (*first, *second):
             self.assertEqual(result.status, "completed", result.diagnostics)
             self.assertEqual(result.label_quality, "resolved")
+
+    def test_label_allowance(self) -> None:
+        """Four simultaneous analyses resolve on fresh and reused workers."""
+        bundle = """// --- Names.java ---
+import java.util.List;
+public class Names {
+    public static void main(String[] args) {
+        List<String> names = List.of("book");
+        Show.print(names);
+    }
+}
+// --- Show.java ---
+class Show {
+    static void print(final Object view) {
+        System.out.print(view);
+    }
+}
+"""
+        resource = """public class Reads {
+    public static void main(String[] args) {
+        try (var input = new java.io.StringReader("A")) {
+            System.out.print(input.read());
+            throw new IllegalArgumentException();
+        } catch (java.io.IOException | IllegalArgumentException problem) {
+            System.out.print("!");
+        }
+    }
+}
+"""
+        expression = """public class Points {
+    public static void main(String[] args) {
+        java.util.function.IntUnaryOperator score = n -> n + 3;
+        System.out.print(score.applyAsInt(5));
+    }
+}
+"""
+        cases = (
+            (_SCOPES, (6, 10), "sharedshared"),
+            (bundle, (3,), "[book]"),
+            (resource, (4, 7), "65!"),
+            (expression, (4,), "8"),
+        )
+        jobs = [
+            java.Job.from_text(
+                source, options=java.TraceOptions(breakpoints=lines)
+            )
+            for source, lines, _ in cases
+        ]
+        settings = java.SessionOptions(max_jvms=2)
+        compiled = threading.Barrier(len(jobs), timeout=20)
+        exchanges = threading.Barrier(len(jobs), timeout=5)
+        analyze = _run.analyze_locals
+        exchange = _run.DeclarationWorker._exchange
+
+        def together(submission: _source.Submission, *args: Any) -> str | None:
+            """Rendezvous after compilation, before the analysis timer starts.
+
+            Args:
+                submission: Prepared job with its resolved limits.
+                *args: Remaining arguments to the real analysis.
+
+            Returns:
+                The unmodified analysis quality.
+            """
+            self.assertEqual(submission.options["analysis_timeout_ms"], 5000)
+            compiled.wait()
+            return analyze(submission, *args)
+
+        def overlap(worker: _run.DeclarationWorker, request: bytes) -> bytes:
+            """Requires four in-flight exchanges within the original allowance.
+
+            Args:
+                worker: Parser assigned to this job.
+                request: Encoded source map.
+
+            Returns:
+                The actual parser response.
+
+            Raises:
+                threading.BrokenBarrierError: The requests did not overlap.
+            """
+            exchanges.wait()
+            return exchange(worker, request)
+
+        with (
+            contextlib.ExitStack() as stack,
+            concurrent.futures.ThreadPoolExecutor(len(jobs)) as pool,
+            mock.patch.object(_run, "analyze_locals", together),
+            mock.patch.object(_run.DeclarationWorker, "_exchange", overlap),
+        ):
+            sessions = [
+                stack.enter_context(java.Session(settings)) for _ in jobs
+            ]
+            for request_count in (1, 2):
+                if request_count == 2:
+                    sessions.reverse()
+                futures = [
+                    pool.submit(session.trace, job)
+                    for session, job in zip(sessions, jobs, strict=True)
+                ]
+                results = [future.result() for future in futures]
+                captures = []
+                for result, (_, _, output) in zip(results, cases, strict=True):
+                    self.assertEqual(
+                        result.status, "completed", result.diagnostics
+                    )
+                    self.assertEqual(result.guest_exit_code, 0)
+                    self.assertEqual(
+                        result.label_quality, "resolved", result.diagnostics
+                    )
+                    assert result.capture
+                    self.assertEqual("".join(result.capture.stdout[0]), output)
+                    captures.append(result.capture)
+                for session in sessions:
+                    (worker,) = session._idle_workers
+                    self.assertEqual(worker.completed, request_count)
+                scopes, names, reads, points = captures
+                first, second = scopes.steps
+                self.assertIs(first.threads[0][1][-1][2]["view"][2], True)
+                self.assertIs(second.threads[0][1][-1][2]["view"][2], False)
+                (printing,) = names.steps
+                caller, callee = printing.threads[0][1]
+                declared = caller[2]["names"]
+                self.assertEqual(
+                    declared[1], "java.util.List<java.lang.String>"
+                )
+                self.assertEqual(
+                    callee[2]["view"],
+                    ("declared", "java.lang.Object", True, declared[3]),
+                )
+                reading, caught = reads.steps
+                self.assertIs(reading.threads[0][1][-1][2]["input"][2], True)
+                self.assertIs(caught.threads[0][1][-1][2]["problem"][2], True)
+                (applying,) = points.steps
+                score = applying.threads[0][1][-1][2]["score"][3]
+                method = applying.objects[score[1]]
+                self.assertEqual(method[0], "lambda")
+                self.assertEqual(
+                    " ".join(method[2].split()),
+                    "int applyAsInt(int n) { return n + 3; }",
+                )
 
     def test_worker_timeout_recovery(self) -> None:
         """A blocked reply cannot leak into the next analysis."""
@@ -854,6 +996,7 @@ public class Choices {
         )
         self.assertEqual(result.status, "completed", result.diagnostics)
         self.assertEqual(result.label_quality, "resolved")
+        self.assertNotIn("analysis reported", " ".join(result.diagnostics))
         assert result.capture
         self.assertEqual("".join(result.capture.stdout[0]), "1112")
         (step,) = result.capture.steps
@@ -1131,6 +1274,8 @@ public class Owner<T> {
             ),
         )
         self.assertEqual(result.status, "completed", result.diagnostics)
+        self.assertEqual(result.label_quality, "resolved")
+        self.assertNotIn("analysis reported", " ".join(result.diagnostics))
         assert result.capture
         self.assertEqual(len(result.capture.steps), 2)
         for step in result.capture.steps:

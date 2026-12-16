@@ -115,6 +115,67 @@ jobs:
       - name: Build and verify isolated wheel installs
         run: uv run --locked python .github/scripts/check_wheels.py
 
+  java-labels:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - major: 21
+            version: '21.0.13.1'
+            sha256: bb8a93f9ae6e7a693b2b721e85dbeff26ae1a77447985a8d7afcdd9c7cf6222e
+          - major: 25
+            version: '25.0.5.1'
+            sha256: 760f91b22c3efc9bd1b64ff950598231be82928cc807e30691a0e7a2995a62c0
+    name: Java labels (Temurin ${{ matrix.major }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version-file: uv.toml
+          enable-cache: false
+      - name: Verify and unpack the pinned Temurin JDK
+        env:
+          MAJOR: ${{ matrix.major }}
+          VERSION: ${{ matrix.version }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          cd "$RUNNER_TEMP"
+          archive="OpenJDK${MAJOR}U-jdk_x64_linux_hotspot_${VERSION}_2.tar.gz"
+          curl --fail --location --retry 3 --silent --show-error -o jdk.tar.gz \
+            "https://github.com/adoptium/temurin${MAJOR}-binaries/releases/download/jdk-${VERSION}%2B2/$archive"
+          echo "$SHA256  jdk.tar.gz" | sha256sum --check -
+          mkdir jdk
+          tar -xzf jdk.tar.gz --strip-components=1 -C jdk
+          "$RUNNER_TEMP/jdk/bin/java" -version
+          echo "JAVA_HOME=$RUNNER_TEMP/jdk" >> "$GITHUB_ENV"
+      - name: Run the standalone suite with concurrent label analysis
+        run: |
+          uv lock --check
+          uv build --wheel --package codevis-tracer-java
+          uv venv --python "$(cat .python-version)" "$RUNNER_TEMP/tracer"
+          python="$RUNNER_TEMP/tracer/bin/python"
+          uv pip install --python "$python" dist/codevis_tracer_java-*.whl
+          cp -R packages/tracer-java/tests "$RUNNER_TEMP/tests"
+          cd "$RUNNER_TEMP"
+          "$python" -I -c '
+          import unittest
+
+          suite = unittest.defaultTestLoader.discover("tests")
+          from test_standalone import Live
+
+          if not hasattr(Live, "test_label_allowance"):
+              raise SystemExit("Missing concurrent label test")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.testsRun or result.skipped or not result.wasSuccessful():
+              raise SystemExit("Standalone checks must run and pass without skips")
+          '
+
   release-review:
     if: github.head_ref == 'release-please--branches--main'
     needs: [metadata, verify]

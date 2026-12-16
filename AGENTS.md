@@ -38,7 +38,9 @@ engine for breakpoint discovery and tracing. Start with the
   directly in this repository. Contributors may inspect and adapt
   `cs1302-tracer` source. Preserve applicable notices. Keep one root `uv.lock`.
   Run [standalone tests](docs/standalone-java.md#verification) in
-  `packages/tracer-java/tests/` with a full JDK. Keep the wheel import
+  `packages/tracer-java/tests/` with a full JDK. The Linux PR jobs run
+  the installed suite on both pinned Temurin builds. Keep the concurrent
+  label test on the default analysis timeout. Keep the wheel import
   check independent of Java. Keep JavaParser in an isolated analysis
   process. Keep [declaration workers](docs/standalone-java.md#declaration-workers)
   private to their session and count idle workers toward its JVM limit.

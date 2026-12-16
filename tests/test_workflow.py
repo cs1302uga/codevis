@@ -142,7 +142,9 @@ class ContributorChecks(unittest.TestCase):
         version = uv["required-version"].removeprefix("==")
         self.assertRegex(uv["required-version"], r"^==\d+\.\d+\.\d+$")
         self.assertIn(f"uv --no-config self update {version}", guide)
-        self.assertEqual(workflow.count("version-file: uv.toml"), 3)
+        setup_steps = workflow.count("uses: astral-sh/setup-uv@")
+        self.assertGreater(setup_steps, 0)
+        self.assertEqual(workflow.count("version-file: uv.toml"), setup_steps)
         for tool in ("ty", "ruff", "prek"):
             pattern = rf"uv tool install '{tool}==(\d+\.\d+\.\d+)'"
             pins = re.findall(pattern, workflow)
