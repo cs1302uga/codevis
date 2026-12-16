@@ -21,11 +21,10 @@ Open the relevant decision before changing a contract.
   [Google-style docstrings](python.md#full-google-style-docstrings) and
   tests together. Document when a guest runs, who owns resources and how
   callers distinguish partial results from raised exceptions, as applicable.
-- Keep research materials and product history out of the tracer handoff.
-  A checkout or persona cannot establish clean-room isolation. Follow the
-  audited handoff and correction process before tracer implementation.
-  Only isolated implementers edit tracer source. Compare returned files
-  at integration. Check release-managed version fields separately.
-  Never copy this workspace into an implementer's export.
+- Develop and review the [Java tracer](../../CONTRIBUTING.md#java-tracer-development)
+  in this workspace. The same contributor may study the Java source, implement
+  the Python tracer and test integration. Keep the tracer independently
+  installable. Use raw JDWP and external JDK tools. Keep the preview adapter,
+  reference JAR and other Codevis packages out of its runtime dependencies.
 - Preserve the M1 cutoff records and verified mappings. Only release after
   M7, M8 and separate authorization. Keep package versions coordinated.

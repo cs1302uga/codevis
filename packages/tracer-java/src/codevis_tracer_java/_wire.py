@@ -1,0 +1,254 @@
+"""Synchronous JDWP transport for a single suspended guest."""
+
+import socket
+import struct
+from collections import deque
+from collections.abc import Callable
+from typing import NamedTuple
+
+from ._model import StopError
+from ._source import Reader
+
+
+def integer(value: int, width: int = 4) -> bytes:
+    """Encodes a JDWP integer or identifier.
+
+    Args:
+        value: Unsigned value.
+        width: Number of bytes.
+
+    Returns:
+        Network byte order field.
+    """
+    return value.to_bytes(width, "big")
+
+
+def string(text: str) -> bytes:
+    """Encodes a length-prefixed JDWP string.
+
+    Args:
+        text: Text to transmit.
+
+    Returns:
+        Length and UTF-8 bytes.
+    """
+    raw = text.encode()
+    return integer(len(raw)) + raw
+
+
+class ProtocolError(Exception):
+    """A debugger returned an error code for the current command."""
+
+
+class Event(NamedTuple):
+    """Notification from a composite packet.
+
+    Attributes:
+        kind: JDWP event kind.
+        thread: Triggering thread ID.
+        type_id: Prepared or executing type.
+        method: Executing method ID.
+        data: Prepared signature or exception object ID.
+    """
+
+    kind: int
+    thread: int = 0
+    type_id: int = 0
+    method: int = 0
+    data: str | int = 0
+
+
+class Connection:
+    """Exchanges one outstanding request at a time, queuing intervening events.
+
+    Attributes:
+        field: Width of field IDs.
+        method: Width of method IDs.
+        obj: Width of object and thread IDs.
+        ref: Width of reference type IDs.
+        frame: Width of frame IDs.
+    """
+
+    def __init__(self, sock: socket.socket, poll: Callable[[], None]) -> None:
+        """Handshakes and negotiates ID widths on a caller-owned socket.
+
+        Args:
+            sock: Connected guest.
+            poll: Services streams and checks cancellation and deadlines.
+
+        Raises:
+            ProtocolError: The guest cannot negotiate JDWP.
+        """
+        self._sock = sock
+        self._poll = poll
+        self._events: deque[Reader] = deque()
+        self._seq = 0
+        sock.settimeout(0.03)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.sendall(b"JDWP-Handshake")
+        if self._receive(14) != b"JDWP-Handshake":
+            raise ProtocolError("Bad handshake")
+        sizes = self.command(1, 7)
+        self.field, self.method, self.obj, self.ref, self.frame = struct.unpack(
+            ">5I", sizes.take(20)
+        )
+        if not all(
+            1 <= n <= 8
+            for n in (self.field, self.method, self.obj, self.ref, self.frame)
+        ):
+            raise ProtocolError("Invalid ID widths")
+
+    def _receive(self, n: int) -> bytes:
+        """Reads exactly one field across short reads.
+
+        Args:
+            n: Required bytes.
+
+        Returns:
+            Assembled field.
+
+        Raises:
+            EOFError: Disconnection.
+        """
+        buf = bytearray()
+        while len(buf) < n:
+            self._poll()
+            try:
+                data = self._sock.recv(n - len(buf))
+            except TimeoutError:
+                continue
+            if not data:
+                raise EOFError
+            buf.extend(data)
+        return bytes(buf)
+
+    def _packet(self, max_reply_bytes: int | None = None) -> Reader | None:
+        """Queues a VM event or returns a matching reply.
+
+        Args:
+            max_reply_bytes: Snapshot allowance for a successful reply body.
+
+        Returns:
+            Reply data or None after queuing an event.
+
+        Raises:
+            ProtocolError: Invalid or unexpected packet or failed command.
+            StopError: A successful reply would overflow the snapshot.
+        """
+        length, seq, flags, code = struct.unpack(">IIBH", self._receive(11))
+        if (
+            max_reply_bytes is not None
+            and flags == 128
+            and seq == self._seq
+            and code == 0
+            and length - 11 > max_reply_bytes
+        ):
+            raise StopError("snapshot_byte_limit")
+        if not 11 <= length <= 64 * 1024 * 1024:
+            raise ProtocolError("Invalid packet length")
+        data = Reader(self._receive(length - 11))
+        if flags == 0 and code == 0x4064:
+            self._events.append(data)
+            return None
+        if flags != 128 or seq != self._seq:
+            raise ProtocolError("Unexpected JDWP reply")
+        if code:
+            raise ProtocolError(code)
+        return data
+
+    def command(
+        self,
+        group: int,
+        cmd: int,
+        payload: bytes = b"",
+        *,
+        max_reply_bytes: int | None = None,
+    ) -> Reader:
+        """Sends a command and reads its reply.
+
+        Args:
+            group: JDWP command set.
+            cmd: Command number.
+            payload: Encoded arguments.
+            max_reply_bytes: Optional snapshot allowance for the reply body.
+
+        Returns:
+            Reader positioned at the first response field.
+
+        Raises:
+            StopError: Reply exceeds the snapshot allowance. Close the socket.
+            ProtocolError: Invalid reply or failed command.
+        """
+        self._seq += 1
+        self._sock.sendall(
+            struct.pack(">IIBBB", 11 + len(payload), self._seq, 0, group, cmd)
+            + payload
+        )
+        while (reply := self._packet(max_reply_bytes)) is None:
+            pass
+        return reply
+
+    def watch(self, kind: int, modifier: bytes = b"") -> None:
+        """Requests an event with all threads suspended for observation.
+
+        Args:
+            kind: JDWP event kind.
+            modifier: Optional single filter with its tag.
+        """
+        self.command(
+            15, 1, bytes([kind, 2]) + integer(int(bool(modifier))) + modifier
+        )
+
+    def location(self, r: Reader) -> tuple[int, int, int]:
+        """Reads a JDWP location, dropping the reference type tag.
+
+        Args:
+            r: Packet reader.
+
+        Returns:
+            Type, method and offset.
+        """
+        r.take(1)
+        return r.num(self.ref), r.num(self.method), r.num(8)
+
+    def events(self) -> list[Event]:
+        """Decodes a complete notification before resuming the guest.
+
+        Returns:
+            Events in the order sent by the VM.
+
+        Raises:
+            ProtocolError: Unexpected reply or unrequested event.
+        """
+        while not self._events:
+            if self._packet() is not None:
+                raise ProtocolError("Unsolicited reply")
+        r = self._events.popleft()
+        r.take(1)
+        events = []
+        for _ in range(r.num(4)):
+            kind = r.num(1)
+            r.take(4)
+            if kind == 99:
+                events.append(Event(kind))
+                continue
+            tid = r.num(self.obj)
+            if kind in (90, 6, 7):
+                events.append(Event(kind, tid))
+            elif kind == 8:
+                r.take(1)
+                cls = r.num(self.ref)
+                sig = r.take(r.num(4)).decode()
+                r.take(4)
+                events.append(Event(kind, tid, cls, data=sig))
+            elif kind in (2, 4, 40, 41):
+                cls, mid, _ = self.location(r)
+                exc = 0
+                if kind == 4:
+                    r.take(1)
+                    exc = r.num(self.obj)
+                    self.location(r)
+                events.append(Event(kind, tid, cls, mid, exc))
+            else:
+                raise ProtocolError(f"Unexpected event {kind}")
+        return events

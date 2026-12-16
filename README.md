@@ -12,6 +12,10 @@ with `codevis trace` or draw it in one run with `codevis visualize`.
 These three commands require a separately supplied engine and a JDK.
 All five operations are available from Python.
 
+The [standalone Python tracer](docs/standalone-java.md) can also discover
+lines and capture a trusted Java program directly with a full JDK. This
+development API runs independently of the CLI preview.
+
 With uv 0.13.15 and standard CPython 3.14, run these commands from the
 repository root.
 

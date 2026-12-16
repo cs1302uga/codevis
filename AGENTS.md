@@ -19,8 +19,8 @@ engine for breakpoint discovery and tracing. Start with the
 - `src/codevis/` owns the CLI, integrated jobs and migration adapter.
   Listing and saved-trace rendering must work without Java. Breakpoint
   discovery must never run a guest. Keep a visualization's trace available
-  after a drawing failure. Keep preview code, the external JAR and its
-  output outside the tracer handoff. The root package owns the
+  after a drawing failure. Keep the preview adapter in the root package.
+  The root package owns the
   [execution cache](docs/preview.md#reuse-a-previous-execution).
   Match verified inputs and builds, keep the cache off by default and
   run guests outside the storage lock. For [batch tracing](docs/preview.md#trace-independent-programs),
@@ -33,8 +33,13 @@ engine for breakpoint discovery and tracing. Start with the
   discovery and fresh captures in one session. Supplied tracers own
   their limits. Keep cache hits outside admission.
   The libraries under `packages/` are
-  `core`, `renderer-memory-map` and `tracer-java`. Only isolated implementers
-  may add tracer implementation. Keep one root `uv.lock`.
+  `core`, `renderer-memory-map` and `tracer-java`. Develop the
+  [standalone Java tracer](CONTRIBUTING.md#java-tracer-development)
+  directly in this repository. Contributors may inspect and adapt
+  `cs1302-tracer` source. Preserve applicable notices. Keep one root `uv.lock`.
+  Run [standalone tests](docs/standalone-java.md#verification) in
+  `packages/tracer-java/tests/` with a full JDK. Keep the wheel import
+  check independent of Java.
 - `.github/` contains workflows, templates and checks. `tests/` covers
   contributor tools and `tests/integration/` checks installed wheels.
   Run batch tests with an entry point that supports spawned processes.

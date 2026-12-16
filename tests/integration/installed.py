@@ -56,6 +56,11 @@ class InstalledWheel(unittest.TestCase):
                     importlib.metadata.version(name),
                 )
         if _JAVA in expected:
+            tracer = importlib.import_module(_JAVA)
+            job = tracer.Job.from_text("public class Example {}")
+            self.assertEqual(job.source, "public class Example {}")
+            self.assertTrue(callable(tracer.breakpoints))
+            self.assertTrue(callable(tracer.trace))
             jpype = importlib.import_module("jpype")
             self.assertFalse(jpype.isJVMStarted())
             print(f"JPype {jpype.__version__}")

@@ -1,7 +1,7 @@
 ---
 status: accepted
 date: 2026-12-13
-amended: 2026-12-14
+amended: 2026-12-16
 ---
 
 # Preserve object identity across immutable snapshots
@@ -76,9 +76,9 @@ bounded input consumption and output associated with each observation.
 Validate the resulting trace without a JSON round trip. The integrated
 operation keeps the request diagnostics even when there is no capture.
 
-The approved handoff specifies both the fields and their meanings.
-Integrators test the adapter against independent examples before using
-the returned tracer. Hold a cursor's number constant and change its
+The [Java result contract](../java-results.md) specifies both the fields
+and their meanings. Test the adapter against independent examples and
+the standalone tracer. Hold a cursor's number constant and change its
 meaning from exact consumption to an upper bound. A comparison against
 the original expectation must fail even though the field still exists.
 
@@ -116,7 +116,7 @@ Test each Java writer with an independent compatible result and with the
 root package's view of a reloaded native trace. Use the same interrupted
 run for both. Check aliases, the stopping reason and missing required
 fields against independent expectations. Run these integration checks
-outside the clean-room handoff. The tracer remains usable on its own.
+separately from the tracer's standalone tests.
 
 Identify native files by a format identifier and version. Recognize modern
 Java JSON by its documented structure. Allow explicit selection. Distinguish
