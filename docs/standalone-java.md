@@ -265,6 +265,27 @@ During execution, `timeout` keeps any recording already established.
 Discovery has no tracing deadline. Inspect `result.context.limits` for the resolved
 budgets and `result.context.counters` for measured usage.
 
+### Waiting for guest exit
+
+With `timeout_ms=None`, the tracer waits up to 30 seconds for an exit
+status after the entry invocation of `main` returns, its thread throws an
+uncaught exception, or a thread calls `System.exit`. The first such event
+starts the wait, even when the selected breakpoints omit the return
+step. Later requests leave the expiry unchanged. Other threads and
+shutdown hooks can still produce output and reach breakpoints.
+
+If the guest is still running at expiry, the job fails in phase `trace`
+with no exit code. If the tracer observed an uncaught exception on any
+thread, it reports `guest_exception` with the most recent exception type.
+Otherwise it reports `guest_exit` with an unknown guest outcome.
+In either case the capture is incomplete with no stop tag. The tracer
+keeps committed steps and reports the missing exit status in the
+diagnostics.
+
+A finite tracing deadline applies throughout shutdown. Expiry stops the
+job with reason `timeout` and capture stop tag `deadline`. Cleanup never
+supplies a guest exit code.
+
 ### Declaration workers
 
 After compilation, the session runs JavaParser Core in a separate Python
