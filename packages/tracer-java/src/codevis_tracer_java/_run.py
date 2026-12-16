@@ -351,7 +351,12 @@ class Guest:
         self.timeout_ms = opts["timeout_ms"]
         self.stdout = _Output(opts["max_output_bytes"])
         self.stderr = _Output(opts["max_output_bytes"])
-        self.recording = _debug.Recording(compiled, opts, self.visible)
+        self._stdin: IO[bytes]
+        self._stdin_size_bytes: int
+        self._last_input_bytes: int | None = 0
+        self.recording = _debug.Recording(
+            compiled, opts, self.visible, self._input_cursor
+        )
         self.process: subprocess.Popen[bytes]
         self.exit_code: int | None = None
 
@@ -385,6 +390,25 @@ class Guest:
             raise _model.StopError(
                 "guest_exit", "Guest exit status unavailable after 30 s"
             )
+
+    def _input_cursor(self) -> _model.Cursor:
+        """Samples the shared file offset for sequential guest input.
+
+        Returns:
+            A byte upper bound including read-ahead, or an unknown cursor
+            if the position is unavailable or no longer sequential.
+        """
+        if self._last_input_bytes is None:
+            return _model.UNKNOWN
+        try:
+            offset_bytes = self._stdin.tell()
+        except OSError, ValueError:
+            return _model.UNKNOWN
+        if not self._last_input_bytes <= offset_bytes <= self._stdin_size_bytes:
+            self._last_input_bytes = None
+            return _model.UNKNOWN
+        self._last_input_bytes = offset_bytes
+        return "upper_bound", offset_bytes, "byte"
 
     def visible(self) -> tuple[int, int]:
         """Measures output before resuming a suspended event.
@@ -460,7 +484,8 @@ class Guest:
                 "-agentlib:jdwp=transport=dt_socket,server=n,suspend=y,"
                 f"address=127.0.0.1:{port}"
             )
-            stdin.write(job.stdin.encode())
+            self._stdin = stdin
+            self._stdin_size_bytes = stdin.write(job.stdin.encode())
             stdin.seek(0)
             args = [
                 java / "java",
@@ -503,6 +528,7 @@ class Guest:
                     _finish(process)
                     self.stdout.drain(process.stdout)
                     self.stderr.drain(process.stderr)
+            final_input = self._input_cursor()
         stdout = self.stdout.finish()
         stderr = self.stderr.finish()
         rec = self.recording
@@ -551,7 +577,7 @@ class Guest:
                 tuple(rec.steps.values()),
                 stdout,
                 stderr,
-                _model.UNKNOWN,
+                final_input,
                 "complete" if status == "completed" else "incomplete",
                 stop_tag,
                 {"engine": "codevis-tracer-java"},
