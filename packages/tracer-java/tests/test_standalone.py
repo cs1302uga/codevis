@@ -1202,12 +1202,27 @@ public class Lines {
         self.assertEqual(before.input, ("exact", 0, "utf16"))
         self.assertEqual(filtered.capture.final_input, ("exact", 3, "utf16"))
 
-        # Cancel while processing the second return. The first exact
-        # position is still valid for its step but stale for the whole run.
+        # A different position at the line stop invalidates the last read.
+        with mock.patch.object(
+            _frames.Frames, "line_position", side_effect=[4, 5]
+        ):
+            changed = java.trace(
+                source,
+                stdin=jobs[1].stdin,
+                options=java.TraceOptions(breakpoints=(10,)),
+            )
+        self.assertEqual(changed.status, "completed", changed.diagnostics)
+        assert changed.capture
+        (unconfirmed,) = changed.capture.steps
+        self.assertEqual(unconfirmed.input, ("upper_bound", 9, "byte"))
+        self.assertEqual(changed.capture.final_input, unconfirmed.input)
+
+        # Confirm the first return at the line stop, then cancel while
+        # processing the second return. The earlier step keeps its position.
         with mock.patch.object(
             _frames.Frames,
             "line_position",
-            side_effect=[4, _model.StopError("cancelled")],
+            side_effect=[4, 4, _model.StopError("cancelled")],
         ):
             cancelled = java.trace(
                 source,
@@ -1221,6 +1236,85 @@ public class Lines {
         self.assertEqual(
             cancelled.capture.final_input, ("upper_bound", 9, "byte")
         )
+
+    def test_interrupted_line_input(self) -> None:
+        """Keeps completed reads separate from the unfinished fourth step."""
+        source = """import java.io.*;
+import java.nio.charset.StandardCharsets;
+public class Partial {
+    public static void main(String[] args) throws Exception {
+        int[] numbers = {1};
+        var reader = new BufferedReader(
+            new InputStreamReader(System.in, StandardCharsets.UTF_8));
+        reader.readLine();
+        System.out.print("A");
+        numbers[0] = 2;
+        reader.readLine();
+        System.out.print("B");
+        System.err.print("C");
+        System.out.print("unexpected");
+    }
+}
+"""
+        exact = ("exact", 5, "utf16")
+        bound = ("upper_bound", 6, "byte")
+        timeout = _model.StopError("timeout")
+        cancel = _model.StopError("cancelled")
+        rejected = _wire.ProtocolError(25)
+        for failure, status, reason, stop_reason, final_input in (
+            (timeout, "stopped", "timeout", "deadline", exact),
+            (cancel, "cancelled", "cancelled", "cancelled", exact),
+            (rejected, "failed", "tracer_error", "tracer_failure", exact),
+            (EOFError(), "failed", "tracer_error", "tracer_failure", bound),
+        ):
+            with self.subTest(failure=failure):
+                # No static fields. Interrupt after reading the fourth set
+                # of locals but before committing the snapshot.
+                with mock.patch.object(
+                    _frames.Frames,
+                    "statics",
+                    autospec=True,
+                    side_effect=[{}, {}, {}, failure],
+                ) as read_statics:
+                    result = java.trace(
+                        source,
+                        stdin="a\nbc\nZ",
+                        options=java.TraceOptions(
+                            breakpoints=(8, 9, 10, 14), remove_main_args=True
+                        ),
+                    )
+                self.assertEqual(
+                    (result.status, result.reason), (status, reason)
+                )
+                self.assertEqual(result.guest_outcome, ("unknown", None))
+                self.assertIsNone(result.guest_exit_code)
+                capture = result.capture
+                assert capture
+                self.assertEqual(capture.completeness, "incomplete")
+                self.assertEqual(capture.stop_reason, stop_reason)
+                self.assertEqual(
+                    result.context.counters["snapshotsCaptured"], 3
+                )
+                self.assertEqual(
+                    [step.threads[0][1][-1][4] for step in capture.steps],
+                    [8, 9, 10],
+                )
+                retained = capture.steps[-1]
+                reference = retained.threads[0][1][-1][2]["numbers"][3]
+                pending = read_statics.call_args.args[0]
+                self.assertEqual(
+                    pending.objects[reference[1]],
+                    ("array", "int[]", (("primitive", "int", 2),)),
+                )
+                self.assertEqual(
+                    retained.objects[reference[1]],
+                    ("array", "int[]", (("primitive", "int", 1),)),
+                )
+                self.assertEqual(retained.input, ("exact", 2, "utf16"))
+                self.assertEqual(retained.visible_chunks, (1, 0))
+                self.assertEqual("".join(capture.stdout[0]), "AB")
+                self.assertEqual("".join(capture.stderr[0]), "C")
+                self.assertEqual(capture.final_input, final_input)
 
     def test_line_input_fallback(self) -> None:
         """Rejects a relative buffer index and a read after skipping bytes."""

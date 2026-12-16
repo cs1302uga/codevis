@@ -27,6 +27,7 @@ class Recording:
         exception: Observed uncaught exception type.
         exit_due_seconds: Fallback expiry on the monotonic clock.
         has_started: Whether the VM start event arrived.
+        has_suspended_input: Whether the pending line confirms the last read.
     """
 
     def __init__(
@@ -54,6 +55,7 @@ class Recording:
         self._stream_id = 0
         self._reader_watch_id = 0
         self._reader_id = 0
+        self._reader_class_id = 0
         self._input_units = 0
         self._position_units = 0
         self._reader_method_by_id: dict[int, tuple[str, str]] = {}
@@ -74,6 +76,7 @@ class Recording:
         self.exception: str | None = None
         self.exit_due_seconds: float | None = None
         self.has_started = False
+        self.has_suspended_input = False
 
     def _wait(self) -> None:
         """Starts at most one exit allowance when timeout is disabled."""
@@ -205,12 +208,15 @@ class Recording:
                 triggering_thread_id == self._entry_thread
                 and self._opts["timeout_ms"] is None
             ):
-                count = vm.command(
+                frame_count = vm.command(
                     11,
                     7,
                     _wire.integer(triggering_thread_id, vm.object_id_bytes),
                 ).num(4)
-                if len(self._frames.stack(triggering_thread_id, count)) == 1:
+                if (
+                    len(self._frames.stack(triggering_thread_id, frame_count))
+                    == 1
+                ):
                     self._wait()
             return
         _frames.check(
@@ -220,11 +226,11 @@ class Recording:
         frames.objects = {}
         frames.elements = 0
         frames.string_bytes = 0
-        details = {}
+        details_by_thread_id = {}
         threads = []
-        trigger = ()
-        total = 0
-        live = 0
+        triggering_calls = ()
+        total_frames = 0
+        live_threads = 0
         for thread_id in (
             self._threads if self._multi else (triggering_thread_id,)
         ):
@@ -240,33 +246,39 @@ class Recording:
                         vm.command(11, 4, encoded_thread_id).num(4), "UNKNOWN"
                     )
                 )
-                details[str(thread_id)] = (
+                details_by_thread_id[str(thread_id)] = (
                     _frames.text(vm.command(11, 1, encoded_thread_id)),
                     state,
                 )
                 is_terminated = state == "TERMINATED"
-                live += int(not is_terminated)
-                _frames.check(self._opts, "max_threads", live, "thread_limit")
-            count = (
+                live_threads += int(not is_terminated)
+                _frames.check(
+                    self._opts, "max_threads", live_threads, "thread_limit"
+                )
+            frame_count = (
                 0
                 if is_terminated
                 else vm.command(11, 7, encoded_thread_id).num(4)
             )
-            total += count
+            total_frames += frame_count
             if self._multi:
-                _frames.check(self._opts, "max_frames", total, "frame_limit")
-            calls = frames.calls(thread_id, frames.stack(thread_id, count))
+                _frames.check(
+                    self._opts, "max_frames", total_frames, "frame_limit"
+                )
+            calls = frames.calls(
+                thread_id, frames.stack(thread_id, frame_count)
+            )
             if thread_id == triggering_thread_id:
-                trigger = calls
+                triggering_calls = calls
             threads.append((str(thread_id), calls))
-        if not trigger and event.kind not in (6, 7):
+        if not triggering_calls and event.kind not in (6, 7):
             return
         if event.kind == 41:
             cause = (
                 "method_exit",
-                trigger[-1][0],
+                triggering_calls[-1][0],
                 triggering_thread_id == self._entry_thread
-                and len(trigger) == 1,
+                and len(triggering_calls) == 1,
             )
             if cause[2]:
                 self._wait()
@@ -279,6 +291,21 @@ class Recording:
                     7: "thread_death",
                 }[event.kind],
             )
+        # Another thread could have advanced the reader since its last exit.
+        # Only query a live reader observed in the suspended frames.
+        if (
+            event.kind == 2
+            and self._stream_id
+            and self._position_units
+            and str(self._reader_id) in frames.objects
+        ):
+            position_units = frames.line_position(
+                self._reader_id, self._reader_class_id, self._input_units
+            )
+            if position_units == self._position_units:
+                self.has_suspended_input = True
+            else:
+                self._stop_reader()
         step = _model.Step(
             tuple(threads),
             frames.statics(),
@@ -287,31 +314,40 @@ class Recording:
             self._visible(),
             cause,
             str(triggering_thread_id) if self._multi else None,
-            details if self._multi else None,
+            details_by_thread_id if self._multi else None,
         )
         # Count internal data only. Output chunks are shared by prefix.
-        raw = json.dumps(step, ensure_ascii=False, separators=(",", ":"))
-        chars = len(raw.encode("utf-16-le", "surrogatepass")) // 2
-        size = max(frames.minimum_bytes, 3 * chars)
+        step_json = json.dumps(step, ensure_ascii=False, separators=(",", ":"))
+        utf16_units = len(step_json.encode("utf-16-le", "surrogatepass")) // 2
+        snapshot_bytes = max(frames.minimum_bytes, 3 * utf16_units)
         _frames.check(
-            self._opts, "max_snapshot_bytes", size, "snapshot_byte_limit"
+            self._opts,
+            "max_snapshot_bytes",
+            snapshot_bytes,
+            "snapshot_byte_limit",
         )
         key = None
         if not self._chrono and not (
             self._selectors and self._opts["accumulate_breakpoints"]
         ):
-            key = trigger[-1][3], trigger[-1][4]
-        old, credit = self._latest.get(key, (-1, 0)) if key else (-1, 0)
-        new_size = self.retained + size - credit
-        _frames.check(
-            self._opts, "max_trace_bytes", self.retained + size, "trace_limit"
+            key = triggering_calls[-1][3], triggering_calls[-1][4]
+        replaced_step, replaced_bytes = (
+            self._latest.get(key, (-1, 0)) if key else (-1, 0)
         )
-        self.retained = new_size
+        retained_bytes = self.retained + snapshot_bytes - replaced_bytes
+        _frames.check(
+            self._opts,
+            "max_trace_bytes",
+            self.retained + snapshot_bytes,
+            "trace_limit",
+        )
+        self.retained = retained_bytes
         self.captured += 1
         if key:
-            self.steps.pop(old, None)
-            self._latest[key] = (self.captured, size)
+            self.steps.pop(replaced_step, None)
+            self._latest[key] = (self.captured, snapshot_bytes)
         self.steps[self.captured] = step
+        self.has_suspended_input = False
 
     def input_cursor(self) -> _model.Cursor:
         """Reports a verified reader position or the underlying byte bound.
@@ -362,18 +398,19 @@ class Recording:
                 self._stop_reader()
                 return
             self._reader_id = reader_id
+            self._reader_class_id = event.type_id
             self._input_units = len(self._stdin.encode("utf-16-le")) // 2
         elif reader_id == self._reader_id and reader_id:
             if name != "readLine":
                 self._stop_reader()
                 return
-            position = self._frames.line_position(
+            position_units = self._frames.line_position(
                 reader_id, event.type_id, self._input_units
             )
-            if position is None or position < self._position_units:
+            if position_units is None or position_units < self._position_units:
                 self._stop_reader()
             else:
-                self._position_units = position
+                self._position_units = position_units
 
     def _event(self, event: _wire.Event) -> None:
         """Dispatches one event before the enclosing set is resumed.

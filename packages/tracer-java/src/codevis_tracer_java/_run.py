@@ -466,11 +466,17 @@ class Guest:
         Returns:
             Typed success, stop or failure after process cleanup.
         """
-        opts = self.submission.options
+        options = self.submission.options
         job = self.submission.job
-        heap = opts["guest_heap_mib"]
-        flags = [] if heap == "jvm-default" else [f"-Xmx{heap}m"]
+        guest_heap_mib = options["guest_heap_mib"]
+        flags = (
+            []
+            if guest_heap_mib == "jvm-default"
+            else [f"-Xmx{guest_heap_mib}m"]
+        )
+        recording = self.recording
         reason = None
+        has_disconnected = False
         messages = ()
         with (
             socket.socket() as server,
@@ -480,7 +486,7 @@ class Guest:
             server.bind(("127.0.0.1", 0))
             server.listen(1)
             port = server.getsockname()[1]
-            debug = (
+            debug_flag = (
                 "-agentlib:jdwp=transport=dt_socket,server=n,suspend=y,"
                 f"address=127.0.0.1:{port}"
             )
@@ -490,7 +496,7 @@ class Guest:
             args = [
                 java / "java",
                 *flags,
-                debug,
+                debug_flag,
                 "-cp",
                 _source.classpath(self.submission, work / "classes"),
                 self.program.main.name,
@@ -518,9 +524,12 @@ class Guest:
                     _wire.ProtocolError,
                     ConnectionError,
                     TimeoutError,
-                ) as exc:
+                ) as error:
+                    has_disconnected = not isinstance(
+                        error, _wire.ProtocolError
+                    )
                     reason = "tracer_error"
-                    messages = (f"Debugger disconnected or failed ({exc!r})",)
+                    messages = (f"Debugger disconnected or failed ({error!r})",)
                 finally:
                     elapsed_ms = int(
                         (time.monotonic() - self.start_seconds) * 1000
@@ -528,20 +537,20 @@ class Guest:
                     _finish(process)
                     self.stdout.drain(process.stdout)
                     self.stderr.drain(process.stderr)
-            # An interruption may leave a completed read's exit unprocessed.
+            # A disconnect can resume the guest before cleanup.
             final_input = (
-                self.recording.input_cursor()
+                recording.input_cursor()
                 if reason is None
+                or (recording.has_suspended_input and not has_disconnected)
                 else self._input_cursor()
             )
         stdout = self.stdout.finish()
         stderr = self.stderr.finish()
-        rec = self.recording
         status = "completed"
         stop_tag = None
-        outcome = ("unknown", None) if rec.has_started else None
-        if rec.exception:
-            outcome = ("uncaught_exception", rec.exception)
+        outcome = ("unknown", None) if recording.has_started else None
+        if recording.exception:
+            outcome = ("uncaught_exception", recording.exception)
         elif self.exit_code is not None:
             outcome = (
                 "success" if self.exit_code == 0 else "nonzero_exit",
@@ -554,16 +563,16 @@ class Guest:
         elif reason and reason != "guest_exit":
             status = "stopped"
             stop_tag = "deadline" if reason == "timeout" else "limit"
-        elif rec.exception:
+        elif recording.exception:
             status, reason = "failed", "guest_exception"
         elif self.exit_code != 0:
             status, reason = "failed", "guest_exit"
         counts = context.counters
         counts.update(
             elapsedMillis=elapsed_ms,
-            snapshotsCaptured=rec.captured,
-            snapshotsRetained=len(rec.steps),
-            retainedBytes=rec.retained,
+            snapshotsCaptured=recording.captured,
+            snapshotsRetained=len(recording.steps),
+            retainedBytes=recording.retained,
             stdoutBytes=self.stdout.byte_count,
             stderrBytes=self.stderr.byte_count,
         )
@@ -577,16 +586,16 @@ class Guest:
         ):
             counts["droppedSnapshots"] = 1
         capture = None
-        if rec.has_started:
+        if recording.has_started:
             capture = _model.Capture(
-                tuple(rec.steps.values()),
+                tuple(recording.steps.values()),
                 stdout,
                 stderr,
                 final_input,
                 "complete" if status == "completed" else "incomplete",
                 stop_tag,
                 {"engine": "codevis-tracer-java"},
-                opts["multithread"],
+                options["multithread"],
             )
             context = context._replace(
                 code=self.submission.code,
