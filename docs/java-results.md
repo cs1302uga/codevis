@@ -248,9 +248,18 @@ use the observed object record and leave `state.lambda_method` as `None`.
 
 Keep records stable throughout the call. Unchanged objects may share
 a record across steps. Supply a new record when contents change.
-Equal contents alone never establish identity. Core validates targets
-and capture relationships and releases the producer tables. A producer
-that misreports an exact position as a bound still supplies valid data.
+Equal contents alone never establish identity. If a producer knows that
+a runtime handle was reassigned, it must supply distinct object IDs for
+the two lifetimes. For example, an object with ID `17.1` keeps that ID
+after a gap in observation. A replacement might have ID `17.2`. Core
+treats both IDs as opaque strings. If you cannot tell whether the original
+object returned or a replacement took its place, supply
+`("uncertain", "17")`. That handle cannot resolve to an object or
+establish aliasing.
+
+Core validates targets and capture relationships and releases the
+producer tables. A producer that misreports an exact position as a
+bound still supplies valid data.
 The [contract tests](../packages/core/tests/test_java_adapter.py) compare
 these meanings against independent expectations.
 
