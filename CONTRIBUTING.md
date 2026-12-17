@@ -64,10 +64,12 @@ cleanup on timeout and close, and progress with a single JVM slot.
 With a full JDK selected, run the [live tracer tests](docs/standalone-java.md#verification)
 separately from the Java-free import checks. Record the JDK build alongside
 the results. Exercise both Temurin 21 and 25 for compatibility changes.
-The [PR workflow](.github/workflows/pr-lint.yml) verifies the Linux x64
-archive digest for Temurin 21.0.13.1+2 and 25.0.5.1+2 before running
-the installed standalone suite on each. Update the build numbers and
-checksums together when changing these pins.
+The [PR workflow](.github/workflows/pr-lint.yml) verifies the archive
+digests for Temurin 21.0.13.1+2 and 25.0.5.1+2. It runs the installed
+standalone suite on Ubuntu x86-64, including the
+[host termination trial](docs/standalone-java.md#host-termination).
+It repeats that trial on macOS Apple Silicon and Windows x86-64.
+Update the build numbers and checksums together when changing these pins.
 
 ## Local setup
 

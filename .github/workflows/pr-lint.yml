@@ -121,13 +121,37 @@ jobs:
       matrix:
         include:
           - major: 21
+            os: ubuntu-24.04
+            archive: x64_linux
             version: '21.0.13.1'
             sha256: bb8a93f9ae6e7a693b2b721e85dbeff26ae1a77447985a8d7afcdd9c7cf6222e
           - major: 25
+            os: ubuntu-24.04
+            archive: x64_linux
             version: '25.0.5.1'
             sha256: 760f91b22c3efc9bd1b64ff950598231be82928cc807e30691a0e7a2995a62c0
-    name: Java labels (Temurin ${{ matrix.major }})
-    runs-on: ubuntu-24.04
+          - major: 21
+            os: macos-15
+            archive: aarch64_mac
+            version: '21.0.13.1'
+            sha256: 48067f2b7c958ed104a9d8a5749be7d25220b0a356b4d2d1bcfaab3e16ad0b14
+          - major: 25
+            os: macos-15
+            archive: aarch64_mac
+            version: '25.0.5.1'
+            sha256: 248353ea41be39d5d2c1c67c7ce0ae4d1668966aacd0c5308464bc1be42f677b
+          - major: 21
+            os: windows-2025
+            archive: x64_windows
+            version: '21.0.13.1'
+            sha256: bbebea1469996b276683c9299c227b294f85c847039c82633218186a4ad4fbf2
+          - major: 25
+            os: windows-2025
+            archive: x64_windows
+            version: '25.0.5.1'
+            sha256: 849d380ab0a64d9098e7d3a2de28beb73841c3b255c8284f019ccd8748c5eb5b
+    name: Java (${{ matrix.os }}, Temurin ${{ matrix.major }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -140,37 +164,64 @@ jobs:
           version-file: uv.toml
           enable-cache: false
       - name: Verify and unpack the pinned Temurin JDK
+        shell: bash
         env:
           MAJOR: ${{ matrix.major }}
           VERSION: ${{ matrix.version }}
+          PLATFORM: ${{ matrix.archive }}
           SHA256: ${{ matrix.sha256 }}
         run: |
           cd "$RUNNER_TEMP"
-          archive="OpenJDK${MAJOR}U-jdk_x64_linux_hotspot_${VERSION}_2.tar.gz"
-          curl --fail --location --retry 3 --silent --show-error -o jdk.tar.gz \
+          extension=tar.gz
+          if [[ "$RUNNER_OS" == Windows ]]; then extension=zip; fi
+          archive="OpenJDK${MAJOR}U-jdk_${PLATFORM}_hotspot_${VERSION}_2.$extension"
+          curl --fail --location --retry 3 --silent --show-error -o "jdk.$extension" \
             "https://github.com/adoptium/temurin${MAJOR}-binaries/releases/download/jdk-${VERSION}%2B2/$archive"
-          echo "$SHA256  jdk.tar.gz" | sha256sum --check -
-          mkdir jdk
-          tar -xzf jdk.tar.gz --strip-components=1 -C jdk
-          "$RUNNER_TEMP/jdk/bin/java" -version
-          echo "JAVA_HOME=$RUNNER_TEMP/jdk" >> "$GITHUB_ENV"
-      - name: Run the standalone suite with concurrent label analysis
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            echo "$SHA256  jdk.$extension" | shasum -a 256 -c -
+          else
+            echo "$SHA256  jdk.$extension" | sha256sum --check -
+          fi
+          home="$RUNNER_TEMP/jdk"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            uv run --no-project --python "$(cat "$GITHUB_WORKSPACE/.python-version")" \
+              python -I -m zipfile -e jdk.zip jdk
+            roots=(jdk/*)
+            [[ ${#roots[@]} -eq 1 ]]
+            home="$RUNNER_TEMP/${roots[0]}"
+          else
+            mkdir jdk
+            tar -xzf jdk.tar.gz --strip-components=1 -C jdk
+            if [[ "$RUNNER_OS" == macOS ]]; then home="$home/Contents/Home"; fi
+          fi
+          "$home/bin/java" -version
+          echo "JAVA_HOME=$home" >> "$GITHUB_ENV"
+      - name: Check host termination on every platform and run the full Linux suite
+        shell: bash
         run: |
           uv lock --check
           uv build --wheel --package codevis-tracer-java
           uv venv --python "$(cat .python-version)" "$RUNNER_TEMP/tracer"
           python="$RUNNER_TEMP/tracer/bin/python"
+          if [[ "$RUNNER_OS" == Windows ]]; then python="$RUNNER_TEMP/tracer/Scripts/python.exe"; fi
           uv pip install --python "$python" dist/codevis_tracer_java-*.whl
           cp -R packages/tracer-java/tests "$RUNNER_TEMP/tests"
           cd "$RUNNER_TEMP"
           "$python" -I -c '
+          import sys
           import unittest
 
-          suite = unittest.defaultTestLoader.discover("tests")
-          from test_standalone import Live
+          full = sys.platform == "linux"
+          pattern = "test*.py" if full else "test_host_exit.py"
+          suite = unittest.defaultTestLoader.discover("tests", pattern=pattern)
+          from test_host_exit import HostExit
 
-          if not hasattr(Live, "test_label_allowance"):
-              raise SystemExit("Missing concurrent label test")
+          if not hasattr(HostExit, "test_host_exit"):
+              raise SystemExit("Missing host termination test")
+          if full:
+              from test_standalone import Live
+              if not hasattr(Live, "test_label_allowance"):
+                  raise SystemExit("Missing concurrent label test")
           result = unittest.TextTestRunner(verbosity=2).run(suite)
           if not result.testsRun or result.skipped or not result.wasSuccessful():
               raise SystemExit("Standalone checks must run and pass without skips")
