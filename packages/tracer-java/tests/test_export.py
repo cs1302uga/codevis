@@ -298,6 +298,51 @@ class Envelope(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "reference"):
                 _export.envelope(result, format_name=format_name)
 
+    def test_reader_evidence(self) -> None:
+        """Reports only known input prefixes with an opaque reader."""
+        result = _recording()
+        step = types.SimpleNamespace(
+            threads=(("1", (("0", "main", {}, "Run.java", 3),)),),
+            statics={"Run.in": ("declared", "Reader", True, ("ref", "7"))},
+            objects={"7": ("unavailable", "BufferedReader")},
+            visible_chunks=(1, 0),
+            input=("exact", 2, "utf16"),
+            cause=("line_step",),
+        )
+        result.capture.steps = (step,)
+        result.context.counters.update(
+            snapshotsCaptured=1, snapshotsRetained=1, retainedBytes=500
+        )
+        original = copy.deepcopy(result)
+        with mock.patch("subprocess.Popen", side_effect=AssertionError):
+            for format_name in _FORMATS:
+                encoded = _export.envelope(result, format_name=format_name)
+                self.assertEqual(result, original)
+                trace = json.loads(encoded)["trace"]
+                if format_name == "modern":
+                    (row,) = trace["steps"]
+                    self.assertEqual(row["statics"][0]["value"], {"ref": 7})
+                    self.assertEqual(row["heap"]["7"]["fields"], [])
+                else:
+                    (row,) = trace["trace"]
+                    self.assertEqual(row["globals"]["Run.in"], ["REF", 7])
+                    self.assertEqual(
+                        row["heap"]["7"], ["INSTANCE", "BufferedReader"]
+                    )
+                self.assertEqual(row["stdinConsumed"], "😀")
+                self.assertEqual(row["stdinOffset"], 2)
+            for label in ("other.BufferedReader", "java.lang.Thread"):
+                step.objects["7"] = ("unavailable", label)
+                for format_name in _FORMATS:
+                    with self.assertRaisesRegex(ValueError, "heap record"):
+                        _export.envelope(result, format_name=format_name)
+            step.objects["7"] = ("unavailable", "BufferedReader")
+            for cursor in (("upper_bound", 5, "byte"), ("unknown", None, None)):
+                step.input = cursor
+                for format_name in _FORMATS:
+                    with self.assertRaisesRegex(ValueError, "UTF-16"):
+                        _export.envelope(result, format_name=format_name)
+
     def test_lambda_fields(self) -> None:
         """Distinguishes unreported, empty and observed lambda fields."""
         result = _recording()
@@ -868,6 +913,96 @@ class Envelope(unittest.TestCase):
 
 class Live(unittest.TestCase):
     """Checks the recorded facts of independent standalone jobs."""
+
+    def test_reader_aliases(self) -> None:
+        """Preserves two reader identities and excludes unread input."""
+        source = """import java.io.*;
+public class Reading {
+    public static void main(String[] args) throws IOException {
+        InputStreamReader text = new InputStreamReader(System.in, "UTF-8");
+        BufferedReader reader = new BufferedReader(text);
+        Object alias = reader;
+        String first = reader.readLine();
+        System.out.print(first);
+        String second = reader.readLine();
+        System.out.print(second);
+    }
+}
+"""
+        jobs = tuple(
+            java.Job.from_text(
+                source,
+                stdin="😀\nB\ntail\n",
+                options=java.TraceOptions(
+                    breakpoints=(7, 8, 10),
+                    max_snapshots=snapshot_limit,
+                    type_style=style,
+                ),
+            )
+            for snapshot_limit, style in ((None, "fqn"), (2, "simple"))
+        )
+        with java.Session(java.SessionOptions(max_jvms=2)) as session:
+            results = session.trace_all(jobs)
+        stops = ((7, 0, ""), (8, 3, "😀\n"), (10, 5, "😀\nB\n"))
+        for result, prefix, expected, reason in zip(
+            results,
+            ("java.io.", ""),
+            (stops, stops[:2]),
+            (None, "snapshot_limit"),
+            strict=True,
+        ):
+            self.assertEqual(result.reason, reason, result.diagnostics)
+            assert result.capture is not None
+            bindings = result.capture.steps[0].threads[0][1][-1][2]
+            reader_id = bindings["reader"][3][1]
+            text_id = bindings["text"][3][1]
+            self.assertNotEqual(reader_id, text_id)
+            modern = json.loads(_export.envelope(result, format_name="modern"))
+            tutor = json.loads(_export.envelope(result, format_name="pytutor"))
+            for document in (modern, tutor):
+                self.assertIs(document["complete"], reason is None)
+                self.assertEqual(document["stopReason"], reason)
+                self.assertEqual(
+                    document["stdout"], "😀B" if reason is None else "😀"
+                )
+            for (line, offset_units, consumed), step, row, legacy in zip(
+                expected,
+                result.capture.steps,
+                modern["trace"]["steps"],
+                tutor["trace"]["trace"],
+                strict=True,
+            ):
+                for snapshot in (row, legacy):
+                    self.assertEqual(snapshot["line"], line)
+                    self.assertEqual(snapshot["stdinOffset"], offset_units)
+                    self.assertEqual(snapshot["stdinConsumed"], consumed)
+                slots = {
+                    local["name"]: local["value"]
+                    for local in row["callStack"][-1]["locals"]
+                }
+                encoded = legacy["stack_to_render"][-1]["encoded_locals"]
+                for name, target in (
+                    ("reader", reader_id),
+                    ("alias", reader_id),
+                    ("text", text_id),
+                ):
+                    self.assertEqual(slots[name], {"ref": int(target)})
+                    self.assertEqual(encoded[name], ["REF", int(target)])
+                for target, label in (
+                    (reader_id, prefix + "BufferedReader"),
+                    (text_id, prefix + "InputStreamReader"),
+                ):
+                    self.assertEqual(
+                        step.objects[target], ("unavailable", label)
+                    )
+                    record = row["heap"][target]
+                    self.assertEqual(record["type"], label)
+                    self.assertEqual(record["kind"], "object")
+                    self.assertEqual(record["fields"], [])
+                    self.assertEqual(
+                        legacy["heap"][target], ["INSTANCE", label]
+                    )
+                    self.assertEqual(legacy["heap_attrs"][target], {"type": []})
 
     def test_lambda_aliases(self) -> None:
         """Keeps method text separate from a bound receiver across stops."""

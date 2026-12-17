@@ -289,9 +289,16 @@ writers keep both positions. The modern reader rejects repeated field
 names, so use the typed recording for that case.
 
 Both writers reject references without a target in the same snapshot,
-including map keys. They can report an exact UTF-16 input prefix or a
-zero byte bound. They refuse a positive byte bound or unknown cursor
-because read-ahead can hide the logical position.
+including map keys. For a `BufferedReader` or `InputStreamReader` whose
+contents are unavailable, both writers keep the type and object ID.
+Modern v1 shows an object with an empty field list and Python Tutor
+shows an instance without fields. This says nothing about the reader's
+internal buffer. The typed recording keeps the contents unavailable.
+
+At each stop, `stdinOffset` counts UTF-16 units and `stdinConsumed`
+contains the [observed prefix](#complete-lines). Both writers accept an
+exact UTF-16 position or a zero byte bound. They refuse a positive byte
+bound or unknown cursor because read-ahead can hide the logical position.
 
 ### Multithread steps
 
