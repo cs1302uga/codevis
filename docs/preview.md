@@ -176,6 +176,10 @@ if view.trace_result:
   arguments, input and captured output. Cache errors appear in diagnostics.
   Keep deliberate saves outside this subdirectory.
 
+For the replacement engine's integration checks, see
+[cached Java delivery](java-results.md#deliver-a-cached-java-trace).
+The installed preview continues to use the external engine's payload.
+
 ### Inspect and clear the cache
 
 Use the same private directory you passed to tracing. These commands work

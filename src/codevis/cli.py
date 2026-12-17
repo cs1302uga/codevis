@@ -587,6 +587,10 @@ def _execute(
         elif result.trace is None:
             return 1
         elif args.format == "modern":
+            if result.cached and tracer is not None:
+                raise OSError(
+                    "Missing original Java job facts for modern export"
+                )
             losses = _losses(result.trace)
             if losses:
                 print("Modern JSON loses " + ", ".join(losses), file=sys.stderr)

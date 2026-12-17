@@ -27,6 +27,26 @@ If the writer refuses the result or delivery fails, the command reports
 status 3 and attempts [native recovery](adr/0002-rendering-eligibility-and-recovery.md#recovery)
 when a recording exists. Recovery never starts another guest.
 
+## Deliver a cached Java trace
+
+With a [verified supplied tracer](preview.md#reuse-a-previous-execution),
+the root cache keeps the original job facts alongside the native trace.
+The caller can request native output or an image first and request a
+modern envelope on a later hit. The writer uses the original arguments,
+limits, measurements and diagnostics. For example, a single invalid byte
+and the three UTF-8 bytes for `�` can produce the same text. Each job
+keeps its measured byte count. Cache notices stay on stderr.
+
+A valid native hit can lack a required export field. Modern delivery
+then returns status 3, preserves the destination and attempts native
+recovery. Even with `--allow-lossy`, it never substitutes a bare payload
+or reruns the guest. A later native request can still use the entry.
+A checksum failure instead causes a reported cache miss.
+
+The internal standalone adapter still bypasses caching on its own.
+The integration tests supply an identity for controlled inputs. Production
+reuse requires verification of the builds and inputs actually consumed.
+
 ## Export a saved Java trace
 
 Use the integrated `codevis` package when you want to save a native

@@ -10,10 +10,11 @@ import pathlib
 import re
 import stat
 import tempfile
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from typing import Literal
 
-from codevis_core import native
+import codevis_tracer_java as java
+from codevis_core import GuestOutcome, native
 
 from codevis import _jobs, _preview
 
@@ -147,6 +148,64 @@ def _read(
     return _decode(path, entry_bytes, identity)
 
 
+def _can_reuse_labels(quality: str | None, diagnostics: Sequence[str]) -> bool:
+    """Checks label quality in addition to the adapter's input attestation.
+
+    Args:
+        quality: Original label assessment, if analysis ran.
+        diagnostics: Messages preserved for the next caller.
+
+    Returns:
+        Whether the request can qualify under the verified identity.
+    """
+    return quality in (None, "resolved") or (
+        quality == "unsupported" and bool(diagnostics)
+    )
+
+
+def _java_facts(record: dict, outcome: GuestOutcome) -> java.Result:
+    """Restores the original request evidence without a second recording.
+
+    Args:
+        record: Named result and context fields from the cache entry.
+        outcome: Termination evidence from the matching native trace.
+
+    Returns:
+        Job evidence for the separately stored native trace.
+
+    Raises:
+        KeyError: A required export field is missing.
+        TypeError: A field has the wrong shape.
+        ValueError: The record conflicts with a reusable execution.
+    """
+    context = record["context"]
+    if not isinstance(context, dict):
+        raise TypeError("Invalid cached Java context")
+    for name in java.Context._fields:
+        if name not in context:
+            raise KeyError(name)
+    if (
+        record["status"] != "completed"
+        or record["reason"] is not None
+        or record["phase"] != "trace"
+        or not isinstance(record["diagnostics"], list)
+        or not isinstance(context["args"], list)
+    ):
+        raise ValueError("Invalid cached Java job")
+    context["args"] = tuple(context["args"])
+    return java.Result(
+        status=record["status"],
+        reason=record["reason"],
+        phase=record["phase"],
+        diagnostics=tuple(record["diagnostics"]),
+        context=java.Context(**context),
+        label_quality=record["label_quality"],
+        capture=None,
+        guest_outcome=(outcome.kind, outcome.exception_type),
+        guest_exit_code=outcome.exit_code,
+    )
+
+
 def _decode(
     path: pathlib.Path, entry_bytes: bytes, identity: _jobs.CacheIdentity | None
 ) -> _jobs.TraceResult:
@@ -171,7 +230,7 @@ def _decode(
     entry = json.loads(payload)
     trace = native.loads(entry["trace"])
     notices = entry["diagnostics"]
-    modern = entry["modern"]
+    modern = entry.get("modern")
     if (
         not trace.cache_eligible
         or not isinstance(notices, list)
@@ -179,12 +238,25 @@ def _decode(
         or not isinstance(modern, str | None)
     ):
         raise ValueError("Invalid cache entry")
+    facts = None
+    if "java" in entry:
+        record = entry["java"]
+        if not isinstance(record, dict) or not _can_reuse_labels(
+            record.get("label_quality"), notices
+        ):
+            raise ValueError("Invalid cached Java label quality")
+        try:
+            facts = _java_facts(record, trace.guest_outcome)
+        except KeyError as error:
+            # A missing export detail cannot invalidate a native hit.
+            notices.append(f"Missing cached Java job field: {error}")
     return _jobs.TraceResult(
         trace,
         tuple(notices),
         cached=True,
         cache_identity=identity,
         _modern=modern.encode() if modern is not None else None,
+        _java_facts=facts,
     )
 
 
@@ -215,14 +287,23 @@ def _write(path: pathlib.Path, result: _jobs.TraceResult) -> None:
         ValueError: The capture cannot be encoded safely.
     """
     assert result.trace is not None
-    payload = json.dumps(
-        {
-            "trace": native.dumps(result.trace).decode(),
-            "diagnostics": result.diagnostics,
-            "modern": result._modern.decode() if result._modern else None,
-        },
-        ensure_ascii=False,
-    ).encode()
+    entry = {
+        "trace": native.dumps(result.trace).decode(),
+        "diagnostics": result.diagnostics,
+    }
+    facts = result._java_facts
+    if facts is not None:
+        entry["java"] = {
+            "status": facts.status,
+            "reason": facts.reason,
+            "phase": facts.phase,
+            "diagnostics": facts.diagnostics,
+            "label_quality": facts.label_quality,
+            "context": facts.context._asdict(),
+        }
+    else:
+        entry["modern"] = result._modern.decode() if result._modern else None
+    payload = json.dumps(entry, ensure_ascii=False).encode()
     with (
         _locked(path.parent),
         tempfile.NamedTemporaryFile(
@@ -367,7 +448,11 @@ def finalize(requests: list[Request]) -> tuple[_jobs.TraceResult, ...]:
             and not result.cached
             and result.failure is None
         ):
-            if result.cache_identity == request.identity:
+            facts = result._java_facts
+            if result.cache_identity == request.identity and (
+                facts is None
+                or _can_reuse_labels(facts.label_quality, result.diagnostics)
+            ):
                 winners[request.path] = index
             else:
                 request.notices.append(
