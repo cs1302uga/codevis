@@ -155,17 +155,14 @@ def _stream(stream: _model.Stream, name: str) -> str:
 def _payload(
     context: _model.Context,
     capture: _model.Capture,
-    format_name: str,
-    *,
-    should_inline_strings: bool,
+    display: _steps.Display,
 ) -> dict[str, Any]:
     """Builds the source header and preserves the recorded sequence.
 
     Args:
         context: Source and input metadata for this recording.
         capture: Recording to export.
-        format_name: Either modern or pytutor.
-        should_inline_strings: Whether Python Tutor slots show string text.
+        display: Output format and optional primitive and string displays.
 
     Returns:
         A trace payload with the requested format's sequence field.
@@ -175,7 +172,7 @@ def _payload(
     """
     if type(capture.multithread) is not bool:
         raise ValueError("multithread")
-    if capture.multithread and format_name == "pytutor":
+    if capture.multithread and display.format_name == "pytutor":
         raise ValueError("pytutor cannot represent multithread recordings")
     if capture.steps is None or not isinstance(capture.steps, tuple):
         raise ValueError("steps")
@@ -202,30 +199,22 @@ def _payload(
         "entryFile": context.entry_file,
     }
     try:
-        steps = _steps.sequence(
-            capture,
-            context.stdin,
-            is_modern=format_name == "modern",
-            should_inline_strings=should_inline_strings,
-        )
+        steps = _steps.sequence(capture, context.stdin, display)
     except AttributeError as error:
         raise ValueError(f"steps missing field: {error.name}") from error
-    if format_name == "modern":
+    if display.format_name == "modern":
         payload.update(format="modern", steps=steps, breakpoints=None)
     else:
         payload.update(userlog="", trace=steps)
     return payload
 
 
-def _document(
-    result: _model.Result, format_name: str, *, should_inline_strings: bool
-) -> dict[str, Any]:
+def _document(result: _model.Result, display: _steps.Display) -> dict[str, Any]:
     """Collects original job facts and one optional recording.
 
     Args:
         result: Recorded disposition and job context.
-        format_name: Requested output format.
-        should_inline_strings: Whether Python Tutor slots show string text.
+        display: Output format and optional primitive and string displays.
 
     Returns:
         The shared version 1 document.
@@ -234,7 +223,7 @@ def _document(
         ValueError: Required fields are inconsistent or invalid.
         AttributeError: A structural input lacks a required attribute.
     """
-    if format_name not in ("modern", "pytutor"):
+    if display.format_name not in ("modern", "pytutor"):
         raise ValueError("format")
     context = result.context
     if context is None:
@@ -277,12 +266,7 @@ def _document(
     else:
         stdout = _stream(capture.stdout, "stdout")
         stderr = _stream(capture.stderr, "stderr")
-        payload = _payload(
-            context,
-            capture,
-            format_name,
-            should_inline_strings=should_inline_strings,
-        )
+        payload = _payload(context, capture, display)
         if result.phase != "trace":
             raise ValueError("capture outside trace phase")
         if capture.completeness not in ("complete", "incomplete", "unknown"):
@@ -319,7 +303,7 @@ def _document(
             raise ValueError("guest_exit_code conflicts with completion")
     return {
         "schemaVersion": 1,
-        "format": format_name,
+        "format": display.format_name,
         "status": "stopped" if result.status == "cancelled" else result.status,
         "stopReason": result.reason,
         "phase": result.phase,
@@ -340,6 +324,7 @@ def envelope(
     *,
     format_name: str,
     should_inline_strings: bool = False,
+    should_include_primitive_bits: bool = False,
 ) -> bytes:
     """Serializes a version 1 result without launching a guest.
 
@@ -348,6 +333,7 @@ def envelope(
         format_name: Either modern or pytutor.
         should_inline_strings: Show string text in Python Tutor slots, losing
             visible string identity. Modern output always keeps references.
+        should_include_primitive_bits: Add descriptors for captured primitives.
 
     Returns:
         Complete UTF-8 JSON bytes for the supported recording.
@@ -357,10 +343,13 @@ def envelope(
     """
     if type(should_inline_strings) is not bool:
         raise ValueError("should_inline_strings")
+    if type(should_include_primitive_bits) is not bool:
+        raise ValueError("should_include_primitive_bits")
+    display = _steps.Display(
+        format_name, should_inline_strings, should_include_primitive_bits
+    )
     try:
-        document = _document(
-            result, format_name, should_inline_strings=should_inline_strings
-        )
+        document = _document(result, display)
     except AttributeError as error:
         raise ValueError(f"Missing field: {error.name}") from error
     return json.dumps(document, allow_nan=False).encode("utf-8")
