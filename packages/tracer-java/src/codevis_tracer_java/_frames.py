@@ -8,6 +8,7 @@ from codevis_tracer_java import _model, _source, _wire
 
 _ELEMENT_BYTES = 64
 _LAMBDA_MARKER = "$$Lambda.0x"
+_ARRAY_LIST = "Ljava/util/ArrayList;"
 _LINKED_MAP = "Ljava/util/LinkedHashMap;"
 _LINKED_SET = "Ljava/util/LinkedHashSet;"
 _ENTRY = "Ljava/util/LinkedHashMap$Entry;"
@@ -560,7 +561,7 @@ class Frames:
                 or (
                     self._options["inspection"] == "TRUSTED"
                     and (
-                        actual in (_LINKED_MAP, _LINKED_SET)
+                        actual in (_ARRAY_LIST, _LINKED_MAP, _LINKED_SET)
                         or actual in _TAG_BY_WRAPPER
                     )
                 )
@@ -947,6 +948,41 @@ class Frames:
             return None
         return position
 
+    def _list_storage(
+        self, object_id: int, class_id: int
+    ) -> tuple[bytes, int] | None:
+        """Finds the occupied prefix of a suspended JDK ArrayList.
+
+        Args:
+            object_id: List identity to keep in the snapshot.
+            class_id: Exact ArrayList runtime class.
+
+        Returns:
+            Encoded array ID and logical size, or None if the layout or
+            capacity cannot account for the list.
+
+        Raises:
+            ProtocolError: The VM rejected a read or returned a wrong count.
+        """
+        field_by_signature = self._platform_fields(class_id)
+        size_id = field_by_signature.get(("size", "I"))
+        storage_id = field_by_signature.get(("elementData", "[" + _OBJECT))
+        if size_id is None or storage_id is None:
+            return None
+        reply = self._field_values(object_id, (size_id, storage_id))
+        if reply.take(1) != b"I":
+            return None
+        size = reply.num(4)
+        if reply.take(1) != b"[":
+            return None
+        array_id = reply.take(self._vm.object_id_bytes)
+        target_id = int.from_bytes(array_id, "big")
+        if not target_id or self.reference_type(target_id)[1] != "[" + _OBJECT:
+            return None
+        if size > self._vm.command(13, 1, array_id).num(4):
+            return None
+        return array_id, size
+
     def _collection(
         self, object_id: int, class_id: int, descriptor: str, pending: Pending
     ) -> tuple:
@@ -1212,8 +1248,16 @@ class Frames:
                         primitive[2],
                     )
                 continue
-            array_id = _wire.integer(object_id, vm.object_id_bytes)
-            length = vm.command(13, 1, array_id).num(4)
+            if descriptor == _ARRAY_LIST:
+                storage = self._list_storage(object_id, class_id)
+                if storage is None:
+                    continue
+                array_id, length = storage
+                component = _OBJECT
+            else:
+                array_id = _wire.integer(object_id, vm.object_id_bytes)
+                length = vm.command(13, 1, array_id).num(4)
+                component = descriptor[1:]
             self._charge(length)
             elements = []
             if length:
@@ -1221,8 +1265,10 @@ class Frames:
                     13, 2, array_id + _wire.integer(0) + _wire.integer(length)
                 )
                 element_tag = chr(reply.num(1))
-                component_type = self._type_name(descriptor[1:])
-                for _ in range(reply.num(4)):
+                component_type = self._type_name(component)
+                if reply.num(4) != length:
+                    raise _wire.ProtocolError("Wrong number of array elements")
+                for _ in range(length):
                     tag = (
                         element_tag
                         if element_tag in _PRIMITIVES

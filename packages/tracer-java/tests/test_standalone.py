@@ -106,6 +106,36 @@ _REASONS_BY_BUDGET = {
 class Admission(unittest.TestCase):
     """Checks validation and control flow without starting a JVM."""
 
+    def test_array_list_layout(self) -> None:
+        """Leaves a list opaque for missing fields or insufficient storage."""
+        vm = mock.Mock(object_id_bytes=4)
+        frames = _frames.Frames(vm, {})
+        frames.objects["1"] = ("unavailable", "java.util.ArrayList")
+        field_by_signature = {
+            ("size", "I"): 3,
+            ("elementData", "[Ljava/lang/Object;"): 4,
+        }
+        reply = _source.Reader(struct.pack(">cIcI", b"I", 2, b"[", 5))
+        vm.command.return_value = _source.Reader(_wire.integer(1))
+        with (
+            mock.patch.object(
+                frames, "_platform_fields", side_effect=({}, field_by_signature)
+            ),
+            mock.patch.object(frames, "_field_values", return_value=reply),
+            mock.patch.object(
+                frames,
+                "reference_type",
+                return_value=(6, "[Ljava/lang/Object;"),
+            ),
+        ):
+            for _ in range(2):
+                frames._expand([(1, 2, "Ljava/util/ArrayList;")])
+                self.assertEqual(
+                    frames.objects,
+                    {"1": ("unavailable", "java.util.ArrayList")},
+                )
+        vm.command.assert_called_once_with(13, 1, _wire.integer(5))
+
     def test_input_bound_unavailable(self) -> None:
         """Reports missing evidence and rejects nonsequential offsets."""
         submission = mock.Mock(options=java.SessionOptions().resolve(None))
@@ -2018,6 +2048,71 @@ class Parent {
         self.assertEqual(
             [binding[3][2] for binding in fields.values()], [7, 1, 2]
         )
+
+    def test_array_list_limits(self) -> None:
+        """Checks logical size before reading storage and skips subclasses."""
+        source = """import java.util.ArrayList;
+public class Shelf extends ArrayList<Object> {
+    int marker = 7;
+    public static void main(String[] args) {
+        ArrayList<Object> entries = new ArrayList<>(50_000);
+        Shelf shelf = new Shelf();
+        entries.add(shelf);
+        entries.add(null);
+        System.out.print(entries.size());
+    }
+}
+"""
+        jobs = tuple(
+            java.Job.from_text(
+                source,
+                options=java.TraceOptions(
+                    breakpoints=(8, 9),
+                    remove_main_args=True,
+                    type_style="simple",
+                    **settings,
+                ),
+            )
+            for settings in ({"max_elements": 5}, {"inspection": "FIELDS"})
+        )
+        with (
+            java.Session(java.SessionOptions(max_jvms=1)) as session,
+            mock.patch.object(
+                _wire.Connection,
+                "command",
+                autospec=True,
+                side_effect=_wire.Connection.command,
+            ) as send,
+        ):
+            limited, raw = session.trace_all(jobs)
+        self.assertEqual(limited.reason, "element_limit", limited.diagnostics)
+        self.assertEqual(raw.status, "completed", raw.diagnostics)
+        assert limited.capture and raw.capture
+        (retained,) = limited.capture.steps
+        self.assertEqual(retained.threads[0][1][-1][4], 8)
+        bindings = retained.threads[0][1][-1][2]
+        shelf = bindings["shelf"][3]
+        self.assertEqual(
+            retained.objects[bindings["entries"][3][1]],
+            ("array", "ArrayList", (shelf,)),
+        )
+        self.assertEqual(
+            retained.objects[shelf[1]],
+            (
+                "fields",
+                "Shelf",
+                {"marker": ("declared", "int", False, ("primitive", "int", 7))},
+            ),
+        )
+        self.assertEqual(len(raw.capture.steps), 2)
+        for step in raw.capture.steps:
+            self.assertIn(("unavailable", "ArrayList"), step.objects.values())
+        reads = [
+            call.args[3][-8:]
+            for call in send.call_args_list
+            if call.args[1:3] == (13, 2)
+        ]
+        self.assertEqual(reads, [_wire.integer(0) + _wire.integer(1)])
 
     def test_linked_collections(self) -> None:
         """Keeps ordered pairs, aliases and cycles without exposing nodes."""
