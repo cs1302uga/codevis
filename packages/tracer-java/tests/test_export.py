@@ -118,6 +118,80 @@ def _recording() -> Any:
 class Envelope(unittest.TestCase):
     """Checks structural inputs without loading Java or running a guest."""
 
+    def test_result_document(self) -> None:
+        """Preserves facts that the display formats omit or cannot encode."""
+        result = _recording()
+        result.status = result.reason = "cancelled"
+        result.guest_exit_code = None
+        result.label_quality = "unsupported"
+        result.context.counters.update(
+            snapshotsCaptured=2, snapshotsRetained=1, retainedBytes=256
+        )
+        capture = result.capture
+        capture.stop_reason = "cancelled"
+        capture.final_input = ("upper_bound", 5, "byte")
+        capture.provenance = {"language": "java"}
+        capture.multithread = True
+        capture.steps = (
+            java.Step(
+                threads=(("42", ()),),
+                statics={},
+                objects={
+                    "42": ("unavailable", "Thread"),
+                    "7": ("map", "Map", ((("ref", "42"), ("ref", "7")),)),
+                    "8": ("string", "String", "\ud800"),
+                },
+                input=("unknown", None, None),
+                visible_chunks=(1, 0),
+                cause=("thread_start",),
+                triggering_thread_id="42",
+                thread_details={"42": ("worker", "RUNNABLE")},
+            ),
+        )
+        original = copy.deepcopy(result)
+        with mock.patch("subprocess.Popen", side_effect=AssertionError):
+            encoded = java.dumps(result)
+            self.assertIsInstance(encoded, bytes)
+            self.assertEqual(encoded, java.dumps(result, format="result"))
+            with self.assertRaisesRegex(
+                java.ExportError, "pytutor.*multithread"
+            ):
+                java.dumps(result, format="pytutor")
+            with self.assertRaisesRegex(java.ExportError, "format"):
+                java.dumps(result, format="other")
+        self.assertEqual(result, original)
+        document = json.loads(encoded)
+        self.assertEqual(document["format"], "codevis.java.result")
+        self.assertEqual(document["schemaVersion"], 1)
+        self.assertEqual(document["status"], "cancelled")
+        self.assertEqual(document["label_quality"], "unsupported")
+        self.assertIsNone(document["guest_exit_code"])
+        self.assertEqual(document["guest_outcome"], ["unknown", None])
+        self.assertEqual(document["diagnostics"], ["first", "second"])
+        self.assertEqual(
+            document["context"]["counters"], result.context.counters
+        )
+        self.assertEqual(document["context"]["limits"], result.context.limits)
+        saved = document["capture"]
+        self.assertEqual(saved["stdout"], [["ok", "�"], True])
+        self.assertEqual(saved["final_input"], ["upper_bound", 5, "byte"])
+        self.assertEqual(saved["provenance"], capture.provenance)
+        (step,) = saved["steps"]
+        self.assertEqual(step["step"], 1)
+        self.assertEqual(step["input"], ["unknown", None, None])
+        self.assertEqual(step["visible_chunks"], [1, 0])
+        self.assertEqual(step["cause"], ["thread_start"])
+        self.assertEqual(step["triggering_thread_id"], "42")
+        self.assertEqual(step["thread_details"]["42"], ["worker", "RUNNABLE"])
+        self.assertEqual(step["objects"]["42"], ["unavailable", "Thread"])
+        self.assertEqual(step["objects"]["8"][2], "\ud800")
+        self.assertEqual(
+            step["objects"]["7"][2], [[["ref", "42"], ["ref", "7"]]]
+        )
+        del result.capture.final_input
+        with self.assertRaisesRegex(java.ExportError, "final_input"):
+            java.dumps(result)
+
     def test_repeated_steps(self) -> None:
         """Retains equal hits, sparse invocation IDs and exact input units."""
         result = _recording()
@@ -2399,6 +2473,74 @@ public class Ledger {
                                 "isEntry": True,
                             },
                         )
+
+    def test_saved_batch(self) -> None:
+        """Saves every job after close even when a projection fails."""
+        source = """public class Read {
+    public static void main(String[] args) throws Exception {
+        int first = System.in.read();
+        System.out.print(first);
+    }
+}
+"""
+        jobs = (
+            java.Job.from_text("class Bad { int n = ; }"),
+            java.Job.from_text(
+                source, stdin="ABC", options=java.TraceOptions(breakpoints=(4,))
+            ),
+            java.Job.from_text(
+                _SOURCE, options=java.TraceOptions(breakpoints=(99,))
+            ),
+            java.Job.from_text(
+                _SOURCE,
+                options=java.TraceOptions(
+                    all_breakpoints=True, max_snapshots=1
+                ),
+            ),
+            java.Job.from_text(
+                _SOURCE, options=java.TraceOptions(breakpoints=(3, 4))
+            ),
+        )
+        with java.Session(java.SessionOptions(max_jvms=2)) as session:
+            results = session.trace_all(jobs)
+        original = copy.deepcopy(results)
+        with mock.patch("subprocess.Popen", side_effect=AssertionError):
+            documents = [json.loads(java.dumps(result)) for result in results]
+            for format_name in (*_FORMATS, *_FORMATS[::-1]):
+                with self.assertRaisesRegex(
+                    java.ExportError, f"{format_name}.*step 1.*UTF-16"
+                ):
+                    java.dumps(results[1], format=format_name)
+                for index in (0, 2, 3, 4):
+                    self.assertEqual(
+                        java.dumps(results[index], format=format_name),
+                        _export.envelope(
+                            results[index], format_name=format_name
+                        ),
+                    )
+            self.assertEqual(results, original)
+        failed, bounded, missed, limited, completed = documents
+        self.assertEqual(failed["phase"], "compile")
+        self.assertIsNone(failed["capture"])
+        self.assertTrue(failed["diagnostics"])
+        self.assertEqual(bounded["status"], "completed")
+        chunks, is_truncated = bounded["capture"]["stdout"]
+        self.assertEqual("".join(chunks), "65")
+        self.assertFalse(is_truncated)
+        self.assertEqual(
+            bounded["capture"]["steps"][0]["input"], ["upper_bound", 3, "byte"]
+        )
+        self.assertEqual(missed["capture"]["steps"], [])
+        self.assertEqual(missed["guest_outcome"], ["success", None])
+        self.assertEqual(missed["guest_exit_code"], 0)
+        self.assertEqual(limited["reason"], "snapshot_limit")
+        self.assertEqual(limited["capture"]["completeness"], "incomplete")
+        self.assertEqual(len(limited["capture"]["steps"]), 1)
+        capture = completed["capture"]
+        self.assertEqual([step["step"] for step in capture["steps"]], [1, 2])
+        self.assertEqual(capture["steps"][0]["visible_chunks"], [0, 0])
+        self.assertEqual("".join(capture["stdout"][0]), "before")
+        self.assertEqual("".join(capture["stderr"][0]), "after")
 
     def test_results(self) -> None:
         """Distinguishes misses, first-step stops and pre-guest failures."""

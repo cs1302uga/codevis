@@ -1,4 +1,4 @@
-"""Build version 1 Java result envelopes from recorded facts alone."""
+"""Save standalone Java results and project them into v1 display formats."""
 
 import json
 from collections.abc import Mapping
@@ -27,6 +27,76 @@ _COUNTERS = _STREAM_COUNTS | {
     "droppedSnapshots",
     "elapsedMillis",
 }
+
+
+class ExportError(ValueError):
+    """A requested document cannot represent the supplied result."""
+
+
+def _result_document(result: _model.Result) -> dict[str, Any]:
+    """Keeps the typed record fields and original identifiers in JSON.
+
+    Args:
+        result: A returned job or a structurally compatible record.
+
+    Returns:
+        A versioned document with one position per retained snapshot.
+
+    Raises:
+        AttributeError: A required record field is missing.
+    """
+    document = {name: getattr(result, name) for name in _model.Result._fields}
+    document.update(format="codevis.java.result", schemaVersion=1)
+    document["context"] = {
+        name: getattr(result.context, name) for name in _model.Context._fields
+    }
+    capture = result.capture
+    if capture is not None:
+        recording = {
+            name: getattr(capture, name) for name in _model.Capture._fields
+        }
+        recording["steps"] = [
+            {
+                "step": position,
+                **{name: getattr(step, name) for name in _model.Step._fields},
+            }
+            for position, step in enumerate(capture.steps, 1)
+        ]
+        document["capture"] = recording
+    return document
+
+
+def dumps(
+    result: _model.Result,
+    *,
+    format: str = "result",  # noqa: A002 - public keyword
+) -> bytes:
+    """Saves a result in memory without running Java or modifying the job.
+
+    Args:
+        result: A standalone result, including failed or cancelled jobs.
+        format: "result" preserves all observations. "modern" and "pytutor"
+            request the corresponding v1 display envelope.
+
+    Returns:
+        One UTF-8 JSON document. No open session or JDK is required.
+
+    Raises:
+        ExportError: The format is unknown, required evidence is missing,
+            or a display format cannot represent this recording.
+    """
+    if format not in ("result", "modern", "pytutor"):
+        raise ExportError(f"Unknown Java result format {format!r}")
+    try:
+        if format == "result":
+            return json.dumps(
+                _result_document(result), allow_nan=False, separators=(",", ":")
+            ).encode("utf-8")
+        return envelope(result, format_name=format)
+    except AttributeError as error:
+        raise ExportError(f"Missing result field {error.name}") from error
+    except (TypeError, ValueError) as error:
+        raise ExportError(f"Cannot export {format} ({error})") from error
 
 
 def _keys(fields: Mapping, expected: set[str], name: str) -> None:

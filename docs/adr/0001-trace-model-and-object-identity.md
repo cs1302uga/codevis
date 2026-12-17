@@ -1,7 +1,7 @@
 ---
 status: accepted
 date: 2026-12-13
-amended: 2026-12-16
+amended: 2026-12-17
 ---
 
 # Preserve object identity across immutable snapshots
@@ -94,8 +94,14 @@ Preserve legitimate gaps in imported traces, including unknown completeness.
 | Format | Reader | Writer | Default for |
 | --- | --- | --- | --- |
 | Codevis | Core | Core | Integrated API and CLI |
-| Modern Java JSON | Core | Java tracer | Standalone Java tracer |
+| Java job JSON | JSON tools | Java tracer | Standalone Java tracer |
+| Modern Java JSON | Core (payload) | Java tracer | Explicit requests only |
 | Python Tutor JSON | Deferred | Java tracer | Explicit requests only |
+
+The [standalone result](../standalone-java.md#save-a-standalone-result)
+uses a versioned `codevis.java.result` document. It preserves job facts
+even when no recording exists. Core owns the native `codevis.trace`
+document. Saving a standalone job requires neither core nor a JDK.
 
 The integrated API delegates to these readers and writers. Only native
 writing is available with core alone. Standalone Java writers accept a

@@ -882,10 +882,16 @@ def sequence(
                     )
                 has_entry_returned = True
         stdout_count, stderr_count = step.visible_chunks
+        try:
+            consumed = _consumed(stdin_bytes, step.input)
+        except ValueError as error:
+            raise ValueError(
+                f"Cannot display input at step {position} ({error})"
+            ) from error
         row.update(
             stdout=_prefix(capture.stdout[0], stdout_count),
             stderr=_prefix(capture.stderr[0], stderr_count),
-            stdinConsumed=_consumed(stdin_bytes, step.input),
+            stdinConsumed=consumed,
             stdinOffset=step.input[1],
         )
         if (

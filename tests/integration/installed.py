@@ -99,6 +99,8 @@ class InstalledWheel(unittest.TestCase):
             self.assertEqual(job.source, "public class Example {}")
             self.assertTrue(callable(tracer.breakpoints))
             self.assertTrue(callable(tracer.trace))
+            self.assertTrue(callable(tracer.dumps))
+            self.assertTrue(issubclass(tracer.ExportError, ValueError))
             jpype = importlib.import_module("jpype")
             self.assertFalse(jpype.isJVMStarted())
             print(f"JPype {jpype.__version__}")
