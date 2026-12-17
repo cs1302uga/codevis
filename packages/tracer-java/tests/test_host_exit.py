@@ -4,6 +4,7 @@ The observer uses Java ProcessHandle through the installed JPype dependency.
 Run its JVM outside both the test runner and the host under test.
 """
 
+import concurrent.futures
 import contextlib
 import json
 import os
@@ -16,12 +17,19 @@ import tempfile
 import threading
 import time
 import unittest
-from typing import Any
+from typing import Any, BinaryIO
 from unittest import mock
 
 import codevis_tracer_java as java
 import jpype
-from codevis_tracer_java import _debug, _declarations, _run, _supervisor, _wire
+from codevis_tracer_java import (
+    _debug,
+    _declarations,
+    _run,
+    _supervisor,
+    _wire,
+    _workspace,
+)
 
 _SCRIPT = pathlib.Path(__file__).resolve()
 _SOURCE = """public class Demo {
@@ -242,6 +250,14 @@ def _observe() -> None:
             {role: child.pid() for role, child in owned_by_role.items()},
         )
         assert all(child.isAlive() for child in owned_by_role.values())
+        with mock.patch.object(tempfile, "tempdir", os.getcwd()):
+            root = _workspace._root()
+            (record,) = root.glob("*.owner")
+            group = record.with_suffix("")
+            assert len(list(group.glob("*.log"))) == 6
+            with java.Session() as live:
+                assert live._recovery_skips
+                assert group.is_dir()
         start_seconds = time.monotonic()
         assert host.destroyForcibly()
         try:
@@ -262,6 +278,12 @@ def _observe() -> None:
             print("Owned exit upper bounds (s)", json.dumps(elapsed_by_role))
             assert elapsed_by_role.keys() == owned_by_role.keys()
             assert max(elapsed_by_role.values()) <= 5
+            with (
+                mock.patch.object(tempfile, "tempdir", os.getcwd()),
+                java.Session() as recovery,
+            ):
+                assert not recovery._recovery_skips, recovery._recovery_skips
+                assert not group.exists() and not record.exists()
             assert control.poll() is None
         finally:
             for role, child in reversed(owned_by_role.items()):
@@ -275,6 +297,367 @@ def _observe() -> None:
                         "Harness could not stop surviving children"
                     )
                 time.sleep(0.01)
+
+
+def _abandon(
+    parent: pathlib.Path,
+    *,
+    should_hold: bool = False,
+    should_fail: bool = False,
+) -> pathlib.Path:
+    """Exits a disposable host without running workspace finalizers.
+
+    Args:
+        parent: Isolated temporary area shared with the test.
+        should_hold: Pause the supervisor with its child still running.
+        should_fail: Request an executable that does not exist.
+
+    Returns:
+        Workspace path reported by the original host.
+    """
+    if should_hold:
+        # Keep the actual control pipe and receipt writer. Only postpone kill.
+        (parent / "hold.py").write_text(
+            f"""
+import pathlib, runpy, subprocess, time
+parent = pathlib.Path({str(parent)!r})
+kill = subprocess.Popen.kill
+def hold(child):
+    (parent / "running").write_text(str(child.pid))
+    due = time.monotonic() + 20
+    while not (parent / "release").exists() and time.monotonic() < due:
+        time.sleep(.01)
+    kill(child)
+subprocess.Popen.kill = hold
+runpy.run_path({_supervisor.__file__!r}, run_name="__main__")
+"""
+        )
+    program = """
+import os, pathlib, sys, tempfile, subprocess
+from codevis_tracer_java import _workspace, _supervisor
+
+parent = pathlib.Path.cwd()
+tempfile.tempdir = str(parent)
+with _workspace.directory() as work, _workspace.directory() as sibling:
+    (sibling / "peer").write_bytes(b"preserved")
+    (work / "sentinel").write_bytes(b"owned")
+    print(work, flush=True)
+    if sys.argv[2] == "True":
+        try:
+            _supervisor.Process([str(parent / "missing")], cwd=work)
+        except FileNotFoundError:
+            pass
+        else:
+            raise AssertionError("Missing child started")
+    if sys.argv[1] == "True":
+        _supervisor.__file__ = str(parent / "hold.py")
+        process = _supervisor.Process(
+            [_supervisor._INTERPRETER, "-IS", "-c",
+             "import time; time.sleep(40)"],
+            cwd=work, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        (parent / "supervisor").write_text(str(process.pid))
+    os._exit(0)
+"""
+    path = subprocess.check_output(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            program,
+            str(should_hold),
+            str(should_fail),
+        ],
+        cwd=parent,
+        timeout=10,
+        text=True,
+    )
+    return pathlib.Path(path.strip())
+
+
+class Recovery(unittest.TestCase):
+    """Exercises startup recovery only inside disposable private roots."""
+
+    def setUp(self) -> None:
+        """Redirects both normal jobs and recovering sessions into the trial."""
+        parent = self.enterContext(tempfile.TemporaryDirectory())
+        self.parent = pathlib.Path(parent).resolve()
+        self.enterContext(
+            mock.patch.object(tempfile, "tempdir", str(self.parent))
+        )
+        self.root = _workspace._root()
+
+    def test_setup_failure(self) -> None:
+        """A failed record write leaves no unfinished group or workspace."""
+        header = _workspace._header
+
+        def fail_log(folder: pathlib.Path, record: pathlib.Path) -> bytes:
+            """Fails after the workspace and its log both exist.
+
+            Args:
+                folder: Directory being registered.
+                record: Owner record or workspace log.
+
+            Returns:
+                The original header for the group.
+
+            Raises:
+                OSError: The workspace log cannot be initialized.
+            """
+            if record.suffix == ".log":
+                raise OSError("log failure")
+            return header(folder, record)
+
+        for failure in (OSError("owner failure"), fail_log):
+            with (
+                self.subTest(failure=failure),
+                mock.patch.object(_workspace, "_header", side_effect=failure),
+                self.assertRaisesRegex(OSError, "failure"),
+                _workspace.directory(),
+            ):
+                self.fail("Unregistered directory was returned")
+            self.assertFalse(list(self.root.iterdir()))
+
+    def test_failed_launch(self) -> None:
+        """A confirmed failed exec leaves no unaccounted child."""
+        work = _abandon(self.parent, should_fail=True)
+        with java.Session() as session:
+            self.assertFalse(session._recovery_skips)
+            self.assertFalse(work.parent.exists())
+
+    def test_removal_retry(self) -> None:
+        """A failed removal restores the claim for a later session."""
+        work = _abandon(self.parent)
+        unlink = pathlib.Path.unlink
+
+        def deny(entry: pathlib.Path, **options: Any) -> None:
+            """Denies removal of one verified workspace file.
+
+            Args:
+                entry: File selected for removal.
+                **options: Ordinary unlink options.
+
+            Raises:
+                PermissionError: The protected file is still in use.
+            """
+            if entry.name == "sentinel":
+                raise PermissionError
+            unlink(entry, **options)
+
+        with (
+            mock.patch.object(pathlib.Path, "unlink", deny),
+            java.Session() as session,
+        ):
+            self.assertTrue(session._recovery_skips)
+            self.assertEqual((work / "sentinel").read_bytes(), b"owned")
+        with java.Session():
+            self.assertFalse(list(self.root.iterdir()))
+
+    def test_surviving_child(self) -> None:
+        """All work stays until a real surviving child is reaped."""
+        work = _abandon(self.parent, should_hold=True)
+        marker = self.parent / "running"
+        try:
+            due_seconds = time.monotonic() + 10
+            while not marker.exists() or not marker.stat().st_size:
+                self.assertLess(time.monotonic(), due_seconds)
+                time.sleep(0.01)
+            child_pid = int(marker.read_text())
+            with java.Session() as session:
+                self.assertTrue(session._recovery_skips)
+                self.assertEqual((work / "sentinel").read_bytes(), b"owned")
+                self.assertFalse(_workspace._exited(child_pid))
+        finally:
+            (self.parent / "release").touch()
+            supervisor_pid = int((self.parent / "supervisor").read_text())
+            due_seconds = time.monotonic() + 10
+            while not _workspace._exited(supervisor_pid):
+                self.assertLess(time.monotonic(), due_seconds)
+                time.sleep(0.01)
+        self.assertTrue(_workspace._exited(child_pid))
+        with java.Session():
+            self.assertFalse(work.parent.exists())
+
+    def test_racing_sessions(self) -> None:
+        """Only one of two simultaneous claimants can remove the group."""
+        work = _abandon(self.parent)
+        barrier = threading.Barrier(2, timeout=10)
+        lock = _workspace._lock
+        claims = []
+
+        def contend(owner: BinaryIO) -> None:
+            """Races opened handles for the same record.
+
+            Args:
+                owner: Independent handle held by one of the sessions.
+            """
+            barrier.wait()
+            try:
+                lock(owner)
+                claims.append(owner.name)
+            finally:
+                barrier.wait()
+
+        def recover() -> None:
+            """Starts a session with independent ownership checks."""
+            with java.Session():
+                pass
+
+        with (
+            mock.patch.object(_workspace, "_lock", contend),
+            concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            attempts = [pool.submit(recover) for _ in range(2)]
+            for attempt in attempts:
+                attempt.result(timeout=15)
+        self.assertEqual(len(claims), 1)
+        self.assertFalse(work.parent.exists())
+        with java.Session():
+            self.assertFalse(list(self.root.iterdir()))
+
+    def test_uncertain_groups(self) -> None:
+        """Preserves unrelated bytes and reports skipped recovery privately."""
+        protected = [
+            self.parent / name
+            for name in ("Source.java", "output", "cache", "codevis-old")
+        ]
+        for path in protected:
+            path.write_bytes(b"caller")
+        lookalike = self.root / "123-00000000000000000000000000000000"
+        lookalike.mkdir()
+        (lookalike / "sentinel").write_bytes(b"owned")
+        missing, malformed, reused, linked, inaccessible, pending = [
+            _abandon(self.parent) for _ in range(6)
+        ]
+        missing.parent.with_suffix(".owner").unlink()
+        malformed.parent.with_suffix(".owner").write_bytes(b"ambiguous")
+        with pending.with_suffix(".log").open("ab") as log:
+            log.write(b"start\n")
+        if os.name == "nt":
+            subprocess.run(
+                [
+                    "cmd",
+                    "/c",
+                    "mklink",
+                    "/J",
+                    str(linked / "link"),
+                    str(lookalike),
+                ],
+                check=True,
+            )
+        else:
+            (linked / "link").symlink_to(lookalike, target_is_directory=True)
+        original_exit = _workspace._exited
+        reused_pid = int(reused.parent.name.split("-")[0])
+        original_entries = pathlib.Path.iterdir
+
+        def exited(pid: int) -> bool:
+            """Simulates PID reuse even though the original host exited.
+
+            Args:
+                pid: Candidate process ID.
+
+            Returns:
+                Whether the process is definitely gone.
+            """
+            return pid != reused_pid and original_exit(pid)
+
+        def entries(folder: pathlib.Path) -> Any:
+            """Simulates access denial independently of account privileges.
+
+            Args:
+                folder: Directory to enumerate.
+
+            Returns:
+                The ordinary directory iterator.
+
+            Raises:
+                PermissionError: The trial deliberately denies access.
+            """
+            if folder == inaccessible:
+                raise PermissionError
+            return original_entries(folder)
+
+        with (
+            _workspace.directory() as live,
+            mock.patch.object(_workspace, "_exited", exited),
+            mock.patch.object(pathlib.Path, "iterdir", entries),
+        ):
+            os.utime(live, (1, 1))
+            with java.Session() as session:
+                self.assertGreaterEqual(len(session._recovery_skips), 8)
+                result = session.trace(
+                    java.Job.from_text(
+                        "public class Plain {"
+                        " public static void main(String[] args) {"
+                        " System.out.print(17); } }"
+                    )
+                )
+                self.assertEqual(result.status, "completed")
+                self.assertFalse(result.diagnostics)
+                assert result.capture is not None
+                self.assertEqual("".join(result.capture.stdout[0]), "17")
+                self.assertFalse(result.capture.stderr[0])
+            self.assertTrue(live.is_dir())
+        for work in (
+            missing,
+            malformed,
+            reused,
+            linked,
+            inaccessible,
+            pending,
+            lookalike,
+        ):
+            self.assertEqual((work / "sentinel").read_bytes(), b"owned")
+        for path in protected:
+            self.assertEqual(path.read_bytes(), b"caller")
+
+    def test_transplanted_log(self) -> None:
+        """Workspace logs are bound to their original host group."""
+        first = _abandon(self.parent)
+        second = _abandon(self.parent)
+        (peer,) = first.parent.glob("*/peer")
+        moved = first.rename(second.parent / first.name)
+        first.with_suffix(".log").rename(moved.with_suffix(".log"))
+        with java.Session() as session:
+            self.assertTrue(session._recovery_skips)
+        self.assertEqual(peer.read_bytes(), b"preserved")
+        self.assertEqual((moved / "sentinel").read_bytes(), b"owned")
+        self.assertEqual((second / "sentinel").read_bytes(), b"owned")
+
+    def test_replaced_group(self) -> None:
+        """A directory exchanged just before the claim survives intact."""
+        work = _abandon(self.parent)
+        group = work.parent
+        original = self.parent / "original"
+        rename = pathlib.Path.rename
+
+        def replace(folder: pathlib.Path, target: pathlib.Path) -> pathlib.Path:
+            """Exchanges the source after inspection but before rename.
+
+            Args:
+                folder: Source of the claim or restoration.
+                target: Destination selected by the recovery code.
+
+            Returns:
+                Destination of the real rename.
+            """
+            if folder == group:
+                rename(group, original)
+                group.mkdir()
+                (group / "caller").write_bytes(b"protected")
+            return rename(folder, target)
+
+        with (
+            mock.patch.object(pathlib.Path, "rename", replace),
+            java.Session() as session,
+        ):
+            self.assertTrue(session._recovery_skips)
+        self.assertEqual((group / "caller").read_bytes(), b"protected")
+        self.assertEqual(
+            (original / work.name / "sentinel").read_bytes(), b"owned"
+        )
 
 
 class HostExit(unittest.TestCase):

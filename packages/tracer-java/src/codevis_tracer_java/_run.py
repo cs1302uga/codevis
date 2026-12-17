@@ -16,7 +16,14 @@ import time
 from collections.abc import Callable
 from typing import IO
 
-from codevis_tracer_java import _debug, _model, _source, _supervisor, _wire
+from codevis_tracer_java import (
+    _debug,
+    _model,
+    _source,
+    _supervisor,
+    _wire,
+    _workspace,
+)
 
 _JVM_PATHS = (
     "lib/server/libjvm.dylib",
@@ -174,9 +181,7 @@ class DeclarationWorker:
         ]
         self.completed = 0
         with contextlib.ExitStack() as resources:
-            directory = resources.enter_context(
-                tempfile.TemporaryDirectory(prefix="codevis-parser-")
-            )
+            directory = resources.enter_context(_workspace.directory())
             self._exchange_thread = resources.enter_context(
                 concurrent.futures.ThreadPoolExecutor(max_workers=1)
             )

@@ -286,6 +286,35 @@ checks every exit against one deadline and verifies that an unrelated
 process survives. Timing starts just before the termination request so
 the reported intervals include the time needed to stop the host.
 
+### Workspace recovery
+
+Opening a standalone session checks the current user's private Codevis
+temporary directory for work left by a terminated host. Overlapping jobs
+and parser workers share a host record. Each workspace has a separate log.
+Before each launch the host updates a digest of all workspace identities
+and expected launch counts. Each supervisor records its process ID in
+the matching log after reaping its child or confirming that no child
+started. An interrupted launch without either confirmation prevents
+recovery.
+
+Recovery requires exclusive access to the host record, matching directory
+and file identities, a complete log for every workspace and confirmation
+that the host and all recorded supervisors have exited. It checks the group
+again after moving it into a private directory. It removes only the entries
+it verified. The five-second shutdown deadline and the age of a directory
+have no bearing on this decision.
+
+A live or reused process ID, an unfinished launch, a link, an inaccessible
+entry or a changed identity prevents recovery. A later session can retry
+after shutdown finishes. Missing evidence can leave files indefinitely.
+Sessions keep skip reasons private. They do not add them to trace results,
+diagnostics or guest streams. If the private root cannot be verified, jobs
+still use temporary directories with normal cleanup only.
+
+Recovery leaves older unregistered directories, caller source trees,
+saved output and the execution cache alone. Normal close still reaps
+children and removes the session's own workspaces before returning.
+
 ### Session options
 
 Select a JDK with `SessionOptions(jdk_home=path)`, `JAVA_HOME` or the
