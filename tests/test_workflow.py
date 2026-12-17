@@ -177,6 +177,14 @@ class ContributorChecks(unittest.TestCase):
         self.assertIn("--container-architecture linux/arm64", launcher)
         self.assertIn("--cpus=4 --memory=6g --memory-swap=6g", launcher)
         self.assertIn("--container-daemon-socket -", launcher)
+        self.assertIn("packages/core/tests/benchmark_java.py", workflow)
+        script = "tests/integration/benchmark_standalone.py"
+        self.assertIn(script, launcher)
+        self.assertIn(script, workflow)
+        self.assertIn(
+            "packages/tracer-java/src/codevis_tracer_java/*.py", launcher
+        )
+        self.assertIn('"StandaloneResult"', launcher)
 
     def test_import_and_release_baseline(self) -> None:
         """Checks the shared instruction pointer and release version files."""
