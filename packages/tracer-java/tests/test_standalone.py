@@ -2116,6 +2116,50 @@ public class Pair {
                 )
                 self.assertEqual(step.objects[reference[1]], expected)
 
+    def test_array_view_storage(self) -> None:
+        """Keeps a list-only backing array out of the logical heap."""
+        source = """import java.util.Arrays;
+public class Hidden {
+    public static void main(String[] args) {
+        var view = Arrays.asList("a", "a");
+        System.out.print(view.size());
+    }
+}
+"""
+        for inspection in ("TRUSTED", "FIELDS"):
+            result = java.trace(
+                source,
+                options=java.TraceOptions(
+                    inspection=inspection,
+                    type_style="simple",
+                    breakpoints=(5,),
+                    remove_main_args=True,
+                    max_heap_objects=2,
+                ),
+            )
+            self.assertEqual(result.status, "completed", result.diagnostics)
+            assert result.capture
+            (step,) = result.capture.steps
+            view_id = step.threads[0][1][-1][2]["view"][3][1]
+            if inspection == "FIELDS":
+                self.assertEqual(
+                    step.objects, {view_id: ("unavailable", "Arrays$ArrayList")}
+                )
+            else:
+                self.assertEqual(step.objects[view_id][0], "array")
+                member = step.objects[view_id][2][0]
+                self.assertEqual(
+                    step.objects,
+                    {
+                        view_id: (
+                            "array",
+                            "Arrays$ArrayList",
+                            (member, member),
+                        ),
+                        member[1]: ("string", "String", "a"),
+                    },
+                )
+
     def test_array_list_limits(self) -> None:
         """Checks logical size before reading storage and skips subclasses."""
         source = """import java.util.ArrayList;
