@@ -34,6 +34,8 @@ engine for breakpoint discovery and tracing. Start with the
   dependency changed and restored during compilation on both JDKs.
   Compare [effective budgets](docs/preview.md#override-tracing-budgets)
   across Python, CLI and cache reuse. Check cancellation without a deadline.
+  Check [JVM heap migration](docs/preview.md#choose-jvm-heaps) against
+  compiler, declaration worker and guest launches on both JDKs.
   Preserve completed captures on close and discard pending
   writes on interrupt. Keep caller-owned adapters reusable.
   For [saved Java exports](docs/java-results.md#export-a-saved-java-trace),

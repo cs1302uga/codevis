@@ -10,7 +10,7 @@ from typing import Literal, TypedDict, Unpack
 
 import codevis_renderer_memory_map as maps
 
-from codevis import _cache, _jobs, _preview, _visualize
+from codevis import _cache, _jobs, _preview, _standalone, _visualize
 
 # Only tracers with a global stop switch need exclusive access. Use identity
 # so caller-owned adapters need neither hashing nor equality semantics.
@@ -58,7 +58,8 @@ class Session(contextlib.AbstractContextManager["Session"]):
         renderer: _visualize.Renderer = maps,
         cache: _jobs.CacheMode = "off",
         cache_dir: _jobs.PathInput | None = None,
-        **budgets: Unpack[_jobs._Budgets],
+        worker_heap_mib: int = 512,
+        **budgets: Unpack[_jobs._Overrides],
     ) -> None:
         """Configures tracing without launching Java or touching storage.
 
@@ -69,8 +70,10 @@ class Session(contextlib.AbstractContextManager["Session"]):
             renderer: Caller-owned drawing adapter for visualization.
             cache: Execute fresh, reuse eligible matches or refresh.
             cache_dir: Private storage location for reuse or refresh.
-            **budgets: Defaults for omitted job limits. None disables a
-                standalone limit. An explicit job setting always wins.
+            worker_heap_mib: Standalone declaration worker maximum in MiB.
+            **budgets: Compiler and guest heap defaults and tracing limits.
+                None disables a standalone tracing limit. Explicit job
+                settings always win.
 
         Raises:
             TypeError: Unknown budget or noncallable tracer or cancel_all.
@@ -79,7 +82,15 @@ class Session(contextlib.AbstractContextManager["Session"]):
         """
         if tracer is not None and not callable(tracer):
             raise TypeError("Expected a callable tracer")
-        _jobs._validate_budgets(budgets)
+        _jobs._validate_overrides(budgets)
+        if type(worker_heap_mib) is not int or not 0 < worker_heap_mib < 2**31:
+            raise ValueError(
+                "worker_heap_mib must be a positive 32-bit integer"
+            )
+        if tracer is _standalone.trace:
+            tracer = _standalone.Adapter(worker_heap_mib)
+        elif worker_heap_mib != 512:
+            raise ValueError("worker_heap_mib requires the standalone adapter")
         self._budgets = budgets
         self._tracer = tracer
         if tracer is not None and jvm_limit is not None:
@@ -138,7 +149,7 @@ class Session(contextlib.AbstractContextManager["Session"]):
             OSError: An input or executable is unavailable.
             KeyboardInterrupt: Discovery was interrupted.
         """
-        (job,) = self._validate((job,))
+        (job,) = self._validate((job,), is_discovery=True)
         discover = (
             _preview.breakpoints
             if self._tracer is None
@@ -329,11 +340,14 @@ class Session(contextlib.AbstractContextManager["Session"]):
         )
         return maps.RenderResult("skipped", decision, reason=reason)
 
-    def _validate(self, jobs: Sequence[_jobs.Job]) -> tuple[_jobs.Job, ...]:
+    def _validate(
+        self, jobs: Sequence[_jobs.Job], *, is_discovery: bool = False
+    ) -> tuple[_jobs.Job, ...]:
         """Validates every position before lookup or execution.
 
         Args:
             jobs: Caller-supplied batch.
+            is_discovery: Compile only, without a guest.
 
         Returns:
             The batch in input order.
@@ -341,7 +355,7 @@ class Session(contextlib.AbstractContextManager["Session"]):
         Raises:
             RuntimeError: Session is closed.
             TypeError: A position is not a Job.
-            ValueError: A disabled budget would reach the external preview.
+            ValueError: Unsupported heap settings or disabled preview limit.
         """
         if self._closed.is_set():
             raise RuntimeError("Session is closed")
@@ -350,6 +364,10 @@ class Session(contextlib.AbstractContextManager["Session"]):
             isinstance(job, _jobs.Job) for job in batch
         ):
             raise TypeError("Expected a sequence of Job instances")
+        if is_discovery and any(
+            "guest_heap_mib" in vars(job.options) for job in batch
+        ):
+            raise ValueError("Discovery does not accept guest_heap_mib")
         if self._budgets:
             batch = tuple(
                 dataclasses.replace(
@@ -359,6 +377,12 @@ class Session(contextlib.AbstractContextManager["Session"]):
             )
         if self._tracer is None:
             for job in batch:
+                if not is_discovery and (
+                    job.options.guest_heap_mib != job.options.compiler_heap_mib
+                ):
+                    raise ValueError(
+                        "Preview guest and compiler heaps must match"
+                    )
                 for name in _preview.LIMITS:
                     if getattr(job.options, name) is None:
                         raise ValueError(f"The preview requires finite {name}")

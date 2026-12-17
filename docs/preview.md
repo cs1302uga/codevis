@@ -149,6 +149,53 @@ When supplying this adapter to the CLI, use zero on `trace` or
 Python rejects zero. The installed preview requires finite limits.
 These overrides leave JVM heaps and the declaration worker timeout alone.
 
+### Choose JVM heaps
+
+The shared `heap_mib` keyword and `--heap-mib` flag are retired. Each
+maximum defaults to 512 MiB. Use a positive integer for a numeric cap.
+Set compiler and guest defaults on `Session` and override them on
+`TraceOptions`. The declaration worker heap belongs to `Session` only.
+
+| JVM | Python | CLI |
+| --- | --- | --- |
+| Compiler | `compiler_heap_mib` | `--compiler-heap-mib` |
+| Guest | `guest_heap_mib` | `--guest-heap-mib` |
+| Declaration worker | `worker_heap_mib` | `--worker-heap-mib` |
+
+The installed preview still gives its JVMs the same numeric cap.
+To replace `--heap-mib 256` on `trace` or `visualize`, pass both
+`--compiler-heap-mib 256` and `--guest-heap-mib 256`. Use only
+`--compiler-heap-mib 256` on `breakpoints`. Put flags intended for the
+guest after `--`.
+
+The [internal standalone adapter](../CONTRIBUTING.md#fresh-java-delivery)
+supports independent maxima and the declaration worker setting. Only
+the guest accepts `"jvm-default"` to let Java choose its heap. For example,
+the following job inherits the compiler maximum and overrides the session's
+guest cap. Discovery uses the compiler alone.
+
+```python
+import codevis
+from codevis import _standalone
+
+with codevis.Session(
+    tracer=_standalone.trace,
+    compiler_heap_mib=768,
+    worker_heap_mib=384,
+    guest_heap_mib=256,
+) as session:
+    locations = session.breakpoints(codevis.Job.from_file("Main.java"))
+    job = codevis.Job.from_file(
+        "Main.java", options=codevis.TraceOptions(guest_heap_mib="jvm-default")
+    )
+    result = session.trace(job)
+```
+
+On this path, the equivalent tracing flags are `--compiler-heap-mib 768`,
+`--worker-heap-mib 384` and `--guest-heap-mib jvm-default`. Each effective
+heap setting participates in cache identity. Breakpoint discovery rejects
+guest heap overrides and never requests a cached execution.
+
 ## Reuse a previous execution
 
 By default, tracing and visualization run the guest every time. Use

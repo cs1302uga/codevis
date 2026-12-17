@@ -35,7 +35,7 @@
           - "tests/test_release.py"
           - "tests/test_workspace.py"
           - "tests/integration/installed.py"
-          - "tests/test_preview*.py"  # Java delivery, budgets and cache identity.
+          - "tests/test_preview*.py"  # Java delivery, heaps, budgets and cache identity.
           - "tests/test_workflow.py"
           - "packages/tracer-java/tests/test_standalone.py"  # Live JDK matrix.
           - "packages/tracer-java/tests/test_export.py"  # Result saves and display envelopes.

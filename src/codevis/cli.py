@@ -37,11 +37,43 @@ def _budget(argument: str) -> int | None:
     return int(argument) or None
 
 
-def _parser(*, can_disable: bool = False) -> argparse.ArgumentParser:
+def _heap(argument: str) -> int:
+    """Validates a numeric heap before preparing any job resources.
+
+    Args:
+        argument: Decimal maximum in MiB.
+
+    Returns:
+        A positive heap size in MiB.
+
+    Raises:
+        argparse.ArgumentTypeError: The heap size is invalid.
+    """
+    if not argument.isdecimal() or not 0 < int(argument) < 2**31:
+        raise argparse.ArgumentTypeError("expected a positive heap size in MiB")
+    return int(argument)
+
+
+def _guest_heap(argument: str) -> int | str:
+    """Parses the guest-only request for JVM heap sizing.
+
+    Args:
+        argument: Heap maximum in MiB or jvm-default.
+
+    Returns:
+        The requested maximum or the literal jvm-default.
+
+    Raises:
+        argparse.ArgumentTypeError: The numeric maximum is malformed.
+    """
+    return argument if argument == "jvm-default" else _heap(argument)
+
+
+def _parser(*, is_standalone: bool = False) -> argparse.ArgumentParser:
     """Builds the command parser without configuring a JDK.
 
     Args:
-        can_disable: Accept zero for standalone trace and visualize budgets.
+        is_standalone: Offer the standalone budgets and role-specific heaps.
 
     Returns:
         A parser with the same budgets as the Python entry points.
@@ -70,18 +102,19 @@ def _parser(*, can_disable: bool = False) -> argparse.ArgumentParser:
             action.add_argument("key", help="Full key from codevis cache list.")
         if name == "list":
             action.add_argument("--json", action="store_true")
+    engine = "the standalone tracer" if is_standalone else "CODEVIS_PREVIEW_JAR"
     trace = commands.add_parser(
         "trace",
         allow_abbrev=False,
         help="Run one trusted Java program.",
-        description="Trace trusted Java sources with CODEVIS_PREVIEW_JAR. "
+        description=f"Trace trusted Java sources with {engine}. "
         "Pass guest arguments after --. This command runs unsandboxed code.",
     )
     visual = commands.add_parser(
         "visualize",
         allow_abbrev=False,
         help="Run a trusted Java program once and draw a step.",
-        description="Run trusted Java with CODEVIS_PREVIEW_JAR. "
+        description=f"Run trusted Java with {engine}. "
         "Pass guest arguments after --. This command runs unsandboxed code.",
     )
     redraw = commands.add_parser(
@@ -162,19 +195,40 @@ def _parser(*, can_disable: bool = False) -> argparse.ArgumentParser:
     )
     trace.add_argument("--allow-lossy", action="store_true")
     defaults = codevis.TraceOptions()
-    for key in (*_preview.LIMITS, "heap_mib"):
+    for command in (trace, visual, locations):
+        command.add_argument(
+            "--compiler-heap-mib",
+            type=_heap,
+            default=defaults.compiler_heap_mib,
+            help="Compiler heap maximum in MiB (default: 512).",
+        )
+    for command in (trace, visual):
+        command.add_argument(
+            "--guest-heap-mib",
+            default=defaults.guest_heap_mib,
+            type=_guest_heap if is_standalone else _heap,
+            help=(
+                "Guest heap maximum in MiB or jvm-default (default: 512)."
+                if is_standalone
+                else "Guest maximum in MiB. Preview requires the same numeric "
+                "limit as --compiler-heap-mib (default: 512)."
+            ),
+        )
+        if is_standalone:
+            command.add_argument(
+                "--worker-heap-mib",
+                default=512,
+                type=_heap,
+                help="Declaration worker heap maximum in MiB (default: 512).",
+            )
+    for key in _preview.LIMITS:
         targets = [trace, visual]
-        if key in (
-            "timeout_ms",
-            "max_source_files",
-            "max_source_bytes",
-            "heap_mib",
+        if key in ("max_source_files", "max_source_bytes") or (
+            key == "timeout_ms" and not is_standalone
         ):
             targets.append(locations)
         for command in targets:
-            can_disable_limit = (
-                can_disable and command is not locations and key != "heap_mib"
-            )
+            can_disable_limit = is_standalone and command is not locations
             command.add_argument(
                 "--" + key.replace("_", "-"),
                 type=_budget if can_disable_limit else int,
@@ -575,7 +629,7 @@ def _execute(
         source_roots=roots,
         **{
             key: getattr(args, key)
-            for key in (*_preview.LIMITS, "heap_mib")
+            for key in (*_preview.LIMITS, "compiler_heap_mib", "guest_heap_mib")
             if hasattr(args, key)
         },
     )
@@ -587,10 +641,17 @@ def _execute(
         options=options,
     )
     if args.command == "breakpoints":
+        if tracer is _standalone.trace:
+            with codevis.Session(tracer=tracer) as session:
+                return _report(args, target, session.breakpoints(job))
         return _report(args, target, codevis.breakpoints(job))
-    result = codevis.trace(
-        job, tracer=tracer, cache=args.cache, cache_dir=args.cache_dir
-    )
+    with codevis.Session(
+        tracer=tracer,
+        cache=args.cache,
+        cache_dir=args.cache_dir,
+        worker_heap_mib=getattr(args, "worker_heap_mib", 512),
+    ) as session:
+        result = session.trace(job)
     action = "cache hit" if result.cached else "fresh request"
     print(f"codevis: {action} (cache {args.cache})", file=sys.stderr)
     for message in result.diagnostics:
@@ -648,9 +709,22 @@ def main(*, tracer: _jobs.Tracer | None = None) -> int:
     Raises:
         SystemExit: Help, version or invalid command syntax.
     """
-    parser = _parser(can_disable=tracer is _standalone.trace)
+    parser = _parser(is_standalone=tracer is _standalone.trace)
     argv = sys.argv[1:]
     split = argv.index("--") if "--" in argv else len(argv)
+    if (
+        argv
+        and argv[0] in ("trace", "visualize", "breakpoints")
+        and any(
+            token.partition("=")[0] == "--heap-mib" for token in argv[:split]
+        )
+    ):
+        replacements = "--compiler-heap-mib"
+        if argv[0] != "breakpoints":
+            replacements += " and --guest-heap-mib"
+            if tracer is _standalone.trace:
+                replacements += " and --worker-heap-mib"
+        parser.error(f"--heap-mib is retired. Use {replacements}.")
     args = parser.parse_args(argv[:split])
     if not args.command:
         parser.print_help()
