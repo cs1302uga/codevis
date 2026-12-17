@@ -211,6 +211,35 @@ other logical collection views and standalone JSON writers remain
 under development. Use the [core adapter](java-results.md) separately
 for native trace conversion.
 
+## Version 1 result envelopes
+
+The internal JSON writer handles absent recordings and recordings with
+zero steps. Populated steps, ordinary JSON and the public serialization
+API are still under development. Writing uses the original result and
+never starts a guest.
+
+| Job observation | Modern v1 | Python Tutor v1 |
+| --- | --- | --- |
+| No recording, including a compile failure | `trace: null` | `trace: null` |
+| A recording with no committed steps | `trace.steps: []` | `trace.trace: []` |
+
+A missed breakpoint can leave a complete recording with zero steps.
+A limit can interrupt the first snapshot and leave an incomplete one.
+Both retain the submitted source, input and arguments. Python Tutor
+cannot represent a multithread recording, even with zero steps.
+
+Both envelopes carry `schemaVersion` 1, the requested `format`, the
+original job `phase`, `status`, `stopReason`, `complete`, `trace`, `args`,
+`limits`, `counters`, `diagnostics`, `stdout`, `stderr` and `classPathError`.
+Cancellation maps to status `stopped` with reason `cancelled`. Only a
+completed job sets `complete` to true. A disabled budget becomes numeric
+zero on the wire. Stream counters preserve measured byte counts, including
+zero. Unobserved counts and an unobserved `guestExitCode` are omitted.
+Keep the typed result for the separate guest outcome and exception type.
+When an uncaught exception causes the job to fail, the tracer includes
+the observed exception type in the diagnostics. This leaves the guest's
+stderr and measured byte counts unchanged.
+
 ## Standard input
 
 The tracer supplies UTF-8 bytes to each guest. For sequential reads,
