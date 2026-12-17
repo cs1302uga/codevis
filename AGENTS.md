@@ -76,7 +76,9 @@ engine for breakpoint discovery and tracing. Start with the
   with the isolated renderer wheel and core, without Java or the tracer.
   Use synthetic images in `docs/images/` for public examples.
   Test [modern Java import](docs/modern-java.md) against the frozen JSON
-  fixtures without importing or executing the archived package.
+  fixtures without importing or executing the archived package. Check
+  [modern result envelopes](docs/modern-java.md#modern-v1-result-envelopes)
+  with independent examples in the isolated core wheel.
 
 ## Setup and checks
 

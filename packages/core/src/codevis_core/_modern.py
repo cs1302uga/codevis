@@ -311,11 +311,40 @@ def _ordered(doc: _Record) -> list[_Record]:
     return steps
 
 
-def read(doc: _Record) -> snapshots.Trace:
+def _cause(record: _Record) -> java.Cause:
+    """Decodes explicit stop evidence independently of display events.
+
+    Args:
+        record: The cause attached to a modern result step.
+
+    Returns:
+        The observed stop and any returning invocation.
+
+    Raises:
+        ValueError: The cause has an unknown kind or invalid fields.
+    """
+    kind = record.get("kind")
+    if len(record) == 1 and kind in ("line_step", "exception", "unknown"):
+        return (kind,)
+    call_id = record.get("callId")
+    is_entry = record.get("isEntry")
+    if (
+        kind == "method_exit"
+        and len(record) == 3
+        and type(call_id) is int
+        and call_id >= 0
+        and type(is_entry) is bool
+    ):
+        return ("method_exit", str(call_id), is_entry)
+    raise ValueError("Invalid modern step cause")
+
+
+def read(doc: _Record, *, has_causes: bool = False) -> snapshots.Trace:
     """Builds a modern trace without inferring success from its final step.
 
     Args:
         doc: Parsed document selected by the format router.
+        has_causes: Require explicit causes throughout a result envelope.
 
     Returns:
         A validated trace with unknown completeness and guest outcome.
@@ -370,6 +399,9 @@ def read(doc: _Record) -> snapshots.Trace:
                 len(output["stdout"]),
                 len(output["stderr"]),
                 declarations=declarations,
+                cause=_cause(_json.record(step["cause"]))
+                if has_causes
+                else ("unknown",),
             )
         )
     provenance = {"format": "modern"}

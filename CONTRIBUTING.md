@@ -187,7 +187,10 @@ the fixture independent of the codec. Exercise the
 [Java adapter](docs/java-results.md) with both independent producers.
 Run the paired performance comparison separately on a quiet host.
 For [modern Java imports](docs/modern-java.md), use the archived fixtures
-as data. Check the decoded observations before a native round trip.
+as data. Build independent v1 envelopes in the core tests. Check step
+causes, output prefixes, final streams and incomplete rendering decisions
+before a native round trip. Separately reopen live modern exports from
+both pinned JDKs after session close.
 Keep the private teaching recordings outside Git.
 The [renderer](docs/memory-maps.md) wheel runs the tests in
 `packages/renderer-memory-map/tests/` without JPype, the tracer or a JDK.

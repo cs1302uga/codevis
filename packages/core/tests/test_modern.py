@@ -42,6 +42,77 @@ def _step(*variables: dict, line: int = 1) -> dict:
     }
 
 
+def _envelope() -> dict:
+    """Builds an independent modern v1 job with two same-line observations.
+
+    Returns:
+        A completed recording with output beyond its last stop.
+    """
+    return {
+        "format": "modern",
+        "schemaVersion": 1,
+        "phase": "trace",
+        "status": "completed",
+        "stopReason": None,
+        "complete": True,
+        "args": ["sample"],
+        "stdout": "ab",
+        "stderr": "tail",
+        "diagnostics": [],
+        "classPathError": None,
+        "limits": {
+            "timeoutMillis": 0,
+            "snapshots": 3,
+            "outputBytes": 10,
+            "heapObjects": 10,
+            "elements": 100,
+            "traceBytes": 10000,
+            "sourceBytes": 1000,
+            "sourceFiles": 1,
+            "snapshotBytes": 5000,
+            "frames": 8,
+            "threads": 2,
+        },
+        "counters": {
+            "snapshotsCaptured": 3,
+            "snapshotsRetained": 2,
+            "retainedBytes": 820,
+            "elapsedMillis": 32,
+            "droppedSnapshots": 0,
+            "stdoutBytes": 2,
+            "stderrBytes": 4,
+            "guestExitCode": 0,
+        },
+        "trace": {
+            "format": "modern",
+            "breakpoints": None,
+            "args": ["sample"],
+            "code": "class Main { static void main() {} }",
+            "entryFile": "Main.java",
+            "sources": {"Main.java": "class Main { static void main() {} }"},
+            "stdin": "",
+            "steps": [
+                dict(
+                    _step(),
+                    step=1,
+                    stdout="",
+                    stderr="",
+                    event="step_line",
+                    cause={"kind": "line_step"},
+                ),
+                dict(
+                    _step(),
+                    step=2,
+                    stdout="a",
+                    stderr="t",
+                    event="step_line",
+                    cause={"kind": "method_exit", "callId": 0, "isEntry": True},
+                ),
+            ],
+        },
+    }
+
+
 class ModernTest(unittest.TestCase):
     """Reads existing modern data with the isolated core distribution."""
 
@@ -67,6 +138,207 @@ class ModernTest(unittest.TestCase):
                         core.load(path, format=fmt)
                     self.assertEqual(path.read_bytes(), modern_bytes)
             self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_envelope(self) -> None:
+        """Retains stream tails and observed causes through native reload."""
+        doc = _envelope()
+        with tempfile.TemporaryDirectory() as folder:
+            path = pathlib.Path(folder, "result.json")
+            path.write_text(json.dumps(doc), encoding="utf-8")
+            trace = core.load(path)
+            self.assertEqual(
+                core.loads(path.read_bytes(), format="modern"), trace
+            )
+        self.assertEqual(trace.completeness, "complete")
+        self.assertIsNone(trace.stop_reason)
+        self.assertEqual(
+            trace.guest_outcome, core.GuestOutcome("success", exit_code=0)
+        )
+        self.assertEqual(trace.snapshot(1).cause, ("line_step",))
+        self.assertEqual(trace.snapshot(2).cause, ("method_exit", "0", True))
+        self.assertEqual(trace.output("stdout", 1), "")
+        self.assertEqual(trace.output("stdout", 2), "a")
+        self.assertEqual(trace.output("stderr", 2), "t")
+        self.assertEqual(trace.output("stdout"), "ab")
+        self.assertEqual(trace.output("stderr"), "tail")
+        self.assertEqual(native.loads(native.dumps(trace)), trace)
+        self.assertEqual(trace.render_decision(), core.RenderDecision.RENDER)
+
+    def test_interrupted_envelope(self) -> None:
+        """A stop stays incomplete even when a launcher returned a code."""
+        for reason, stop in (
+            ("snapshot_limit", "limit"),
+            ("timeout", "deadline"),
+            ("output_limit", "limit"),
+            ("cancelled", "cancelled"),
+            ("tracer_error", "tracer_failure"),
+        ):
+            with self.subTest(reason=reason):
+                doc = _envelope()
+                doc.update(
+                    status="failed" if reason == "tracer_error" else "stopped",
+                    complete=False,
+                    stopReason=reason,
+                )
+                doc["counters"]["guestExitCode"] = -9
+                if reason == "output_limit":
+                    doc["limits"]["outputBytes"] = 4
+                trace = core.loads(json.dumps(doc))
+                self.assertEqual(trace.completeness, "incomplete")
+                self.assertEqual(trace.stop_reason, stop)
+                self.assertEqual(trace.guest_outcome, core.GuestOutcome())
+                self.assertEqual(trace.output("stderr"), "tail")
+                self.assertEqual(
+                    trace.stderr.truncated, reason == "output_limit"
+                )
+                self.assertFalse(trace.stdout.truncated)
+                self.assertEqual(
+                    trace.render_decision(),
+                    core.RenderDecision.NEEDS_PERMISSION,
+                )
+                self.assertEqual(
+                    trace.render_decision(allow_incomplete=True),
+                    core.RenderDecision.MARKED,
+                )
+                self.assertEqual(native.loads(native.dumps(trace)), trace)
+
+    def test_output_limit(self) -> None:
+        """Filling the budget does not establish which stream was cut off."""
+        doc = _envelope()
+        doc["limits"]["outputBytes"] = 4
+        doc["stdout"] = "abcd"
+        doc["counters"]["stdoutBytes"] = 4
+        trace = core.loads(json.dumps(doc))
+        self.assertFalse(trace.stdout.truncated)
+        self.assertFalse(trace.stderr.truncated)
+        doc.update(status="stopped", complete=False, stopReason="output_limit")
+        self._assert_refusal(doc, "truncated output")
+        del doc["counters"]["stderrBytes"]
+        self._assert_refusal(doc, "truncated output")
+        doc["stderr"] = "t"
+        doc["counters"]["stderrBytes"] = 1
+        trace = core.loads(json.dumps(doc))
+        self.assertTrue(trace.stdout.truncated)
+        self.assertFalse(trace.stderr.truncated)
+
+    def test_thread_envelope(self) -> None:
+        """An envelope cannot bypass the single-stack reader."""
+        doc = _envelope()
+        doc["trace"]["steps"][0]["threads"] = []
+        with self.assertRaises(native.UnsupportedTraceError):
+            core.loads(json.dumps(doc))
+
+    def test_failed_envelope(self) -> None:
+        """Distinguishes observed failures from an unobserved exit."""
+        for reason, code, kind in (
+            ("guest_exception", 0, "uncaught_exception"),
+            ("guest_exit", 3, "nonzero_exit"),
+            ("guest_exit", None, "unknown"),
+        ):
+            doc = _envelope()
+            doc.update(status="failed", complete=False, stopReason=reason)
+            doc["diagnostics"] = ["unrelated analysis notice"]
+            if code is None:
+                del doc["counters"]["guestExitCode"]
+            else:
+                doc["counters"]["guestExitCode"] = code
+            trace = core.loads(json.dumps(doc))
+            self.assertEqual(
+                trace.guest_outcome, core.GuestOutcome(kind, exit_code=code)
+            )
+            self.assertEqual(
+                trace.render_decision(), core.RenderDecision.NEEDS_PERMISSION
+            )
+            self.assertFalse(trace.cache_eligible)
+
+    def test_empty_envelope(self) -> None:
+        """Keeps final output on a miss and never invents a recording."""
+        doc = _envelope()
+        doc["trace"]["steps"] = []
+        doc["counters"].update(
+            snapshotsCaptured=0, snapshotsRetained=0, retainedBytes=0
+        )
+        trace = core.loads(json.dumps(doc))
+        self.assertEqual(trace.steps, ())
+        self.assertEqual(trace.output("stdout"), "ab")
+        self.assertEqual(trace.render_decision(), core.RenderDecision.NO_STEPS)
+        doc.update(
+            status="failed",
+            phase="compile",
+            stopReason="compile_error",
+            complete=False,
+            trace=None,
+        )
+        self._assert_refusal(doc, "no recording")
+
+    def test_older_envelope(self) -> None:
+        """Historic events alone cannot prove a method return."""
+        doc = _envelope()
+        doc["phase"] = "serialize"
+        for step in doc["trace"]["steps"]:
+            del step["cause"]
+        trace = core.loads(json.dumps(doc))
+        self.assertEqual(trace.provenance["phase"], "serialize")
+        self.assertEqual(trace.snapshot(2).cause, ("unknown",))
+        self.assertEqual(trace.completeness, "complete")
+        bare = core.loads(json.dumps(_envelope()["trace"]))
+        self.assertEqual(bare.completeness, "unknown")
+        self.assertEqual(bare.snapshot(2).cause, ("unknown",))
+
+    def test_damaged_envelope(self) -> None:
+        """Fails closed on conflicts, partial evidence and malformed causes."""
+        for change, message in (
+            ({"schemaVersion": True}, "version"),
+            ({"schemaVersion": 2}, "version"),
+            ({"complete": False}, "complete"),
+            ({"status": "stopped"}, "status|complete"),
+            ({"stopReason": "timeout"}, "stopReason"),
+            ({"phase": "source"}, "phase"),
+            ({"stdout": "changed"}, "stdout"),
+            ({"stderr": 1}, "stderr"),
+            ({"steps": [_step()]}, "Conflicting"),
+            ({"capture": {}}, "Conflicting"),
+        ):
+            with self.subTest(change=change):
+                self._assert_refusal(_envelope() | change, message)
+        for field in ("schemaVersion", "complete", "trace", "status", "stdout"):
+            doc = _envelope()
+            del doc[field]
+            self._assert_refusal(doc, field)
+        for change in (
+            {"kind": "line_step", "callId": 0},
+            {"kind": "method_exit", "callId": 0, "isEntry": 1},
+            {"kind": "method_exit", "callId": False, "isEntry": True},
+            {"kind": "other"},
+        ):
+            doc = _envelope()
+            doc["trace"]["steps"][1]["cause"] = change
+            self._assert_refusal(doc, "cause")
+        doc = _envelope()
+        del doc["trace"]["steps"][1]["cause"]
+        self._assert_refusal(doc, "cause")
+        doc = _envelope()
+        doc["trace"]["breakpoints"] = {}
+        self._assert_refusal(doc, "breakpoints")
+        for change in ({"format": "pytutor"}, {"trace": []}, {"streams": {}}):
+            doc = _envelope()
+            doc["trace"].update(change)
+            self._assert_refusal(doc, "Conflicting")
+        doc = _envelope()
+        doc["trace"]["steps"][1]["step"] = 3
+        self._assert_refusal(doc, "step number")
+        doc = _envelope()
+        del doc["trace"]["steps"][1]["stdout"]
+        self._assert_refusal(doc, "prefix")
+        for change, field in (
+            ({"snapshotsRetained": 1}, "snapshotsRetained"),
+            ({"snapshotsCaptured": 1}, "snapshotsCaptured"),
+            ({"guestExitCode": 3}, "exit code"),
+            ({"stdoutBytes": False}, "stdoutBytes"),
+        ):
+            doc = _envelope()
+            doc["counters"].update(change)
+            self._assert_refusal(doc, field)
 
     def test_person(self) -> None:
         """Follows constructor state, aliasing and the last printed line."""
