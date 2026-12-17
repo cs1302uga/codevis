@@ -104,6 +104,31 @@ def _job(reason: str | None = None) -> tracer.Result:
     )
 
 
+def _threaded_job(cause: tuple) -> tracer.Result:
+    """Builds a two-step multithread recording with a known first cause.
+
+    Args:
+        cause: Event evidence for the second step.
+
+    Returns:
+        A completed job with the main thread as trigger at both stops.
+    """
+    result = _job()
+    assert result.capture
+    first, last = (
+        step._replace(
+            triggering_thread_id="1",
+            thread_details={"1": ("main", "RUNNABLE")},
+        )
+        for step in result.capture.steps
+    )
+    return result._replace(
+        capture=result.capture._replace(
+            multithread=True, steps=(first, last._replace(cause=cause))
+        )
+    )
+
+
 class FreshExport(unittest.TestCase):
     """Runs the CLI with an independent standalone result and no JDK."""
 
@@ -488,6 +513,12 @@ class FreshExport(unittest.TestCase):
         self.assertIsNone(json.loads(payload)["trace"])
         self.assertEqual(self._run(result)[:2], (1, b""))
 
+    def test_unknown_cause(self) -> None:
+        """Recovers the full recording when a thread event lacks a cause."""
+        self._check_refusal(
+            _threaded_job(("unknown",)), "unknown cause at step 2"
+        )
+
     def test_refusal(self) -> None:
         """A byte bound cannot become an exact offset, even with permission."""
         original = _job()
@@ -499,6 +530,17 @@ class FreshExport(unittest.TestCase):
             capture=capture._replace(steps=steps, final_input=bound),
             context=original.context._replace(stdin="abc"),
         )
+        self._check_refusal(result, "UTF-16")
+
+    def _check_refusal(self, result: tracer.Result, diagnostic: str) -> None:
+        """Checks recovery with and without explicit loss permission.
+
+        Args:
+            result: A captured job that modern v1 cannot represent.
+            diagnostic: Expected explanation on stderr.
+        """
+        expected = java.adapt(cast(java.Result, result)).trace
+        assert result.capture
         for options in ((), ("--allow-lossy",)):
             with tempfile.TemporaryDirectory() as folder:
                 path = pathlib.Path(folder, "run.json")
@@ -513,13 +555,16 @@ class FreshExport(unittest.TestCase):
                     *options,
                 )
                 self.assertEqual((status, payload), (3, b""))
-                self.assertIn("UTF-16", notices)
+                self.assertIn(diagnostic, notices)
                 self.assertEqual(path.read_bytes(), b"original")
                 (saved,) = path.parent.glob("*.trace.json")
                 self.assertIn(str(saved), notices)
                 trace = core.load(saved)
+                self.assertEqual(trace, expected)
+                cursor = trace.snapshot(1).input
                 self.assertEqual(
-                    trace.snapshot(1).input, core.InputCursor(*bound)
+                    (cursor.kind, cursor.position, cursor.unit),
+                    result.capture.steps[0].input,
                 )
                 self.assertEqual(trace.output("stdout"), "a�")
 
@@ -1087,16 +1132,41 @@ class CachedExport(unittest.TestCase):
 
     def test_missing_facts(self) -> None:
         """A valid hit stays usable after modern delivery is refused."""
+        self._check_missing_facts(("elapsedMillis", "phase", "java"))
+
+    def test_unknown_cause(self) -> None:
+        """Missing job facts cannot hide the affected multithread step."""
+        self.submit.return_value = _threaded_job(("unknown",))
+        self._check_missing_facts(("phase", "java"), unknown_step=2)
+
+    def test_known_cause(self) -> None:
+        """A known entry return leaves only the missing facts to report."""
+        self.submit.return_value = _threaded_job(("method_exit", "7", True))
+        self._check_missing_facts(("phase", "java"))
+
+    def _check_missing_facts(
+        self,
+        missing_fields: tuple[str, ...],
+        *,
+        unknown_step: int | None = None,
+    ) -> None:
+        """Checks refusal, recovery and reuse after removing each field.
+
+        Args:
+            missing_fields: Job fields to remove independently.
+            unknown_step: One-based position with an unknown cause, if any.
+        """
         status, original, _ = self._run()
         self.assertEqual(status, 0)
         self.submit.side_effect = AssertionError("retry on a valid hit")
         (path,) = self.root.rglob("*.entry")
-        entry = json.loads(path.read_bytes().split(b"\n", 1)[1])
-        self.assertIsNone(entry.get("modern"))
-        entry["modern"] = '{"format":"modern","steps":[]}'
+        original_entry = path.read_bytes().split(b"\n", 1)[1]
         target = self.root / "existing.json"
         target.write_bytes(b"keep")
-        for missing in ("elapsedMillis", "phase", "java"):
+        for missing in missing_fields:
+            entry = json.loads(original_entry)
+            self.assertIsNone(entry.get("modern"))
+            entry["modern"] = '{"format":"modern","steps":[]}'
             if missing == "java":
                 del entry["java"]
             elif missing == "phase":
@@ -1115,6 +1185,12 @@ class CachedExport(unittest.TestCase):
                 self.assertIn(
                     "job facts" if missing == "java" else missing, notices
                 )
+                if unknown_step is not None:
+                    self.assertIn(
+                        f"unknown cause at step {unknown_step}", notices
+                    )
+                else:
+                    self.assertNotIn("unknown cause", notices)
                 self.assertEqual(target.read_bytes(), b"keep")
                 (saved,) = self.root.glob("*.trace.json")
                 self.assertIn(str(saved), notices)
@@ -1376,24 +1452,10 @@ class SavedExport(unittest.TestCase):
 
     def test_thread_events(self) -> None:
         """Preserves the entry return and identifies an unknown second cause."""
-        result = _job()
-        assert result.capture
-        first, last = (
-            step._replace(
-                triggering_thread_id="1",
-                thread_details={"1": ("main", "RUNNABLE")},
-            )
-            for step in result.capture.steps
-        )
         with tempfile.TemporaryDirectory() as folder:
             for cause in (("method_exit", "7", True), ("unknown",)):
                 path = pathlib.Path(folder, cause[0])
-                threaded = result._replace(
-                    capture=result.capture._replace(
-                        multithread=True,
-                        steps=(first, last._replace(cause=cause)),
-                    )
-                )
+                threaded = _threaded_job(cause)
                 receipt = codevis.save_java_trace(threaded, path)
                 if cause == ("unknown",):
                     for evidence in (receipt, None):

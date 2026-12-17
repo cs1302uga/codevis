@@ -41,6 +41,8 @@ A valid native hit can lack a required export field. Modern delivery
 then returns status 3, preserves the destination and attempts native
 recovery. Even with `--allow-lossy`, it never substitutes a bare payload
 or reruns the guest. A later native request can still use the entry.
+If a multithread recording also has an unknown event cause, the
+diagnostic identifies the first affected step, counting from one.
 A checksum failure instead causes a reported cache miss.
 
 The internal standalone adapter can reuse literal text and explicitly
