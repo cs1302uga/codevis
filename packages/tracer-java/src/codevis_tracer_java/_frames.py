@@ -215,6 +215,14 @@ class Frames:
         self._variables: dict[Method, list[Local]] = {}
         self._active: dict[int, list[tuple[Method, str]]] = {}
         self._next = 0
+        self.begin_snapshot()
+
+    def begin_snapshot(self) -> None:
+        """Starts a fresh heap and budget counts for all threads and statics.
+
+        Retained steps keep their own heap. Invocation IDs and VM metadata
+        persist across snapshots.
+        """
         self.objects: dict[str, tuple] = {}
         self.elements = 0
         self.string_bytes = 0
