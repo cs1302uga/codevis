@@ -213,16 +213,16 @@ for native trace conversion.
 
 ## Version 1 result envelopes
 
-The internal JSON writer handles absent recordings, recordings with zero
-steps and single-stack histories within the limits below. Writing uses
-the original result and never starts a guest. Ordinary JSON and the
-public serialization API are still under development.
+The internal JSON writer uses the original result and never starts a
+guest. Ordinary JSON and the public serialization API are still under
+development.
 
 | Job observation | Modern v1 | Python Tutor v1 |
 | --- | --- | --- |
 | No recording, including a compile failure | `trace: null` | `trace: null` |
-| A recording with no committed steps | `trace.steps: []` | `trace.trace: []` |
+| Single stack, no committed steps | `trace.steps: []` | `trace.trace: []` |
 | Single-stack steps | `trace.steps` in order | `trace.trace` in order |
+| Multithread recording | `trace.steps` in order, possibly empty | Refused |
 
 A missed breakpoint can leave a complete recording with zero steps.
 A limit can interrupt the first snapshot and leave an incomplete one.
@@ -262,8 +262,31 @@ receivers, strings, arrays and objects with recorded fields. References
 share one heap identity across steps. The writer can report an exact
 UTF-16 input prefix or a zero byte bound. It refuses a positive byte
 bound or unknown cursor because read-ahead can hide the logical position.
-It also refuses populated multithread histories, unsupported heap views
-such as boxes and logical collections, and references without a target.
+It also refuses unsupported heap views such as boxes and logical
+collections, and references without a target.
+
+### Multithread steps
+
+Modern v1 keeps the [observed threads](java-results.md#java-thread-context)
+in order. Each entry in `threads` has an `id`, `name`, `state` and
+`callStack`. Names can change or repeat. Use `triggeringThreadId` to find
+the thread that supplied the step's top-level stack and location. An
+empty triggering stack gives `file: null`, `method: ""` and `line: 0`,
+even when another thread has frames.
+
+A thread and its heap object share one ID. A stack alone creates no
+heap entry. Opaque `Thread` and `VirtualThread` objects keep their simple
+or fully qualified type and have an empty field list, even if the thread
+never starts. A heap entry alone creates no stack. Invocation IDs are
+independent of thread and heap IDs.
+
+Only a normal return with `cause.isEntry` set to true yields `main_exit`.
+A worker can keep running and even call `main` again. Its return uses
+`step_line`, as do other non-entry returns and line stops. Both kinds of
+return keep the returning `callId` in the cause. The events `thread_start`,
+`thread_death` and `exception` keep their own names. If a cause is unknown,
+the writer refuses the entire multithread result and reports the step
+number, starting at one.
 
 ## Standard input
 

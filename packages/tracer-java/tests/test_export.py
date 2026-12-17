@@ -20,6 +20,27 @@ _SOURCE = """public class Run {
 }
 """
 _FORMATS = ("modern", "pytutor")
+_LATER = """public class Later {
+    static Thread entry;
+    public static void main(String[] args) {
+        if (entry != null) {
+            System.out.print("worker");
+            return;
+        }
+        entry = Thread.currentThread();
+        new Thread(() -> {
+            try {
+                entry.join();
+            } catch (InterruptedException e) {
+                throw new AssertionError(e);
+            }
+            Thread.currentThread().setName("second");
+            main(new String[0]);
+        }, "main").start();
+        System.out.print("entry");
+    }
+}
+"""
 _VISITS = """public class Visits {
     static Object last;
     static int bump(int[] pair) {
@@ -277,6 +298,99 @@ class Envelope(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "reference"):
                 _export.envelope(result, format_name=format_name)
 
+    def test_thread_context(self) -> None:
+        """Uses the recorded trigger even when names and stacks coincide."""
+        result = _recording()
+        result.capture.multithread = True
+        result.context.counters.update(
+            snapshotsCaptured=2, snapshotsRetained=2, retainedBytes=500
+        )
+        caller = ("0", "waitFor", {}, "Run.java", 2)
+        returning = ("7", "main", {}, "Run.java", 4)
+        hit = types.SimpleNamespace(
+            threads=(("7", (caller,)), ("worker", (returning,))),
+            triggering_thread_id="worker",
+            thread_details={
+                "worker": ("same", "RUNNABLE"),
+                "7": ("same", "UNKNOWN"),
+            },
+            cause=("method_exit", "7", False),
+            statics={"Run.t": ("declared", "Thread", False, ("ref", "worker"))},
+            objects={"worker": ("unavailable", "Thread")},
+            visible_chunks=(1, 0),
+            input=("exact", 2, "utf16"),
+        )
+        death = copy.copy(hit)
+        death.threads = (("7", ()), ("worker", ()))
+        death.thread_details = {
+            "7": ("", "WAITING"),
+            "worker": ("same", "TERMINATED"),
+        }
+        death.cause = ("thread_death",)
+        result.capture.steps = (hit, death)
+        original = copy.deepcopy(result)
+        with mock.patch("subprocess.Popen", side_effect=AssertionError):
+            encoded = _export.envelope(result, format_name="modern")
+            with self.assertRaisesRegex(ValueError, "multithread"):
+                _export.envelope(result, format_name="pytutor")
+            self.assertEqual(
+                encoded, _export.envelope(result, format_name="modern")
+            )
+        self.assertEqual(original, result)
+        first, last = json.loads(encoded)["trace"]["steps"]
+        waiting, worker = first["threads"]
+        self.assertEqual(waiting["id"], 7)
+        self.assertEqual(waiting["state"], "UNKNOWN")
+        self.assertEqual(waiting["callStack"][0]["callId"], 0)
+        self.assertEqual(waiting["name"], worker["name"])
+        worker_id = worker["id"]
+        self.assertNotEqual(worker_id, 7)
+        self.assertEqual(first["triggeringThreadId"], worker_id)
+        self.assertEqual(first["callStack"], worker["callStack"])
+        self.assertEqual(first["callStack"][0]["callId"], 7)
+        self.assertEqual((first["method"], first["line"]), ("main", 4))
+        self.assertEqual(first["event"], "step_line")
+        self.assertEqual(first["statics"][0]["value"], {"ref": worker_id})
+        self.assertEqual(list(first["heap"]), [str(worker_id)])
+        self.assertEqual(first["heap"][str(worker_id)]["fields"], [])
+        self.assertEqual(last["threads"][0]["name"], "")
+        self.assertEqual(last["triggeringThreadId"], worker_id)
+        self.assertEqual(last["event"], "thread_death")
+        self.assertEqual(last["callStack"], [])
+        self.assertEqual(
+            (last["file"], last["line"], last["method"]), (None, 0, "")
+        )
+        for position in (1, 2):
+            invalid = copy.deepcopy(original)
+            invalid.capture.steps[position - 1].cause = ("unknown",)
+            before = copy.deepcopy(invalid)
+            with (
+                mock.patch("subprocess.Popen", side_effect=AssertionError),
+                self.assertRaisesRegex(
+                    ValueError, f"unknown cause at step {position}"
+                ),
+            ):
+                _export.envelope(invalid, format_name="modern")
+            self.assertEqual(invalid, before)
+        for changes in (
+            {"triggering_thread_id": "missing"},
+            {"threads": (("7", (returning,)), ("worker", (returning,)))},
+            {"thread_details": {"worker": ("same", "RUNNABLE")}},
+            {"cause": ("method_exit", "0", True)},
+            {"cause": ("thread_death",)},
+        ):
+            invalid = copy.deepcopy(original)
+            vars(invalid.capture.steps[0]).update(changes)
+            with self.assertRaises(ValueError):
+                _export.envelope(invalid, format_name="modern")
+        result.capture.steps = (death, death)
+        with self.assertRaisesRegex(ValueError, "dead thread"):
+            _export.envelope(result, format_name="modern")
+        result.capture.steps = (hit, death)
+        death.threads = (("7", (returning,)), ("worker", ()))
+        with self.assertRaisesRegex(ValueError, "returned invocation"):
+            _export.envelope(result, format_name="modern")
+
     def test_preserve_job(self) -> None:
         """Keeps measured bytes, order and empty sequences in both formats."""
         result = _recording()
@@ -465,6 +579,136 @@ class Envelope(unittest.TestCase):
 
 class Live(unittest.TestCase):
     """Checks the recorded facts of independent standalone jobs."""
+
+    def test_thread_events(self) -> None:
+        """Separates the entry return from later work and abrupt termination."""
+        recursive = """public class Recursive {
+    public static void main(String[] args) {
+        if (args.length == 0) {
+            main(new String[]{"inner"});
+            throw new IllegalStateException();
+        }
+    }
+}
+"""
+        abrupt = """public class Abrupt {
+    static Thread idle = new Thread();
+    static Thread virtual = Thread.ofVirtual().unstarted(() -> {});
+    public static void main(String[] args) {
+        System.exit(0);
+    }
+}
+"""
+        jobs = tuple(
+            java.Job.from_text(
+                source, options=java.TraceOptions(multithread=True, **options)
+            )
+            for source, options in (
+                (_LATER, {}),
+                (recursive, {}),
+                (abrupt, {"type_style": "simple"}),
+                (_LATER, {"max_snapshots": 1}),
+            )
+        )
+        with java.Session(java.SessionOptions(max_jvms=2)) as session:
+            singles = tuple(session.trace(job) for job in jobs)
+            batch = session.trace_all(jobs)
+        for results in (singles, batch):
+            self.assertEqual(
+                [result.status for result in results],
+                ["completed", "failed", "completed", "stopped"],
+            )
+            histories = []
+            for result in results:
+                assert result.capture is not None
+                with self.assertRaisesRegex(ValueError, "multithread"):
+                    _export.envelope(result, format_name="pytutor")
+                encoded = _export.envelope(result, format_name="modern")
+                rows = json.loads(encoded)["trace"]["steps"]
+                histories.append(rows)
+                for step, row in zip(result.capture.steps, rows, strict=True):
+                    assert step.thread_details is not None
+                    self.assertEqual(row["cause"]["kind"], step.cause[0])
+                    self.assertEqual(
+                        str(row["triggeringThreadId"]),
+                        step.triggering_thread_id,
+                    )
+                    for (thread_id, calls), thread in zip(
+                        step.threads, row["threads"], strict=True
+                    ):
+                        self.assertEqual(str(thread["id"]), thread_id)
+                        self.assertEqual(
+                            (thread["name"], thread["state"]),
+                            step.thread_details[thread_id],
+                        )
+                        self.assertEqual(
+                            [
+                                str(frame["callId"])
+                                for frame in thread["callStack"]
+                            ],
+                            [call[0] for call in calls],
+                        )
+                        if thread_id == step.triggering_thread_id:
+                            self.assertEqual(
+                                row["callStack"], thread["callStack"]
+                            )
+                    if step.cause[0] == "method_exit":
+                        self.assertEqual(
+                            row["cause"]["callId"], int(step.cause[1])
+                        )
+                        self.assertIs(row["cause"]["isEntry"], step.cause[2])
+                    elif step.cause[0] == "line_step":
+                        self.assertEqual(row["event"], "step_line")
+                    else:
+                        self.assertEqual(row["event"], step.cause[0])
+            later, thrown, exited, limited = histories
+            entry, worker = [
+                row
+                for row in later
+                if row["cause"]["kind"] == "method_exit"
+                and row["method"] == "main"
+            ]
+            self.assertEqual(
+                [row for row in later if row["event"] == "main_exit"], [entry]
+            )
+            self.assertEqual(entry["stdout"], "entry")
+            self.assertEqual(worker["event"], "step_line")
+            self.assertEqual(worker["stdout"], "entryworker")
+            self.assertNotEqual(
+                entry["triggeringThreadId"], worker["triggeringThreadId"]
+            )
+            self.assertNotEqual(
+                entry["cause"]["callId"], worker["cause"]["callId"]
+            )
+            entry_id = entry["triggeringThreadId"]
+            self.assertEqual(worker["statics"][0]["value"], {"ref": entry_id})
+            self.assertEqual(worker["heap"][str(entry_id)]["id"], entry_id)
+            self.assertIn("thread_death", [row["event"] for row in later])
+            self.assertIn("exception", [row["event"] for row in thrown])
+            self.assertIn(
+                "method_exit", [row["cause"]["kind"] for row in thrown]
+            )
+            abrupt_main = next(row for row in exited if row["method"] == "main")
+            observed_ids = {
+                thread["id"] for row in exited for thread in row["threads"]
+            }
+            types_by_field = {}
+            for field in abrupt_main["statics"]:
+                object_id = field["value"]["ref"]
+                self.assertNotIn(object_id, observed_ids)
+                types_by_field[field["name"]] = abrupt_main["heap"][
+                    str(object_id)
+                ]["type"]
+            self.assertEqual(
+                types_by_field,
+                {"Abrupt.idle": "Thread", "Abrupt.virtual": "VirtualThread"},
+            )
+            self.assertEqual(results[-1].reason, "snapshot_limit")
+            self.assertEqual(
+                [row["event"] for row in limited], ["thread_start"]
+            )
+            for history in (thrown, exited, limited):
+                self.assertNotIn("main_exit", [row["event"] for row in history])
 
     def test_receiver(self) -> None:
         """Preserves the receiver and special numbers in instance fields."""
