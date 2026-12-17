@@ -207,6 +207,23 @@ def _step(snapshot: core.Snapshot) -> tracer.Step:
     )
 
 
+def unknown_thread_cause(trace: core.Trace) -> str | None:
+    """Identifies the first event a modern multithread export cannot label.
+
+    Args:
+        trace: Native recording from a saved file or cache hit.
+
+    Returns:
+        A diagnostic with the one-based step position, or None for a
+        single-stack recording or a recording with all causes known.
+    """
+    if trace.multithread:
+        for position, step in enumerate(trace.steps, 1):
+            if step.cause == ("unknown",):
+                return f"unknown cause at step {position}"
+    return None
+
+
 def export_java(
     path: str | pathlib.Path,
     *,
@@ -237,14 +254,10 @@ def export_java(
     trace = native.loads(encoded)
     if trace.language != "java":
         raise tracer.ExportError("Expected a native Java trace")
-    if trace.multithread:
-        if format == "pytutor":
-            raise tracer.ExportError(
-                "Python Tutor cannot show multithread traces"
-            )
-        for position, step in enumerate(trace.steps, 1):
-            if step.cause == ("unknown",):
-                raise tracer.ExportError(f"unknown cause at step {position}")
+    if trace.multithread and format == "pytutor":
+        raise tracer.ExportError("Python Tutor cannot show multithread traces")
+    if cause_error := unknown_thread_cause(trace):
+        raise tracer.ExportError(cause_error)
     if not isinstance(receipt, JavaTraceReceipt):
         raise tracer.ExportError(
             "Missing save receipt for original Java job facts"
