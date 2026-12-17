@@ -331,7 +331,11 @@ Each job inherits omitted budgets independently. For example, with
 `TraceOptions(max_snapshots=None)` disables the snapshot cap and keeps
 the other limits. The next job inherits the one-snapshot cap again.
 With the session cap disabled, `TraceOptions(max_snapshots=3)` restores
-a finite cap and stops before the fourth commit. Python rejects zero.
+a finite cap and stops before the fourth commit. The same rule applies
+to each of the eleven budgets in `result.context.limits`. For example,
+disabling the snapshot cap still leaves an inherited output limit in
+force. Python accepts a positive integer or `None` for each budget.
+It rejects zero, negative integers, booleans, floats and strings.
 
 The tracing deadline defaults to 30 seconds and
 excludes compilation. It starts when `javac` succeeds and includes mapping
