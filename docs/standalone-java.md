@@ -59,6 +59,15 @@ Check `status`, `phase`, `reason` and `diagnostics` before inspecting a result.
 Compilation failure has no capture. A valid recording can have zero steps,
 including a successful explicit exit under default capture.
 
+Pass class path entries separately, as in
+`java.TraceOptions(class_path=("classes", "lib/*"))`. The tracer checks
+the directory for a wildcard such as `lib/*`. A missing entry fails
+the job in the `compile` phase with `class_path_error` before starting
+the compiler or guest. If `./absent.jar` is the first missing entry,
+`result.context.class_path_error` records the original `entry`
+(`./absent.jar`), its resolved `path` and the `reason` (`not_found`).
+Discovery reports the same failure through `DiscoveryError.result`.
+
 ## Choose observations
 
 - For a final observation, omit the selection options. Recursive returns
