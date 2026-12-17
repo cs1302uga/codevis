@@ -118,6 +118,37 @@ Each request runs fresh with caching off. A caller-supplied
 `tracer=callable` takes one job and returns a `TraceResult`. The caller
 owns that callable and its resources.
 
+### Override tracing budgets
+
+Pass tracing limits to `codevis.Session` to set defaults for its jobs.
+Each job inherits only the limits it omits. An explicit value wins even
+when it equals the built-in default. Reuse checks the effective limits.
+
+The [internal standalone adapter](../CONTRIBUTING.md#fresh-java-delivery)
+accepts `None` to disable any one of the
+[eleven tracing budgets](standalone-java.md#jobs-and-resources).
+For example, this job restores the 30-second deadline while inheriting
+the session's ten-snapshot cap.
+
+```python
+import codevis
+from codevis import _standalone
+
+job = codevis.Job.from_file(
+    "Main.java", options=codevis.TraceOptions(timeout_ms=30_000)
+)
+with codevis.Session(
+    tracer=_standalone.trace, timeout_ms=None, max_snapshots=10
+) as session:
+    result = session.trace(job)
+```
+
+Closing the session can still cancel a job with no tracing deadline.
+When supplying this adapter to the CLI, use zero on `trace` or
+`visualize` to disable a budget, for example `--max-snapshots 0`.
+Python rejects zero. The installed preview requires finite limits.
+These overrides leave JVM heaps and the declaration worker timeout alone.
+
 ## Reuse a previous execution
 
 By default, tracing and visualization run the guest every time. Use

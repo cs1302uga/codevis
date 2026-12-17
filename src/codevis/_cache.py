@@ -78,7 +78,7 @@ def _key(job: _jobs.Job, identity: _jobs.CacheIdentity) -> str:
         "main": job.main_class,
         "args": job.args,
         "stdin": job.stdin,
-        "options": vars(job.options),
+        "options": dataclasses.asdict(job.options),
     }
     settings_bytes = json.dumps(settings, default=str, sort_keys=True).encode()
     return hashlib.sha256(settings_bytes).hexdigest()

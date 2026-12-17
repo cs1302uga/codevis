@@ -24,7 +24,7 @@ def trace(
     """Adapts one execution and retains its separate v1 job evidence.
 
     Args:
-        job: Integrated source, input, arguments and finite limits.
+        job: Integrated source, input, arguments and tracing limits.
         breakpoints: Selected locations, or None for chronological tracing.
 
     Returns:
@@ -54,7 +54,7 @@ def _request(
         ValueError: A preview-only setting or invalid option was supplied.
         TypeError: A source option has an invalid type.
     """
-    limits = vars(job.options).copy()
+    limits = dataclasses.asdict(job.options)
     if limits.pop("heap_mib") != _jobs.TraceOptions().heap_mib:
         raise ValueError("The shared preview heap setting is unsupported")
     options = tracer.TraceOptions(
@@ -91,7 +91,7 @@ def _execute(
         TypeError: Invalid result fields.
         OSError: An input or executable is unavailable.
     """
-    with tracer.Session(settings) as session:
+    with tracer.Session(settings, _cancel=_jobs._cancellation.get()) as session:
         result = session.trace(request)
     adapted = java.adapt(cast(java.Result, result))
     return _jobs.TraceResult(
@@ -114,19 +114,25 @@ def _sources(job: _jobs.Job) -> tuple[str, ...] | None:
     Raises:
         OSError: A named file is unavailable.
     """
+    remaining_bytes = job.options.max_source_bytes
+    max_files = job.options.max_source_files
     if job.text is not None:
         source_bytes = job.text.encode()
-        if len(source_bytes) > job.options.max_source_bytes:
+        if remaining_bytes is not None and len(source_bytes) > remaining_bytes:
             return None
         return (hashlib.sha256(source_bytes).hexdigest(),)
-    if len(job.files) > job.options.max_source_files:
+    if max_files is not None and len(job.files) > max_files:
         return None
-    remaining_bytes = job.options.max_source_bytes
     digests = []
     for path in job.files:
         if not path.is_file():
             return None
         with path.open("rb") as stream:
+            if remaining_bytes is None:
+                digests.append(
+                    hashlib.file_digest(stream, "sha256").hexdigest()
+                )
+                continue
             source_bytes = stream.read(remaining_bytes + 1)
         remaining_bytes -= len(source_bytes)
         if remaining_bytes < 0:

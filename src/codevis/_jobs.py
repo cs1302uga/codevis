@@ -6,7 +6,7 @@ import os
 import pathlib
 import threading
 from collections.abc import Callable, Sequence
-from typing import Literal, Protocol, cast
+from typing import Literal, Protocol, TypedDict, Unpack, cast
 
 import codevis_core as core
 import codevis_tracer_java as java
@@ -14,9 +14,50 @@ import codevis_tracer_java as java
 type PathInput = str | os.PathLike[str]
 
 
-@dataclasses.dataclass(frozen=True, kw_only=True)
+class _Budgets(TypedDict, total=False):
+    """Independent job or session overrides. None disables one budget."""
+
+    timeout_ms: int | None
+    max_snapshots: int | None
+    max_output_bytes: int | None
+    max_heap_objects: int | None
+    max_elements: int | None
+    max_trace_bytes: int | None
+    max_source_bytes: int | None
+    max_source_files: int | None
+    max_snapshot_bytes: int | None
+    max_frames: int | None
+    max_threads: int | None
+
+
+def _validate_budgets(budgets: _Budgets) -> None:
+    """Rejects unknown or invalid overrides before session work.
+
+    Args:
+        budgets: Explicit limits in the units used by TraceOptions.
+
+    Raises:
+        TypeError: An unknown budget was supplied.
+        ValueError: A finite budget is outside the positive Java range.
+    """
+    for name, limit in budgets.items():
+        if name not in _Budgets.__annotations__:
+            raise TypeError(f"Unknown tracing budget: {name}")
+        if limit is not None and (
+            type(limit) is not int or not 0 < limit < 2**31
+        ):
+            raise ValueError(
+                f"{name} must be a positive 32-bit integer or None"
+            )
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True, init=False)
 class TraceOptions:
-    """Finite preview budgets and optional neighboring source directories.
+    """Tracing budgets and optional neighboring source directories.
+
+    Omitted limits inherit session settings, then the defaults below.
+    None disables one limit with the standalone adapter. The external
+    preview requires finite limits.
 
     Attributes:
         source_roots: Ordered search roots. Python infers none.
@@ -35,35 +76,60 @@ class TraceOptions:
     """
 
     source_roots: Sequence[PathInput] = ()
-    timeout_ms: int = 30_000
-    max_snapshots: int = 1_000
-    max_output_bytes: int = 1_048_576
-    max_heap_objects: int = 10_000
-    max_elements: int = 100_000
-    max_trace_bytes: int = 64 * 1024 * 1024
-    max_source_bytes: int = 4 * 1024 * 1024
-    max_source_files: int = 256
-    max_snapshot_bytes: int = 8 * 1024 * 1024
-    max_frames: int = 512
-    max_threads: int = 64
+    timeout_ms: int | None = 30_000
+    max_snapshots: int | None = 1_000
+    max_output_bytes: int | None = 1_048_576
+    max_heap_objects: int | None = 10_000
+    max_elements: int | None = 100_000
+    max_trace_bytes: int | None = 64 * 1024 * 1024
+    max_source_bytes: int | None = 4 * 1024 * 1024
+    max_source_files: int | None = 256
+    max_snapshot_bytes: int | None = 8 * 1024 * 1024
+    max_frames: int | None = 512
+    max_threads: int | None = 64
     heap_mib: int = 512
 
-    def __post_init__(self) -> None:
-        """Copies paths and checks limits before a JVM can start.
+    def __init__(
+        self,
+        *,
+        source_roots: Sequence[PathInput] = (),
+        heap_mib: int = 512,
+        **budgets: Unpack[_Budgets],
+    ) -> None:
+        """Copies paths and retains only explicitly supplied budget overrides.
+
+        Args:
+            source_roots: Search directories in resolution order.
+            heap_mib: Positive preview JVM heap in MiB.
+            **budgets: Positive finite limits or None to disable one limit.
 
         Raises:
-            TypeError: A single path was supplied instead of a sequence.
-            ValueError: A budget is outside the positive Java integer range.
+            TypeError: A single path or an unknown option was supplied.
+            ValueError: A budget or heap size is invalid.
         """
-        if isinstance(self.source_roots, (str, bytes, os.PathLike)):
+        if isinstance(source_roots, (str, bytes, os.PathLike)):
             raise TypeError("Pass source_roots as a sequence of directories")
-        roots = tuple(pathlib.Path(root) for root in self.source_roots)
+        roots = tuple(pathlib.Path(root) for root in source_roots)
+        if type(heap_mib) is not int or not 0 < heap_mib < 2**31:
+            raise ValueError("heap_mib must be a positive 32-bit integer")
+        _validate_budgets(budgets)
         object.__setattr__(self, "source_roots", roots)
-        for key, component in vars(self).items():
-            if key != "source_roots" and (
-                type(component) is not int or not 0 < component < 2**31
-            ):
-                raise ValueError(f"{key} must be a positive 32-bit integer")
+        object.__setattr__(self, "heap_mib", heap_mib)
+        # Omitted attributes read their class defaults. Instance attributes
+        # preserve an explicit choice even when it equals that default.
+        for name, limit in budgets.items():
+            object.__setattr__(self, name, limit)
+
+    def _resolve(self, defaults: _Budgets) -> TraceOptions:
+        """Fills omitted limits without modifying the caller's overrides.
+
+        Args:
+            defaults: Validated session budgets.
+
+        Returns:
+            Effective settings for one submission.
+        """
+        return TraceOptions(**{**defaults, **vars(self)})
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)

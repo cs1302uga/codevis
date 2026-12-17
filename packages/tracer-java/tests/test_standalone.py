@@ -3573,6 +3573,7 @@ public class Partial {
             if guest.recording.captured == 1:
                 retained_sizes_bytes.append(guest.recording.retained)
                 if reason == "cancelled":
+                    assert isinstance(guest.closed, threading.Event)
                     guest.closed.set()
                 if reason != "trace_limit":
                     with mock.patch.object(_run, "time", wraps=time) as clock:
@@ -3820,6 +3821,49 @@ public class Rewind {
             )
         )
 
+    def test_parent_cancel(self) -> None:
+        """A parent can stop an untimed guest without sharing session state."""
+        source = """public class Waiting {
+    public static void main(String[] args) throws Exception {
+        System.out.println("ready");
+        Thread.sleep(5000);
+    }
+}
+"""
+        stop = threading.Event()
+        with java.Session(_cancel=stop):
+            pass
+        self.assertFalse(stop.is_set())
+        original_poll = _run.Guest.poll
+
+        def cancel(guest: _run.Guest) -> None:
+            """Signals the parent stop after the guest writes its marker.
+
+            Args:
+                guest: Running guest under observation.
+
+            Raises:
+                _model.StopError: Cancellation or another tracing limit.
+            """
+            original_poll(guest)
+            if "ready" in "".join(guest.stdout.chunks):
+                stop.set()
+                original_poll(guest)
+
+        settings = java.SessionOptions(timeout_ms=None)
+        with (
+            java.Session(settings, _cancel=stop) as session,
+            mock.patch.object(_run.Guest, "poll", cancel),
+        ):
+            result = session.trace(java.Job.from_text(source))
+        self.assertEqual(result.status, "cancelled")
+        self.assertIsNone(result.guest_exit_code)
+        assert result.capture is not None
+        self.assertEqual(result.capture.stop_reason, "cancelled")
+        self.assertEqual(
+            "".join(result.capture.stdout[0]).splitlines(), ["ready"]
+        )
+
     def test_close_during_exit(self) -> None:
         """Cancels a live guest after entry return and keeps later output."""
         source = """public class AfterReturn extends Thread {
@@ -3852,6 +3896,7 @@ public class Rewind {
             original_poll(guest)
             if "held" in "".join(guest.stdout.chunks):
                 waiting.set_result(guest)
+                assert isinstance(guest.closed, threading.Event)
                 self.assertTrue(guest.closed.wait(15))
                 original_poll(guest)
 
@@ -4019,6 +4064,7 @@ public class Rewind {
                 guest.stdout.chunks
             ):
                 active_ready.set_result(guest)
+                assert isinstance(guest.closed, threading.Event)
                 self.assertTrue(guest.closed.wait(30))
                 original_poll(guest)
 

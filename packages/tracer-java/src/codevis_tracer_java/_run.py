@@ -32,6 +32,28 @@ _JVM_PATHS = (
 )
 
 
+class Cancellation:
+    """Observes both owners without closing either session."""
+
+    def __init__(self, local: threading.Event, parent: threading.Event) -> None:
+        """Combines the session and caller stop signals for polling.
+
+        Args:
+            local: Closed by the standalone session.
+            parent: Closed by the owning integration.
+        """
+        self._local = local
+        self._parent = parent
+
+    def is_set(self) -> bool:
+        """Checks for cancellation at a compiler, analysis or guest poll.
+
+        Returns:
+            Whether either owner has requested cancellation.
+        """
+        return self._local.is_set() or self._parent.is_set()
+
+
 def _finish(proc: subprocess.Popen) -> None:
     """Reaps a process on every exit path.
 
@@ -47,7 +69,7 @@ def compile_java(
     sub: _source.Submission,
     work: pathlib.Path,
     java: pathlib.Path,
-    closed: threading.Event,
+    closed: threading.Event | Cancellation,
 ) -> pathlib.Path:
     """Runs javac with private output and disabled annotation processing.
 
@@ -449,7 +471,7 @@ class Guest:
         self,
         sub: _source.Submission,
         compiled: _source.Program,
-        closed: threading.Event,
+        closed: threading.Event | Cancellation,
         start_seconds: float,
     ) -> None:
         """Initializes the tracing clock and recording.
