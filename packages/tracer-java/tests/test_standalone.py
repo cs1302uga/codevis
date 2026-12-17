@@ -230,6 +230,19 @@ class Admission(unittest.TestCase):
         with self.assertRaises(TypeError):
             java.TraceOptions(max_jvms=1)
 
+    def test_retention_options(self) -> None:
+        """Rejects ambiguous retention modes before the job starts."""
+        for settings in (
+            {"keep": "last", "breakpoints": (3,)},
+            {"keep": "latest"},
+            {"keep": "latest", "all_breakpoints": True, "breakpoints": (3,)},
+            {"keep": "latest", "multithread": True, "breakpoints": (3,)},
+        ):
+            with self.assertRaisesRegex(ValueError, "keep"):
+                java.TraceOptions(**settings)
+        with self.assertRaisesRegex(TypeError, "keep"):
+            java.TraceOptions(accumulate_breakpoints=False)
+
     def test_heap_options(self) -> None:
         """Rejects invalid heap limits and directs callers to named roles."""
         names = ("compiler_heap_mib", "worker_heap_mib", "guest_heap_mib")
@@ -457,6 +470,92 @@ class Live(unittest.TestCase):
                 self.assertFalse(marker.exists())
                 self.assertEqual(session.trace(job).status, "completed")
                 self.assertEqual(marker.read_bytes(), b"hit")
+
+    def test_selected_history(self) -> None:
+        """Keeps committed hits in execution order across source files."""
+        source = """// --- A.java ---
+public class A {
+    static void print() {
+        System.out.print("a");
+    }
+    public static void main(String[] args) {
+        print(); B.print(); print(); System.out.print("!");
+    }
+}
+// --- B.java ---
+class B {
+    static void print() {
+        System.out.print("b");
+    }
+}
+"""
+        jobs = [
+            java.Job.from_text(
+                source,
+                options=java.TraceOptions(
+                    breakpoints=(3, "A.java:3"), **settings
+                ),
+            )
+            for settings in (
+                {"max_snapshots": 3},
+                {"keep": "latest"},
+                {"keep": "latest", "max_snapshots": 2},
+            )
+        ]
+        with java.Session(java.SessionOptions(max_jvms=2)) as session:
+            history, latest, limited = session.trace_all(jobs)
+        self.assertEqual(history.context.selection, "accumulated")
+        self.assertEqual(latest.context.selection, "latest")
+        self.assertEqual(limited.reason, "snapshot_limit")
+        for result, expected_files, prefixes in (
+            (history, ["A.java", "B.java", "A.java"], ["", "a", "ab"]),
+            (latest, ["B.java", "A.java"], ["a", "ab"]),
+            (limited, ["A.java", "B.java"], ["", "a"]),
+        ):
+            with self.subTest(status=result.status, files=expected_files):
+                capture = result.capture
+                assert capture
+                counters = result.context.counters
+                is_limited = result is limited
+                self.assertEqual(
+                    result.status, "stopped" if is_limited else "completed"
+                )
+                self.assertEqual(
+                    counters["snapshotsCaptured"], 2 if is_limited else 3
+                )
+                self.assertEqual(counters["snapshotsRetained"], len(prefixes))
+                self.assertEqual(
+                    "".join(capture.stdout[0]), "ab" if is_limited else "aba!"
+                )
+                for step, path, prefix in zip(
+                    capture.steps, expected_files, prefixes, strict=True
+                ):
+                    self.assertEqual(step.cause, ("line_step",))
+                    self.assertEqual(step.threads[0][1][-1][3:], (path, 3))
+                    self.assertEqual(
+                        "".join(capture.stdout[0][: step.visible_chunks[0]]),
+                        prefix,
+                    )
+
+    def test_selected_throw(self) -> None:
+        """An exception preserves the breakpoint on the throwing line."""
+        source = """public class Fail {
+    public static void main(String[] args) {
+        throw new IllegalStateException();
+    }
+}
+"""
+        for settings in ({}, {"keep": "latest"}):
+            result = java.trace(
+                source,
+                options=java.TraceOptions(breakpoints=(3,), **settings),
+            )
+            self.assertEqual(result.reason, "guest_exception")
+            assert result.capture
+            self.assertEqual(
+                [step.cause for step in result.capture.steps],
+                [("line_step",), ("exception",)],
+            )
 
     def test_order(self) -> None:
         """Separates invocation lifetimes, local values and output prefixes."""
@@ -1610,7 +1709,9 @@ public class Owner<T> {
 """
         with java.Session(java.SessionOptions(max_jvms=2)) as session:
             for style in ("fqn", "simple"):
-                options = java.TraceOptions(breakpoints=(11,), type_style=style)
+                options = java.TraceOptions(
+                    breakpoints=(11,), type_style=style, keep="latest"
+                )
                 result = session.trace(
                     java.Job.from_text(source, options=options)
                 )
@@ -1713,9 +1814,7 @@ public class Owner<T> {
 """
         result = java.trace(
             source,
-            options=java.TraceOptions(
-                breakpoints=(7,), accumulate_breakpoints=True
-            ),
+            options=java.TraceOptions(breakpoints=(7,)),
         )
         self.assertEqual(result.status, "completed", result.diagnostics)
         self.assertEqual(result.label_quality, "resolved")
@@ -1940,9 +2039,7 @@ class Show {
 """
         result = java.trace(
             source,
-            options=java.TraceOptions(
-                breakpoints=(3,), accumulate_breakpoints=True
-            ),
+            options=java.TraceOptions(breakpoints=(3,)),
         )
         self.assertEqual(result.status, "completed", result.diagnostics)
         assert result.capture
@@ -3440,7 +3537,7 @@ public class Partial {
         completed = java.trace(
             _READ_LOOP,
             stdin=stdin,
-            options=java.TraceOptions(breakpoints=(12,)),
+            options=java.TraceOptions(breakpoints=(12,), keep="latest"),
         )
         self.assertEqual(completed.status, "completed", completed.diagnostics)
         assert completed.capture
@@ -3456,7 +3553,9 @@ public class Partial {
         latest_bytes = completed.context.counters["retainedBytes"]
         assert latest_bytes
         options = java.TraceOptions(
-            breakpoints=(12,), max_trace_bytes=latest_bytes + latest_bytes // 2
+            breakpoints=(12,),
+            keep="latest",
+            max_trace_bytes=latest_bytes + latest_bytes // 2,
         )
 
         def observe(guest: _run.Guest) -> tuple[int, int]:

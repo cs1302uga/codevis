@@ -49,6 +49,9 @@ differences with regression tests. Test the installed tracer without the
 preview JAR or other Codevis packages, then check the
 [typed adapter](docs/java-results.md) and both writers against independent
 expectations. Keep private evidence and student inputs out of Git.
+Check the [default save](docs/standalone-java.md#save-a-standalone-result)
+after closing the session. Include a mixed batch with a failed job,
+a bounded input cursor, a missed breakpoint and an interrupted capture.
 For the [version 1 envelopes](docs/standalone-java.md#version-1-result-envelopes),
 run the structural tests in [test_export.py](packages/tracer-java/tests/test_export.py)
 without Java and the live cases against both pinned JDKs. Compare both

@@ -12,6 +12,7 @@ from collections.abc import Generator, Iterable
 from typing import Any, Self
 
 from codevis_tracer_java import _model, _run, _source, _workspace
+from codevis_tracer_java._export import ExportError, dumps
 from codevis_tracer_java._model import (
     Capture,
     Context,
@@ -28,6 +29,7 @@ __all__ = [
     "Capture",
     "Context",
     "DiscoveryError",
+    "ExportError",
     "Job",
     "Location",
     "Result",
@@ -36,6 +38,7 @@ __all__ = [
     "Step",
     "TraceOptions",
     "breakpoints",
+    "dumps",
     "trace",
     "trace_file",
 ]
@@ -91,9 +94,7 @@ def _context(job: Job, opts: dict[str, Any]) -> Context:
     if opts["all_breakpoints"]:
         selection = "chronological"
     elif opts["breakpoints"]:
-        selection = (
-            "accumulated" if opts["accumulate_breakpoints"] else "latest"
-        )
+        selection = "latest" if opts["keep"] == "latest" else "accumulated"
     return Context(
         selection,
         {k: opts[k] for k in _model.LIMITS},

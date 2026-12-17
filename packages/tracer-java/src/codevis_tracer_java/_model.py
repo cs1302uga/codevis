@@ -36,7 +36,7 @@ _TRACE = {
     "class_path": (),
     "breakpoints": (),
     "all_breakpoints": False,
-    "accumulate_breakpoints": False,
+    "keep": "all",
     "multithread": False,
     "inspection": "TRUSTED",
     "type_style": "fqn",
@@ -76,6 +76,8 @@ def _validate(name: str, setting: Any, default: Any) -> None:
     if name == "inspection" and setting not in ("TRUSTED", "FIELDS"):
         raise ValueError(name)
     if name == "type_style" and setting not in ("simple", "fqn"):
+        raise ValueError(name)
+    if name == "keep" and setting not in ("all", "latest"):
         raise ValueError(name)
     if name in ("source_roots", "class_path") and not all(
         isinstance(x, str | pathlib.Path) for x in setting
@@ -120,6 +122,10 @@ class _Options:
             | (_SESSION if isinstance(self, SessionOptions) else _TRACE)
         )
         for name, setting in kwargs.items():
+            if name == "accumulate_breakpoints":
+                raise TypeError(
+                    'Use keep="all" (default) or keep="latest" for breakpoints'
+                )
             if name == "heap_mib":
                 raise TypeError(
                     "Use guest_heap_mib, compiler_heap_mib or worker_heap_mib"
@@ -127,11 +133,22 @@ class _Options:
             if name not in allowed:
                 raise TypeError(f"Unsupported option {name}")
             _validate(name, setting, allowed[name])
+        if kwargs.get("keep") == "latest" and (
+            not kwargs.get("breakpoints")
+            or kwargs.get("all_breakpoints")
+            or kwargs.get("multithread")
+        ):
+            raise ValueError('keep="latest" requires selected breakpoints only')
         object.__setattr__(self, "values", types.MappingProxyType(kwargs))
 
 
 class TraceOptions(_Options):
-    """Job overrides including breakpoints, all_breakpoints and budgets."""
+    """Configures one capture and its budgets.
+
+    Omit selectors for final observations. Selected breakpoints keep every
+    hit by default. Use keep="latest" to replace earlier line hits at the
+    same location. Chronological and multithread runs keep all events.
+    """
 
 
 class SessionOptions(_Options):

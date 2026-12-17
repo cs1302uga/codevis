@@ -72,9 +72,13 @@ Discovery reports the same failure through `DiscoveryError.result`.
 
 - For a final observation, omit the selection options. Recursive returns
   can leave more than one retained location.
-- For the latest stop per selected location, use
-  `TraceOptions(breakpoints=("Demo.java:4",))`. Add
-  `accumulate_breakpoints=True` to keep every hit.
+- Use `TraceOptions(breakpoints=("Demo.java:4",))` to keep every hit.
+  Selected lines do not add an entry return. An observed uncaught
+  exception can create its own step, even on the same line as a hit.
+- Add `keep="latest"` to retain only the newest line hit at each
+  source path and line. For visits to A, B and A, playback shows B
+  then A. All three commits count toward `max_snapshots`. A stop
+  during replacement leaves the earlier observation intact.
 - Use `all_breakpoints=True` for chronological capture. A selection filters
   the line events. Normal returns from the selected main method and
   uncaught throws in submitted code can create separate observations.
@@ -83,6 +87,12 @@ Discovery reports the same failure through `DiscoveryError.result`.
   second item is the invocation ID and the third identifies the entry
   invocation. Use `visible_chunks` for output visible at a stop. Later
   output remains available on the capture.
+
+When migrating, replace `accumulate_breakpoints=False` with
+`keep="latest"`. If you previously relied on the default for selected
+lines, make the same change. Remove `accumulate_breakpoints=True` or
+write `keep="all"`. Chronological and multithread capture reject
+`keep="latest"`.
 
 Each step records locals, strings, arrays and fields of submitted classes.
 Follow a reference value through its ID in `step.objects`. Two variables
@@ -242,11 +252,55 @@ the recorded heap type. Generic arguments on a local belong to its
 declaration and do not change that heap type. Use the
 [core adapter](java-results.md) separately for native trace conversion.
 
+## Save a standalone result
+
+Use `java.dumps(result)` to save any returned job, including a failure
+or cancellation. It returns UTF-8 JSON bytes and works after the session
+closes. For a batch, call it once per result in submission order.
+
+```python
+import json
+from pathlib import Path
+
+encoded = java.dumps(result)
+Path("result.json").write_bytes(encoded)
+document = json.loads(encoded)
+capture = document["capture"]
+if capture is not None and capture["steps"]:
+    first = capture["steps"][0]
+    chunks, truncated = capture["stdout"]
+    visible = first["visible_chunks"][0]
+    print("".join(chunks[:visible]), end="")
+```
+
+The default `format="result"` writes `"format": "codevis.java.result"`
+and `"schemaVersion": 1`. This document describes a job. For a native
+`codevis.trace` document, use the [core adapter](java-results.md)
+and the [native writer](native-traces.md).
+
+- The [result records](java-results.md) keep their field names. Tuples
+  become JSON arrays. The job's `status`, `reason` and `phase` remain
+  separate from `guest_outcome` and `guest_exit_code`. Unobserved values
+  stay null. The `context` includes the effective limits and counters.
+- A missing recording has `"capture": null`. A recording with no retained
+  snapshots has `"steps": []`. Each retained step has a one-based `step`
+  number in execution order. Object, thread and invocation IDs stay intact.
+- Each stream stores its chunks and truncation flag once. The two
+  `visible_chunks` counts select the stdout and stderr prefixes visible
+  at that step. Later output stays in the full streams.
+- A step's `input` and the recording's `final_input` each preserve the
+  cursor kind, position and unit. For example, reading one character
+  from `ABC` can produce `["upper_bound", 3, "byte"]` after buffering.
+  That bound alone cannot tell you how many characters the guest used.
+
 ## Version 1 result envelopes
 
-The internal JSON writer uses the original result and never starts a
-guest. Ordinary JSON and the public serialization API are still under
-development.
+Use `java.dumps(result, format="modern")` or
+`java.dumps(result, format="pytutor")` for a display envelope.
+If the writer cannot represent an observation, such as a positive byte
+bound where it needs an exact UTF-16 position, it raises
+`java.ExportError` before returning any bytes. You can still save the
+original result. None of these calls changes the result or reruns Java.
 
 | Job observation | Modern v1 | Python Tutor v1 |
 | --- | --- | --- |
