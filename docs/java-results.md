@@ -11,6 +11,42 @@ before integration with a real tracer. Repeat these checks with the
 [standalone tracer](../CONTRIBUTING.md#java-tracer-development) to verify
 that its results carry the same meanings.
 
+## Export a saved Java trace
+
+Use the integrated `codevis` package when you want to save a native
+recording now and export a
+[display envelope](standalone-java.md#version-1-result-envelopes)
+later in the same process. Start with a standalone Java `result` from
+[discovery and capture](standalone-java.md#discover-and-capture).
+
+```python
+import codevis
+
+receipt = codevis.save_java_trace(result, "demo.codevis")
+modern = codevis.export_java("demo.codevis", receipt=receipt, format="modern")
+tutor = codevis.export_java("demo.codevis", receipt=receipt, format="pytutor")
+```
+
+The save creates a new native file and refuses to overwrite an existing
+path. It needs a filesystem that supports hard links and file identity.
+An interrupted recording or a recording with zero steps can be saved.
+For a job without a recording, such as a compile failure, use
+[`codevis_tracer_java.dumps(result)`](standalone-java.md#save-a-standalone-result).
+
+Keep the returned `JavaTraceReceipt` private. It holds a copy of the
+job facts, including source, input, diagnostics, effective limits,
+and the original counters. It holds no snapshots or open files.
+Two jobs can produce identical native bytes with different elapsed
+times or different raw byte counts for the same decoded output.
+
+`export_java` reads the steps and streams from disk, checks the file's
+identity, modification time and digest against the receipt, and returns
+UTF-8 JSON bytes. Neither operation launches Java. A missing or mismatched
+receipt, an edited recording, or an unsupported display raises
+`codevis_tracer_java.ExportError`. A malformed native file raises
+`ValueError`. Export leaves the file untouched and writes no recovery
+copy. You can still read and render the native trace without the receipt.
+
 ## Result and capture
 
 The [type definitions](../packages/core/src/codevis_core/java.py) give the

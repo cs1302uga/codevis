@@ -35,6 +35,14 @@ slot and serves hits. Repeat the contention test with the standalone tracer
 before accepting its process limits.
 Never commit the JAR, private inputs, cache entries or captured data.
 
+For [saved Java exports](docs/java-results.md#export-a-saved-java-trace),
+compare both v1 envelopes with the original job and independent expectations.
+Use completed and interrupted recordings. Check that a different save
+with identical bytes cannot supply the job's measurements. Run
+[`test_preview_export.py`](tests/test_preview_export.py) with the installed
+root wheel without Java. Repeat direct and reloaded exports with live
+results from both pinned JDKs.
+
 ## Java tracer development
 
 Develop and fix the Python tracer in [packages/tracer-java](packages/tracer-java/)

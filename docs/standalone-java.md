@@ -276,7 +276,9 @@ if capture is not None and capture["steps"]:
 The default `format="result"` writes `"format": "codevis.java.result"`
 and `"schemaVersion": 1`. This document describes a job. For a native
 `codevis.trace` document, use the [core adapter](java-results.md)
-and the [native writer](native-traces.md).
+and the [native writer](native-traces.md). To export a display envelope
+later from that native file, use the integrated
+[save and export functions](java-results.md#export-a-saved-java-trace).
 
 - The [result records](java-results.md) keep their field names. Tuples
   become JSON arrays. The job's `status`, `reason` and `phase` remain

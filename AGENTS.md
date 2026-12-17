@@ -29,6 +29,10 @@ engine for breakpoint discovery and tracing. Start with the
   [session](docs/preview.md#close-a-session-with-work-in-progress) owns
   cancellation. Preserve completed captures on close and discard pending
   writes on interrupt. Keep caller-owned adapters reusable.
+  For [saved Java exports](docs/java-results.md#export-a-saved-java-trace),
+  reload the native file and use the receipt from that save. Keep the
+  job facts out of the native file. Test identical traces from distinct
+  jobs and refuse stale measurements without launching Java.
   Share the [JVM budget](docs/preview.md#share-a-jvm-budget) across
   discovery and fresh captures in one session. Supplied tracers own
   their limits. Keep cache hits outside admission.
