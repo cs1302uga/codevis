@@ -288,9 +288,10 @@ class Envelope(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "multithread"):
                 _export.envelope(result, format_name=format_name)
             result.capture.multithread = False
-            objects["7"] = ("unavailable", "String")
-            with self.assertRaisesRegex(ValueError, "heap record"):
-                _export.envelope(result, format_name=format_name)
+            for label in ("String", "Object", "java.lang.Object"):
+                objects["7"] = ("unavailable", label)
+                with self.assertRaisesRegex(ValueError, "heap record"):
+                    _export.envelope(result, format_name=format_name)
             objects["7"] = ("string", "java.lang.String", "shared")
         dangling = copy.copy(result.capture.steps[0])
         dangling.objects = {"self": objects["self"]}
@@ -1418,6 +1419,105 @@ public class Functions {
                         ["arg$1", ["REF", title_id]],
                     ],
                 )
+
+    def test_plain_objects(self) -> None:
+        """Exports distinct empty objects and preserves a subclass's fields."""
+        source = """import java.util.List;
+public class Plain {
+    int marker = 7;
+    public static void main(String[] args) {
+        Object first = new Object();
+        Object alias = first;
+        Object second = new Object();
+        List<Object> both = List.of(first, second);
+        Object extra = new Plain();
+        System.out.print(alias == first);
+    }
+}
+"""
+        jobs = tuple(
+            java.Job.from_text(
+                source,
+                options=java.TraceOptions(
+                    breakpoints=(9, 10),
+                    remove_main_args=True,
+                    max_heap_objects=heap_limit,
+                ),
+            )
+            for heap_limit in (4, 3)
+        )
+        with java.Session(java.SessionOptions(max_jvms=2)) as session:
+            complete, limited = session.trace_all(jobs)
+        self.assertEqual(complete.status, "completed", complete.diagnostics)
+        self.assertEqual(limited.reason, "heap_limit", limited.diagnostics)
+        assert complete.capture
+        final = complete.capture.steps[-1]
+        extra = final.threads[0][1][-1][2]["extra"]
+        self.assertEqual(extra[1], "java.lang.Object")
+        self.assertEqual(
+            final.objects[extra[3][1]],
+            (
+                "fields",
+                "Plain",
+                {"marker": ("declared", "int", False, ("primitive", "int", 7))},
+            ),
+        )
+        for result, lines in ((complete, [9, 10]), (limited, [9])):
+            assert result.capture
+            first_hit = result.capture.steps[0]
+            bindings = first_hit.threads[0][1][-1][2]
+            first = bindings["first"][3]
+            second = bindings["second"][3]
+            list_id = bindings["both"][3][1]
+            self.assertEqual(bindings["alias"][3], first)
+            self.assertNotEqual(first, second)
+            for reference in (first, second):
+                self.assertEqual(
+                    first_hit.objects[reference[1]],
+                    ("fields", "java.lang.Object", {}),
+                )
+            for format_name in _FORMATS:
+                payload = json.loads(
+                    _export.envelope(
+                        result,
+                        format_name=format_name,
+                        should_include_primitive_bits=True,
+                    )
+                )["trace"]
+                is_modern = format_name == "modern"
+                rows = payload["steps" if is_modern else "trace"]
+                self.assertEqual([row["line"] for row in rows], lines)
+                for row in rows:
+                    heap = row["heap"]
+                    object_ids = (int(first[1]), int(second[1]))
+                    if is_modern:
+                        self.assertEqual(
+                            heap[list_id]["elements"],
+                            [{"ref": object_id} for object_id in object_ids],
+                        )
+                    else:
+                        self.assertEqual(
+                            heap[list_id],
+                            [
+                                "LIST",
+                                *(
+                                    ["REF", object_id]
+                                    for object_id in object_ids
+                                ),
+                            ],
+                        )
+                    for key in (first[1], second[1]):
+                        if is_modern:
+                            self.assertEqual(heap[key]["kind"], "object")
+                            self.assertEqual(heap[key]["fields"], [])
+                        else:
+                            self.assertEqual(
+                                heap[key], ["INSTANCE", "java.lang.Object"]
+                            )
+                            self.assertEqual(
+                                row["heap_attrs"][key],
+                                {"type": [], "fieldBinary": []},
+                            )
 
     def test_immutable_lists(self) -> None:
         """Preserves factory list positions, including repeated references."""

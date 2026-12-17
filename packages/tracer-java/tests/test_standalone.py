@@ -2103,6 +2103,7 @@ public class Pair {
             single = bindings["single"][3]
             pair = bindings["pair"][3]
             self.assertEqual(set(step.objects), {member[1], single[1], pair[1]})
+            self.assertEqual(step.objects[member[1]], ("fields", "Object", {}))
             label = "ImmutableCollections$List12"
             for reference, members in (
                 (single, (member,)),
