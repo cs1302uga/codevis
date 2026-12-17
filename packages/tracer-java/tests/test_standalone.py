@@ -55,6 +55,22 @@ _EXIT = """public class Exit {
     }
 }
 """
+_READ_LOOP = """import java.io.*;
+import java.nio.charset.StandardCharsets;
+public class ReadLoop {
+    public static void main(String[] args) throws Exception {
+        var reader = new BufferedReader(
+            new InputStreamReader(System.in, StandardCharsets.UTF_8));
+        int[] numbers = {0};
+        for (int index = 1; index <= 2; index++) {
+            String line = reader.readLine().repeat(32);
+            numbers[0] = index;
+            System.out.print(index);
+            System.err.print(index);
+        }
+    }
+}
+"""
 _ALL = java.TraceOptions(all_breakpoints=True)
 _SCOPES = r"""public class Scopes {
     public static void main(final String[] args) {
@@ -3120,6 +3136,166 @@ public class Partial {
                 self.assertEqual("".join(capture.stdout[0]), "AB")
                 self.assertEqual("".join(capture.stderr[0]), "C")
                 self.assertEqual(capture.final_input, final_input)
+
+    def test_interrupted_resume(self) -> None:
+        """A sent Resume invalidates suspension evidence before its reply."""
+        command = _wire.Connection.command
+        interrupt = mock.Mock(side_effect=_model.StopError("cancelled"))
+
+        def resume(
+            connection: _wire.Connection,
+            group: int,
+            command_id: int,
+            *args: Any,
+            **kwargs: Any,
+        ) -> _source.Reader:
+            """Interrupts the first Resume reply after the selected hit.
+
+            Args:
+                connection: Live debugger connection.
+                group: JDWP command set.
+                command_id: Command within the set.
+                *args: Original request arguments.
+                **kwargs: Original reply limits.
+
+            Returns:
+                The original reply for earlier requests.
+
+            Raises:
+                StopError: Cancelled after sending Resume.
+            """
+            if (group, command_id) == (1, 9) and visible.called:
+                guest = visible.call_args.args[0]
+                self.assertEqual(guest.recording.captured, 1)
+                with mock.patch.object(connection, "_packet", interrupt):
+                    return command(
+                        connection, group, command_id, *args, **kwargs
+                    )
+            return command(connection, group, command_id, *args, **kwargs)
+
+        with (
+            mock.patch.object(
+                _run.Guest,
+                "visible",
+                autospec=True,
+                side_effect=_run.Guest.visible,
+            ) as visible,
+            mock.patch.object(_wire.Connection, "command", resume),
+        ):
+            result = java.trace(
+                _READ_LOOP,
+                stdin="a\nbc\nZ",
+                options=java.TraceOptions(breakpoints=(12,)),
+            )
+        interrupt.assert_called_once()
+        self.assertEqual(result.status, "cancelled", result.diagnostics)
+        self.assertEqual(result.reason, "cancelled")
+        self.assertEqual(result.context.counters["droppedSnapshots"], 0)
+        capture = result.capture
+        assert capture
+        self.assertEqual(capture.completeness, "incomplete")
+        self.assertEqual(capture.stop_reason, "cancelled")
+        (step,) = capture.steps
+        self.assertEqual(step.threads[0][1][-1][4], 12)
+        self.assertEqual(step.input, ("exact", 2, "utf16"))
+        self.assertEqual(capture.final_input, ("upper_bound", 6, "byte"))
+
+    def test_interrupted_replacement(self) -> None:
+        """A failed replacement keeps the first hit and its byte charge."""
+        visible = _run.Guest.visible
+        stdin = "a\nbc\nZ"
+        completed = java.trace(
+            _READ_LOOP,
+            stdin=stdin,
+            options=java.TraceOptions(breakpoints=(12,)),
+        )
+        self.assertEqual(completed.status, "completed", completed.diagnostics)
+        assert completed.capture
+        (latest,) = completed.capture.steps
+        self.assertEqual(completed.context.counters["snapshotsCaptured"], 2)
+        latest_array_id = latest.threads[0][1][-1][2]["numbers"][3][1]
+        self.assertEqual(
+            latest.objects[latest_array_id],
+            ("array", "int[]", (("primitive", "int", 2),)),
+        )
+        self.assertEqual(latest.input, ("exact", 5, "utf16"))
+        # Allow either hit alone, but not both during replacement.
+        latest_bytes = completed.context.counters["retainedBytes"]
+        assert latest_bytes
+        options = java.TraceOptions(
+            breakpoints=(12,), max_trace_bytes=latest_bytes + latest_bytes // 2
+        )
+
+        def observe(guest: _run.Guest) -> tuple[int, int]:
+            """Records the first hit's cost before the second can commit.
+
+            Args:
+                guest: Suspended guest at the selected line.
+
+            Returns:
+                Visible output chunk counts.
+
+            Raises:
+                StopError: Cancellation or expiry on the second hit.
+            """
+            if guest.recording.captured == 1:
+                retained_sizes_bytes.append(guest.recording.retained)
+                if reason == "cancelled":
+                    guest.closed.set()
+                if reason != "trace_limit":
+                    with mock.patch.object(_run, "time", wraps=time) as clock:
+                        assert guest.timeout_ms
+                        clock.monotonic.return_value = (
+                            guest.start_seconds + guest.timeout_ms / 1000 + 1
+                        )
+                        return visible(guest)
+            return visible(guest)
+
+        for reason, status, stop_reason, dropped_count in (
+            ("cancelled", "cancelled", "cancelled", 0),
+            ("timeout", "stopped", "deadline", 0),
+            ("trace_limit", "stopped", "limit", 1),
+        ):
+            retained_sizes_bytes: list[int] = []
+            with (
+                self.subTest(reason=reason),
+                mock.patch.object(_run.Guest, "visible", observe),
+            ):
+                result = java.trace(_READ_LOOP, stdin=stdin, options=options)
+                self.assertEqual(
+                    (result.status, result.reason),
+                    (status, reason),
+                    result.diagnostics,
+                )
+                self.assertEqual(result.guest_outcome, ("unknown", None))
+                self.assertIsNone(result.guest_exit_code)
+                capture = result.capture
+                assert capture
+                self.assertEqual(capture.completeness, "incomplete")
+                self.assertEqual(capture.stop_reason, stop_reason)
+                (step,) = capture.steps
+                frame = step.threads[0][1][-1]
+                self.assertEqual(frame[4], 12)
+                array_id = frame[2]["numbers"][3][1]
+                self.assertEqual(
+                    step.objects[array_id],
+                    ("array", "int[]", (("primitive", "int", 1),)),
+                )
+                self.assertEqual(step.input, ("exact", 2, "utf16"))
+                self.assertEqual(capture.final_input, ("exact", 5, "utf16"))
+                stdout_count, stderr_count = step.visible_chunks
+                self.assertEqual("".join(capture.stdout[0][:stdout_count]), "1")
+                self.assertEqual("".join(capture.stderr[0][:stderr_count]), "")
+                self.assertEqual("".join(capture.stdout[0]), "12")
+                self.assertEqual("".join(capture.stderr[0]), "1")
+                counters = result.context.counters
+                self.assertEqual(counters["snapshotsCaptured"], 1)
+                self.assertEqual(counters["snapshotsRetained"], 1)
+                self.assertEqual(counters["droppedSnapshots"], dropped_count)
+                (first_bytes,) = retained_sizes_bytes
+                self.assertEqual(counters["retainedBytes"], first_bytes)
+                self.assertGreater(first_bytes, 0)
+                self.assertLess(first_bytes, latest_bytes)
 
     def test_line_input_fallback(self) -> None:
         """Rejects a relative buffer index and a read after skipping bytes."""
