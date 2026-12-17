@@ -251,6 +251,13 @@ compilers. Results follow submission order. Each execution gets a fresh
 guest. Closing a session cancels unfinished work and waits for the
 session to reap its processes and remove active job workspaces.
 
+Closing a session preserves earlier batch results, including stops and
+failures. If a recording is in progress, cancellation keeps its committed
+steps and captured output. A valid job still waiting for a slot returns
+`cancelled` without launching a compiler or guest. Its `capture`,
+`guest_outcome` and `guest_exit_code` are all `None`. Other sessions
+continue independently.
+
 If `main` has returned but another thread keeps the guest alive, closing
 the session can still cancel that job. The capture keeps committed
 steps and later output. Each step shows only the output visible at that
