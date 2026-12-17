@@ -184,25 +184,34 @@ If the JVM cannot provide the generated class's constant pool, the
 tracer keeps the object ID and reports its contents as unavailable.
 Guest execution can continue without this metadata.
 
-### Linked collections and boxed primitives
+### Collections and boxed primitives
 
-With the default `inspection="TRUSTED"`, the tracer records
-`java.util.LinkedHashSet` elements and `java.util.LinkedHashMap` entries
-in iteration order. It reads each key and value together while the guest
-is suspended. It never calls `get`, which could change the order.
+With the default `inspection="TRUSTED"`, the tracer reads a
+`java.util.ArrayList` in index order while the guest is suspended.
+The list keeps its own ID and runtime type. Its typed `array` record
+contains the first `size` elements, including duplicates, nulls and
+references back to the list. Modern v1 shows an array and Python Tutor
+shows a `LIST`. Neither writer exposes unused capacity.
+
+The tracer records `java.util.LinkedHashSet` elements and
+`java.util.LinkedHashMap` entries in iteration order. It reads each key
+and value together while the guest is suspended. It never calls `get`,
+which could change the order.
 The [typed records](java-results.md) keep shared objects, cycles and
 nulls. A null key, value or element has the erased type `Object`.
-The tracer also records the primitive payload of each of Java's eight
-primitive wrapper classes.
+Each of Java's eight wrapper classes supplies a primitive payload.
 
 These logical views use the field layouts of the exact JDK classes
-tested on Temurin 21 and 25. If the expected fields are missing or the
-entry chain disagrees with the size, the contents remain unavailable.
+tested on Temurin 21 and 25. The contents remain unavailable if expected
+fields are missing, a list's size exceeds its capacity, or a linked
+collection's entry chain disagrees with its size.
 Submitted subclasses retain their submitted fields. Field-only inspection
 (`inspection="FIELDS"`) and multithread capture skip these logical views.
 
-Each set element, map key, map value and boxed payload counts once toward
-`max_elements`. Backing nodes stay out of the recorded heap. A native
+Each list position, set element, map key, map value and boxed payload
+counts once toward `max_elements`. The tracer checks the list's size
+against the budget before requesting its elements. Backing arrays and
+linked nodes stay out of the logical view. A native
 save containing a set or map requires the existing
 [`java.collections` feature](native-traces.md#java-collections).
 

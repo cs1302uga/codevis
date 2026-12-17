@@ -1419,6 +1419,93 @@ public class Functions {
                     ],
                 )
 
+    def test_array_list(self) -> None:
+        """Keeps the same list and element IDs through removal and clear."""
+        source = """import java.util.*;
+public class Lists {
+    public static void main(String[] args) {
+        ArrayList<Object> list = new ArrayList<>(40);
+        List<Object> alias = list;
+        Object shared = new String("hi");
+        list.add(shared);
+        list.add(null);
+        list.add(shared);
+        list.add(list);
+        list.remove(0);
+        list.clear();
+        System.out.print(list.size());
+    }
+}
+"""
+        result = java.trace(
+            source,
+            options=java.TraceOptions(
+                breakpoints=(11, 12, 13),
+                remove_main_args=True,
+                max_heap_objects=2,
+                max_elements=8,
+            ),
+        )
+        self.assertEqual(result.status, "completed", result.diagnostics)
+        assert result.capture
+        filled, shorter, cleared = result.capture.steps
+        bindings = filled.threads[0][1][-1][2]
+        reference = bindings["list"][3]
+        shared = bindings["shared"][3]
+        self.assertNotEqual(reference, shared)
+        self.assertEqual(bindings["alias"][3], reference)
+        members = (shared, ("null", "java.lang.Object"), shared, reference)
+        for step, expected in (
+            (filled, members),
+            (shorter, members[1:]),
+            (cleared, ()),
+        ):
+            self.assertEqual(
+                step.objects,
+                {
+                    reference[1]: ("array", "java.util.ArrayList", expected),
+                    shared[1]: ("string", "java.lang.String", "hi"),
+                },
+            )
+        for format_name in _FORMATS:
+            encoded = _export.envelope(
+                result,
+                format_name=format_name,
+                should_include_primitive_bits=True,
+            )
+            payload = json.loads(encoded)["trace"]
+            is_modern = format_name == "modern"
+            rows = payload["steps" if is_modern else "trace"]
+            self.assertEqual([row["line"] for row in rows], [11, 12, 13])
+            list_reference = None
+            for row, start in zip(rows, (0, 1, 4), strict=True):
+                if is_modern:
+                    locals_by_name = {
+                        local["name"]: local["value"]
+                        for local in row["callStack"][0]["locals"]
+                    }
+                    record = row["heap"][str(locals_by_name["list"]["ref"])]
+                    self.assertEqual(record["kind"], "array")
+                    elements = record["elements"]
+                else:
+                    locals_by_name = row["stack_to_render"][0]["encoded_locals"]
+                    key = str(locals_by_name["list"][1])
+                    record = row["heap_attrs"][key]
+                    tag, *elements = row["heap"][key]
+                    self.assertEqual(tag, "LIST")
+                if start == 0:
+                    list_reference = locals_by_name["list"]
+                self.assertEqual(locals_by_name["list"], list_reference)
+                self.assertEqual(locals_by_name["alias"], list_reference)
+                shared_slot = locals_by_name["shared"]
+                self.assertEqual(
+                    elements,
+                    [shared_slot, None, shared_slot, list_reference][start:],
+                )
+                self.assertEqual(
+                    record["elementBinary"], [None] * len(elements)
+                )
+
     def test_collection_order(self) -> None:
         """Exports each set and map in the order observed at that stop."""
         source = """import java.util.*;
