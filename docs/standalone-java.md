@@ -304,6 +304,10 @@ bound where it needs an exact UTF-16 position, it raises
 `java.ExportError` before returning any bytes. You can still save the
 original result. None of these calls changes the result or reruns Java.
 
+With core installed, open the entire
+[modern v1 document](modern-java.md#modern-v1-result-envelopes)
+to preserve completion and final output for single-stack recordings.
+
 | Job observation | Modern v1 | Python Tutor v1 |
 | --- | --- | --- |
 | No recording, including a compile failure | `trace: null` | `trace: null` |

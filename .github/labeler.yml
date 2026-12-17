@@ -10,7 +10,7 @@
       - any-glob-to-any-file:
           - "tests/**"
           - "legacy/cs1302-pycodevis/tests/fixtures/modern_*.json"
-          - "packages/*/tests/**"  # Includes standalone tracer tests.
+          - "packages/*/tests/**"  # Java-free imports and live tracer tests.
           - "docs/standalone-java.md"  # Includes worker policy and live JDK checks.
           - "**/test_*.py"
 "area: ci":

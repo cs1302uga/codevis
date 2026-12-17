@@ -3,7 +3,7 @@
 import pathlib
 from typing import Literal
 
-from codevis_core import _json, _modern, native, snapshots
+from codevis_core import _envelope, _json, _modern, native, snapshots
 
 
 class AmbiguousFormatError(ValueError):
@@ -58,8 +58,10 @@ def loads(
         )
     ):
         raise native.UnknownFormatError("Unrecognized trace structure")
+    has_envelope = "schemaVersion" in doc or "trace" in doc
+    if has_envelope and ("steps" in doc or "breakpoints" in doc):
+        raise AmbiguousFormatError("Conflicting trace structures")
     if (steps is not None and groups is not None) or doc.keys() & {
-        "trace",
         "version",
         "required_features",
         "streams",
@@ -68,6 +70,8 @@ def loads(
     }:
         raise AmbiguousFormatError("Conflicting trace structures")
     try:
+        if has_envelope:
+            return _envelope.read(doc)
         return _modern.read(doc)
     except (KeyError, TypeError, OverflowError) as error:
         raise ValueError(f"Invalid modern Java record: {error}") from error

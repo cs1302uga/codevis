@@ -95,7 +95,7 @@ Preserve legitimate gaps in imported traces, including unknown completeness.
 | --- | --- | --- | --- |
 | Codevis | Core | Core | Integrated API and CLI |
 | Java job JSON | JSON tools | Java tracer | Standalone Java tracer |
-| Modern Java JSON | Core (payload) | Java tracer | Explicit requests only |
+| Modern Java JSON | Core (one stack) | Java tracer | Explicit requests only |
 | Python Tutor JSON | Deferred | Java tracer | Explicit requests only |
 
 The [standalone result](../standalone-java.md#save-a-standalone-result)

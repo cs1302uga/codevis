@@ -47,8 +47,43 @@ object. An unmarked empty array needs explicit selection. A null
 | Unsupported feature, kind or stack | `native.UnsupportedTraceError` |
 | Malformed JSON, duplicate keys or contradictory data | `ValueError` |
 
-All format errors derive from `ValueError`. Python Tutor input and Java
-result envelopes are outside this reader. Core writes only native files.
+All format errors derive from `ValueError`. The reader accepts single-stack
+modern Java payloads and v1 result envelopes. Python Tutor input and
+standalone `codevis.java.result` saves are outside this reader. Core writes
+only native files.
+
+## Modern v1 result envelopes
+
+Pass the whole [modern result](standalone-java.md#version-1-result-envelopes)
+to `core.load` or `core.loads`. No JDK or tracer installation is required.
+
+```python
+import codevis_core as core
+
+trace = core.load("run.json", format="modern")
+print(trace.completeness, trace.guest_outcome.kind)
+print(trace.output("stdout"))
+```
+
+Each step keeps the output visible at that stop. The final output can
+include more text. For example, if the last step saw `a` and the job wrote
+`ab`, only `trace.output("stdout")` includes the trailing `b`. On an
+`output_limit` stop the reader requires both byte counts and exactly one
+stream at the cap. Otherwise v1 cannot identify which stream was cut off.
+
+A completed job with no hits has an empty sequence and keeps its output.
+A null `trace` means no recording exists and raises `ValueError`. Failed
+and stopped recordings stay incomplete. Drawing their steps requires
+explicit permission. A guest exception keeps its outcome even with exit
+code zero. The reader never guesses an exception type from diagnostic
+text or interprets a cleanup exit code as a guest failure.
+
+The trace keeps the recorded phase, status and any stop reason in
+`provenance`. Explicit causes identify returns by invocation ID. Older
+envelopes without causes retain unknown causes. The reader checks the
+retained count against the sequence and rejects competing layouts.
+It imports observations, leaving job settings, counters and diagnostics
+in the original document. Keep that document if you need them.
 
 ## Execution order and call IDs
 
@@ -116,5 +151,5 @@ or runs the program.
 - The reader retains the entry file and main class when present. It
   imports program state and output, leaving source bundles, launch
   arguments, raw input and presentation hints outside the trace.
-  Capture completeness and guest outcome remain unknown. Even text that
+  In bare payloads, completeness and guest outcome remain unknown. Text that
   looks like an exception on stderr does not establish how the guest ended.
