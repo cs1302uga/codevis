@@ -298,6 +298,114 @@ class Envelope(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "reference"):
                 _export.envelope(result, format_name=format_name)
 
+    def test_boxed_values(self) -> None:
+        """Encodes independent wrapper records without merging equal objects."""
+        cases = (
+            ("Boolean", "boolean", True, True, True),
+            ("Byte", "byte", -128, -128, -128),
+            ("Character", "char", "界", "界", ["CHAR-LITERAL", "界"]),
+            ("Short", "short", -32768, -32768, -32768),
+            ("Integer", "int", 42, 42, 42),
+            ("Integer", "int", 42, 42, 42),
+            ("Long", "long", 2**63 - 1, 2**63 - 1, 2**63 - 1),
+            ("Float", "float", "3dcccccd", 0.1, ["NUMBER-LITERAL", "0.1"]),
+            (
+                "Float",
+                "float",
+                "7f800000",
+                "Infinity",
+                ["NUMBER-LITERAL", "Infinity"],
+            ),
+            (
+                "Double",
+                "double",
+                "8000000000000000",
+                -0.0,
+                ["NUMBER-LITERAL", "-0.0"],
+            ),
+            (
+                "Double",
+                "double",
+                "7ff8000000000000",
+                "NaN",
+                ["SPECIAL_FLOAT", "NaN"],
+            ),
+        )
+        result = _recording()
+        objects: dict[str, tuple] = {
+            str(index): ("box", label, payload)
+            for index, (label, _, payload, _, _) in enumerate(cases)
+        }
+        objects["20"] = (
+            "array",
+            "Object[]",
+            tuple(("ref", key) for key in objects),
+        )
+        step = types.SimpleNamespace(
+            threads=(("1", (("0", "main", {}, "Run.java", 3),)),),
+            statics={
+                "Run.boxes": ("declared", "Object[]", False, ("ref", "20"))
+            },
+            objects=objects,
+            visible_chunks=(1, 0),
+            input=("exact", 2, "utf16"),
+            cause=("line_step",),
+        )
+        result.capture.steps = (step, step)
+        result.context.counters.update(
+            snapshotsCaptured=2, snapshotsRetained=2, retainedBytes=500
+        )
+        original = copy.deepcopy(result)
+        with mock.patch("subprocess.Popen", side_effect=AssertionError):
+            modern = _export.envelope(result, format_name="modern")
+            self.assertEqual(result, original)
+            tutor = _export.envelope(result, format_name="pytutor")
+            self.assertEqual(result, original)
+            for format_name, encoded in (
+                ("pytutor", tutor),
+                ("modern", modern),
+            ):
+                self.assertEqual(
+                    encoded, _export.envelope(result, format_name=format_name)
+                )
+                self.assertEqual(result, original)
+        steps = json.loads(modern)["trace"]["steps"]
+        tutor_steps = json.loads(tutor)["trace"]["trace"]
+        self.assertEqual(len(steps), 2)
+        for row, legacy in zip(steps, tutor_steps, strict=True):
+            for index, case in enumerate(cases):
+                label, primitive, _, scalar, literal = case
+                key = str(index)
+                record = row["heap"][key]
+                self.assertEqual(
+                    row["heap"]["20"]["elements"][index], {"ref": index}
+                )
+                self.assertEqual(record["kind"], "box")
+                self.assertEqual(record["type"], label)
+                self.assertEqual(record["id"], index)
+                self.assertEqual(repr(record["value"]), repr(scalar))
+                self.assertIsNone(record["fields"])
+                self.assertIsNone(record["elements"])
+                self.assertEqual(
+                    legacy["heap"]["20"][index + 1], ["REF", index]
+                )
+                self.assertEqual(
+                    legacy["heap"][key], ["INSTANCE", label, ["value", literal]]
+                )
+                self.assertEqual(
+                    legacy["heap_attrs"][key], {"type": [primitive]}
+                )
+        for label, payload in (
+            ("other.Integer", 3),
+            ("Boolean", 1),
+            ("Byte", 128),
+            ("Float", "00"),
+        ):
+            objects["0"] = ("box", label, payload)
+            for format_name in _FORMATS:
+                with self.assertRaises(ValueError):
+                    _export.envelope(result, format_name=format_name)
+
     def test_thread_context(self) -> None:
         """Uses the recorded trigger even when names and stacks coincide."""
         result = _recording()
@@ -579,6 +687,101 @@ class Envelope(unittest.TestCase):
 
 class Live(unittest.TestCase):
     """Checks the recorded facts of independent standalone jobs."""
+
+    def test_boxed_aliases(self) -> None:
+        """Keeps wrapper aliases across complete and limited histories."""
+        source = """public class Wrappers {
+    public static void main(String[] args) {
+        Integer n = 17;
+        Number alias = n;
+        Object[] all = {true, (byte)-2, 'Q', (short)-3, n, Long.MAX_VALUE,
+            0.1f, -0.0, Float.POSITIVE_INFINITY, Double.NaN};
+        System.out.print(alias);
+        System.out.print("end");
+    }
+}
+"""
+        jobs = tuple(
+            java.Job.from_text(
+                source,
+                options=java.TraceOptions(
+                    breakpoints=(7, 8),
+                    max_snapshots=snapshot_limit,
+                    type_style=style,
+                ),
+            )
+            for snapshot_limit, style in ((None, "fqn"), (1, "simple"))
+        )
+        with java.Session(java.SessionOptions(max_jvms=2)) as session:
+            results = session.trace_all(jobs)
+        for result, prefix, reason, lines in zip(
+            results,
+            ("java.lang.", ""),
+            (None, "snapshot_limit"),
+            ([7, 8], [7]),
+            strict=True,
+        ):
+            self.assertEqual(result.reason, reason, result.diagnostics)
+            original = copy.deepcopy(result)
+            tutor = json.loads(_export.envelope(result, format_name="pytutor"))
+            self.assertEqual(result, original)
+            modern = json.loads(_export.envelope(result, format_name="modern"))
+            self.assertEqual(result, original)
+            for document in (modern, tutor):
+                self.assertIs(document["complete"], reason is None)
+                self.assertEqual(document["stopReason"], reason)
+                self.assertEqual(
+                    document["status"],
+                    "completed" if reason is None else "stopped",
+                )
+                self.assertEqual(
+                    document["stdout"], "17end" if reason is None else "17"
+                )
+            assert result.capture is not None
+            first_bindings = result.capture.steps[0].threads[0][1][-1][2]
+            box_id = int(first_bindings["n"][3][1])
+            array_id = first_bindings["all"][3][1]
+            for line, step, row, legacy in zip(
+                lines,
+                result.capture.steps,
+                modern["trace"]["steps"],
+                tutor["trace"]["trace"],
+                strict=True,
+            ):
+                self.assertEqual((row["line"], legacy["line"]), (line, line))
+                bindings = step.threads[0][1][-1][2]
+                self.assertEqual(bindings["n"][3], ("ref", str(box_id)))
+                self.assertEqual(bindings["all"][3], ("ref", array_id))
+                prefix_text = "" if line == 7 else "17"
+                self.assertEqual(row["stdout"], prefix_text)
+                self.assertEqual(legacy["stdout"], prefix_text)
+                frame = legacy["stack_to_render"][-1]
+                locals_by_name = {
+                    binding["name"]: binding
+                    for binding in row["callStack"][-1]["locals"]
+                }
+                for name, label in (("n", "Integer"), ("alias", "Number")):
+                    self.assertEqual(
+                        locals_by_name[name]["type"], prefix + label
+                    )
+                    self.assertEqual(
+                        locals_by_name[name]["value"], {"ref": box_id}
+                    )
+                    self.assertEqual(
+                        frame["locals_attrs"][name]["type"], prefix + label
+                    )
+                    self.assertEqual(
+                        frame["encoded_locals"][name], ["REF", box_id]
+                    )
+                self.assertEqual(
+                    row["heap"][array_id]["elements"][4], {"ref": box_id}
+                )
+                self.assertEqual(legacy["heap"][array_id][5], ["REF", box_id])
+                self.assertEqual(row["heap"][str(box_id)]["value"], 17)
+                self.assertEqual(
+                    legacy["heap"][str(box_id)],
+                    ["INSTANCE", prefix + "Integer", ["value", 17]],
+                )
 
     def test_thread_events(self) -> None:
         """Separates the entry return from later work and abrupt termination."""
