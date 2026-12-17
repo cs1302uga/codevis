@@ -86,7 +86,9 @@ engine for breakpoint discovery and tracing. Start with the
   [Java result examples](docs/java-results.md) independent of core.
   Run the [paired benchmark](docs/java-results.md#benchmark-reference)
   separately on the designated host. Use `.github/scripts/benchmark.sh`
-  for acceptance. Keep private inputs outside the checkout.
+  for acceptance. Run both independent producers and the
+  [standalone result](tests/integration/benchmark_standalone.py) against
+  the same workload. Keep private inputs outside the checkout.
   Keep drawing tests in `packages/renderer-memory-map/tests/`. Run them
   with the isolated renderer wheel and core, without Java or the tracer.
   Use synthetic images in `docs/images/` for public examples.

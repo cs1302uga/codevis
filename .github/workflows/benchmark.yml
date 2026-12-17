@@ -45,8 +45,12 @@ jobs:
           umask 077
           # Keep interpreter imports and benchmark I/O off the shared mount.
           work=$(mktemp -d)
-          cp -R packages "$work/"
+          cp -R packages tests "$work/"
           out=$PWD
           cd "$work"
           python3 -m unittest discover -s packages/core/tests -p test_java_adapter.py
-          python3 packages/core/tests/benchmark_java.py | tee "$out/samples.jsonl"
+          status=0
+          python3 packages/core/tests/benchmark_java.py | tee "$out/samples.jsonl" || status=1
+          export PYTHONPATH=.:packages/core/tests:packages/core/src:packages/tracer-java/src
+          python3 tests/integration/benchmark_standalone.py | tee -a "$out/samples.jsonl"
+          exit "$status"

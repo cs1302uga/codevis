@@ -372,7 +372,8 @@ CPython 3.14.4. Allow four virtual CPUs, 6 GiB of RAM and no swap.
 Docker applies a CPU quota. The host schedules the underlying cores.
 Keep the machine idle and run one benchmark at a time.
 
-The launcher archives the committed core and workflow, then runs the
+The launcher archives the committed core, tracer Python sources,
+standalone benchmark and workflow, then runs the
 [local job](../.github/workflows/benchmark.yml) with no Docker socket
 mounted. It checks the effective limits and runs the adapter tests before
 timing. A GitHub dispatch lacks the local event flag and skips the job.
@@ -391,9 +392,17 @@ standard CPython 3.14. Only the reference run counts toward acceptance.
 
 ```sh
 uv run --locked python packages/core/tests/benchmark_java.py
+PYTHONPATH=.:packages/core/tests uv run --locked python \
+  tests/integration/benchmark_standalone.py
 ```
 
-The script writes JSON lines. Each producer gets two warm-up pairs and
+The first command measures the two independent examples without the
+tracer. The [second](../tests/integration/benchmark_standalone.py)
+builds the tracer's own `Step`, `Capture`, `Context` and `Result` records
+from the same synthetic observations. It checks native reload and
+provenance before launching the timed children. Neither command runs Java.
+
+Both commands write JSON lines. Each producer gets two warm-up pairs and
 ten measured pairs. Every path runs in a fresh process. Direct construction
 runs first in even-numbered pairs starting at zero. Both paths receive
 the same initial values and mutations. Each snapshot has 1,000 reachable

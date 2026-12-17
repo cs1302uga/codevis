@@ -8,8 +8,14 @@ if [[ $(uname -sm) != 'Darwin arm64' || $(sysctl -n machdep.cpu.brand_string) !=
     echo 'Use the reference Mac or run the portable rehearsal in docs/java-results.md.' >&2
     exit 1
 fi
-if ! git diff --quiet HEAD -- .github/scripts/benchmark.sh .github/workflows/benchmark.yml packages/core; then
-    echo 'Commit the benchmark and core changes first. The runner measures HEAD.' >&2
+inputs=(
+    .github/workflows/benchmark.yml
+    packages/core
+    'packages/tracer-java/src/codevis_tracer_java/*.py'
+    tests/integration/benchmark_standalone.py
+)
+if ! git diff --quiet HEAD -- .github/scripts/benchmark.sh "${inputs[@]}"; then
+    echo 'Commit the benchmark inputs first. The runner measures HEAD.' >&2
     exit 1
 fi
 
@@ -36,21 +42,23 @@ docker pull --platform linux/arm64 "$image"
     docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$image"
 } > "$out/host.txt"
 
-# Only the workflow and public core package enter the container.
-git archive "$revision" .github/workflows/benchmark.yml packages/core | tar -x -C "$out"
+# Keep Java binaries, private inputs and the rest of the checkout outside.
+git archive "$revision" "${inputs[@]}" | tar -x -C "$out"
 cd "$out"
 echo '{"local_benchmark": true}' > event.json
+status=0
 act workflow_dispatch -j adapter -W .github/workflows/benchmark.yml -e event.json \
     -P "ubuntu-latest=$image" --container-architecture linux/arm64 \
     --container-options '--cpus=4 --memory=6g --memory-swap=6g' \
-    --container-daemon-socket - --pull=false --bind 2>&1 | tee run.log
+    --container-daemon-socket - --pull=false --bind 2>&1 | tee run.log || status=1
+shasum -a 256 host.txt runner.txt samples.jsonl run.log > SHA256SUMS
 # A skipped job must not look like a successful benchmark.
 python3 - <<'PYTHON'
 import json
 
 with open("samples.jsonl", encoding="utf-8") as stream:
     records = [json.loads(line) for line in stream]
-for name in ("TupleResult", "RecordResult"):
+for name in ("TupleResult", "RecordResult", "StandaloneResult"):
     rows = [row for row in records if row.get("producer") == name]
     if len(rows) != 13 or rows[-1].get("verdict") != "pass":
         raise SystemExit(f"Missing or unsuccessful result for {name}")
@@ -58,8 +66,15 @@ for name in ("TupleResult", "RecordResult"):
         if (
             row["pair"] != index
             or row["warmup"] != (index < 2)
-            or set(row["samples"]) != {name, "direct"}
+            or list(row["samples"]) != (
+                [name, "direct"] if index % 2 else ["direct", name]
+            )
         ):
             raise SystemExit(f"Invalid pair {index} for {name}")
+        for metric, ratio in (("ns", "time_ratio"), ("bytes", "memory_ratio")):
+            direct = row["samples"]["direct"][metric]
+            adapted = row["samples"][name][metric]
+            if min(direct, adapted) <= 0 or row[ratio] != adapted / direct:
+                raise SystemExit(f"Invalid {metric} in pair {index} for {name}")
 PYTHON
-shasum -a 256 host.txt runner.txt samples.jsonl run.log > SHA256SUMS
+exit "$status"

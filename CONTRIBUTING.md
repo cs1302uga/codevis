@@ -352,6 +352,9 @@ Keep timing separate from pull request checks. On the quiet reference
 Mac, use `.github/scripts/benchmark.sh` to run the pinned Linux ARM64
 job with act. See the [reference setup](docs/java-results.md#benchmark-reference)
 for limits, retained evidence and the portable rehearsal command.
+Commit the inputs before measuring. Check the two independent producers
+and the standalone result separately. Keep all three verdicts and the
+raw pairs, including any failed or inconclusive trials.
 A new runner image or host starts a new baseline.
 
 ## Release process
