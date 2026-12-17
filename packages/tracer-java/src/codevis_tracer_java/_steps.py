@@ -10,6 +10,18 @@ from codevis_tracer_java import _model
 
 type Row = dict[str, Any]
 
+_PRIMITIVE_BY_WRAPPER = {
+    "Boolean": "boolean",
+    "Byte": "byte",
+    "Character": "char",
+    "Short": "short",
+    "Integer": "int",
+    "Long": "long",
+    "Float": "float",
+    "Double": "double",
+}
+_INTEGER_BITS = {"byte": 8, "short": 16, "int": 32, "long": 64}
+
 _THREAD_STATES = (
     "NEW",
     "RUNNABLE",
@@ -360,12 +372,27 @@ class _Snapshot:
             if len(record) != 3:
                 raise ValueError("unsupported heap record")
             kind, label, contents = record
-            fields = elements = text = None
+            fields = elements = payload = None
             match kind:
                 case "array" if isinstance(contents, tuple):
                     elements = [self._slot(slot) for slot in contents]
                 case "string" if isinstance(contents, str):
-                    text = contents
+                    payload = contents
+                case "box" if isinstance(label, str):
+                    primitive = _PRIMITIVE_BY_WRAPPER.get(
+                        label.removeprefix("java.lang.")
+                    )
+                    if primitive is None:
+                        raise ValueError("unknown wrapper type")
+                    payload = self._slot(("primitive", primitive, contents))
+                    if primitive in _INTEGER_BITS:
+                        bound = 1 << (_INTEGER_BITS[primitive] - 1)
+                        if not -bound <= payload < bound:
+                            raise ValueError("boxed integer out of range")
+                    if not self._is_modern:
+                        heap[key] = ["INSTANCE", label, ["value", payload]]
+                        attributes[key] = {"type": [primitive]}
+                        continue
                 case "fields":
                     fields = self._bindings(contents)
                     kind = "object"
@@ -378,7 +405,7 @@ class _Snapshot:
                     "kind": kind,
                     "fields": fields,
                     "elements": elements,
-                    "value": text,
+                    "value": payload,
                     "sam": None,
                 }
             else:
@@ -395,7 +422,11 @@ class _Snapshot:
                         "type": [field["type"] for field in fields]
                     }
                 else:
-                    heap[key] = ["INSTANCE", label, ["___NO_LABEL!___", text]]
+                    heap[key] = [
+                        "INSTANCE",
+                        label,
+                        ["___NO_LABEL!___", payload],
+                    ]
         if self._is_modern:
             return {"heap": heap}
         return {"heap": heap, "heap_attrs": attributes}

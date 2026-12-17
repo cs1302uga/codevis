@@ -258,12 +258,18 @@ order, with slot number breaking ties. A loop counter follows locals
 from the enclosing scope. The writers preserve the recorded order.
 
 The writers support declared bindings, primitive values, typed nulls,
-receivers, strings, arrays and objects with recorded fields. References
-share one heap identity across steps. The writer can report an exact
+receivers, strings, boxed primitives, arrays and objects with recorded
+fields. References share one heap identity across steps. For example,
+an `Integer` and a `Number` can refer to the same boxed `17`. Modern v1
+stores `17` in the heap record's `value` with `kind: "box"`. Python Tutor
+stores it in an instance field named `value` with primitive type `int`.
+Two distinct wrappers keep separate IDs even when their values are equal.
+
+The writer can report an exact
 UTF-16 input prefix or a zero byte bound. It refuses a positive byte
 bound or unknown cursor because read-ahead can hide the logical position.
-It also refuses unsupported heap views such as boxes and logical
-collections, and references without a target.
+It also refuses unsupported heap views such as logical collections and
+references without a target.
 
 ### Multithread steps
 
