@@ -1,7 +1,10 @@
 """Checks direct and saved Java envelopes without a JDK or guest."""
 
+import contextlib
+import io
 import json
 import pathlib
+import sys
 import tempfile
 import unittest
 from typing import cast
@@ -12,6 +15,7 @@ import codevis_tracer_java as tracer
 from codevis_core import java, native
 
 import codevis
+from codevis import _standalone, cli
 
 _FORMATS = ("modern", "pytutor")
 
@@ -96,6 +100,251 @@ def _job(reason: str | None = None) -> tracer.Result:
         capture=capture,
         context=context,
     )
+
+
+class FreshExport(unittest.TestCase):
+    """Runs the CLI with an independent standalone result and no JDK."""
+
+    def _run(
+        self, result: tracer.Result, *options: str, command: str = "trace"
+    ) -> tuple[int, bytes, str, tracer.Job]:
+        """Checks that delivery uses exactly one submitted Java job.
+
+        Args:
+            result: Supplied job observations.
+            *options: Output and execution options.
+            command: CLI operation.
+
+        Returns:
+            Status, primary bytes, notices and the submitted request.
+        """
+        argv = [
+            "codevis",
+            command,
+            "Demo.java",
+            "--no-source-discovery",
+            "--stdin",
+            "-",
+            *options,
+            "--",
+            "x",
+        ]
+        output = io.BytesIO()
+        notices = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(
+                sys, "stdin", io.TextIOWrapper(io.BytesIO(b"abc"))
+            ),
+            contextlib.redirect_stdout(io.TextIOWrapper(output)),
+            contextlib.redirect_stderr(notices),
+            mock.patch("subprocess.Popen", side_effect=AssertionError),
+            mock.patch.object(tracer, "Session") as session,
+        ):
+            submit = session.return_value.__enter__.return_value.trace
+            submit.return_value = result
+            status = cli.main(tracer=_standalone.trace)
+            submit.assert_called_once()
+            session.return_value.__exit__.assert_called_once()
+            return (
+                status,
+                output.getvalue(),
+                notices.getvalue(),
+                submit.call_args.args[0],
+            )
+
+    def test_formats(self) -> None:
+        """The same Java inputs and budgets feed trace and drawing formats."""
+        result = _job()
+        requests = []
+        for command, options in (
+            ("trace", ()),
+            ("trace", ("--format", "modern")),
+            ("visualize", ("--format", "svg")),
+            ("visualize", ("--format", "png")),
+        ):
+            status, payload, notices, job = self._run(
+                result,
+                *options,
+                "--max-snapshots",
+                "2",
+                "--timeout-ms",
+                "10000",
+                command=command,
+            )
+            self.assertEqual(status, 0, notices)
+            self.assertIn("fresh request", notices)
+            self.assertIn("original", notices)
+            requests.append(job)
+            if not options:
+                self.assertEqual(core.loads(payload).output("stdout"), "a�")
+                self.assertEqual(json.loads(payload)["format"], "codevis.trace")
+            elif command == "trace":
+                self.assertEqual(payload, tracer.dumps(result, format="modern"))
+                trace = core.loads(payload)
+                self.assertEqual(trace.output("stdout", 2), "a")
+                self.assertEqual(trace.output("stderr"), "tail")
+            elif options[-1] == "svg":
+                self.assertIn(b"<svg", payload)
+            else:
+                self.assertTrue(payload.startswith(b"\x89PNG"))
+        first = requests[0]
+        self.assertEqual(requests, [first] * 4)
+        self.assertEqual(first.paths, (pathlib.Path("Demo.java"),))
+        self.assertEqual(first.args, ("x",))
+        self.assertEqual(first.stdin, "abc")
+        settings = tracer.SessionOptions().resolve(first.options)
+        self.assertEqual(settings["max_snapshots"], 2)
+        self.assertEqual(settings["timeout_ms"], 10000)
+        self.assertEqual(settings["max_source_files"], 256)
+        self.assertTrue(settings["all_breakpoints"])
+        self.assertTrue(settings["remove_main_args"])
+        self.assertEqual(settings["type_style"], "simple")
+
+    def test_partial(self) -> None:
+        """A stopped job delivers its complete envelope with status one."""
+        result = _job("snapshot_limit")
+        with tempfile.TemporaryDirectory() as folder:
+            path = pathlib.Path(folder, "run.json")
+            status, payload, notices, _ = self._run(
+                result, "--format", "modern", "-o", str(path)
+            )
+            self.assertEqual((status, payload), (1, b""))
+            self.assertIn("snapshot_limit", notices)
+            self.assertEqual(
+                path.read_bytes(), tracer.dumps(result, format="modern")
+            )
+            trace = core.load(path)
+            self.assertEqual(trace.stop_reason, "limit")
+            self.assertEqual(
+                trace.render_decision(), core.RenderDecision.NEEDS_PERMISSION
+            )
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_exception(self) -> None:
+        """A guest failure still requires permission to draw retained hits."""
+        original = _job()
+        capture = original.capture
+        assert capture is not None
+        result = original._replace(
+            status="failed",
+            reason="guest_exception",
+            guest_outcome=("uncaught_exception", "java.lang.Error"),
+            guest_exit_code=1,
+            capture=capture._replace(completeness="incomplete"),
+        )
+        status, payload, notices, _ = self._run(result, "--format", "modern")
+        self.assertEqual(status, 1)
+        self.assertIn("guest_exception", notices)
+        trace = core.loads(payload)
+        self.assertEqual(trace.guest_outcome.kind, "uncaught_exception")
+        self.assertEqual(trace.guest_outcome.exit_code, 1)
+        self.assertEqual(
+            trace.render_decision(), core.RenderDecision.NEEDS_PERMISSION
+        )
+
+    def test_empty_recording(self) -> None:
+        """A missed breakpoint leaves useful output even on write failure."""
+        original = _job()
+        capture = original.capture
+        assert capture is not None
+        counts = dict.fromkeys(
+            ("snapshotsCaptured", "snapshotsRetained", "retainedBytes"), 0
+        )
+        result = original._replace(
+            capture=capture._replace(steps=()),
+            context=original.context._replace(
+                counters={**original.context.counters, **counts}
+            ),
+        )
+        status, payload, _, _ = self._run(result, "--format", "modern")
+        self.assertEqual(status, 0)
+        trace = core.loads(payload)
+        self.assertEqual(trace.steps, ())
+        self.assertEqual(trace.output("stdout"), "a�")
+        self.assertEqual(trace.output("stderr"), "tail")
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            mock.patch.object(cli, "_write", side_effect=OSError("full")),
+        ):
+            path = pathlib.Path(folder, "run.json")
+            status, payload, notices, _ = self._run(
+                result, "--format", "modern", "-o", str(path)
+            )
+            self.assertEqual((status, payload), (3, b""))
+            self.assertFalse(path.exists())
+            (saved,) = path.parent.glob("*.trace.json")
+            self.assertIn(str(saved), notices)
+            recovered = core.load(saved)
+            self.assertEqual(recovered.steps, ())
+            self.assertEqual(recovered.output("stdout"), "a�")
+            self.assertEqual(recovered.output("stderr"), "tail")
+
+    def test_no_recording(self) -> None:
+        """Compilation failure writes a null trace only for modern output."""
+        original = _job()
+        context = original.context._replace(
+            counters={
+                name: None if name in ("stdoutBytes", "stderrBytes") else 0
+                for name in original.context.counters
+            },
+            code=None,
+            sources=None,
+            entry_file=None,
+            stdin=None,
+            uncaptured_output=("", ""),
+        )
+        result = original._replace(
+            status="failed",
+            phase="compile",
+            reason="compile_error",
+            capture=None,
+            guest_outcome=None,
+            guest_exit_code=None,
+            context=context,
+        )
+        status, payload, notices, _ = self._run(result, "--format", "modern")
+        self.assertEqual(status, 1)
+        self.assertIn("compile_error", notices)
+        self.assertNotIn("Recovered", notices)
+        self.assertEqual(payload, tracer.dumps(result, format="modern"))
+        self.assertIsNone(json.loads(payload)["trace"])
+        self.assertEqual(self._run(result)[:2], (1, b""))
+
+    def test_refusal(self) -> None:
+        """A byte bound cannot become an exact offset, even with permission."""
+        original = _job()
+        capture = original.capture
+        assert capture is not None
+        bound = ("upper_bound", 3, "byte")
+        steps = tuple(step._replace(input=bound) for step in capture.steps)
+        result = original._replace(
+            capture=capture._replace(steps=steps, final_input=bound),
+            context=original.context._replace(stdin="abc"),
+        )
+        for options in ((), ("--allow-lossy",)):
+            with tempfile.TemporaryDirectory() as folder:
+                path = pathlib.Path(folder, "run.json")
+                path.write_bytes(b"original")
+                status, payload, notices, _ = self._run(
+                    result,
+                    "--format",
+                    "modern",
+                    "-o",
+                    str(path),
+                    "--force",
+                    *options,
+                )
+                self.assertEqual((status, payload), (3, b""))
+                self.assertIn("UTF-16", notices)
+                self.assertEqual(path.read_bytes(), b"original")
+                (saved,) = path.parent.glob("*.trace.json")
+                self.assertIn(str(saved), notices)
+                trace = core.load(saved)
+                self.assertEqual(
+                    trace.snapshot(1).input, core.InputCursor(*bound)
+                )
+                self.assertEqual(trace.output("stdout"), "a�")
 
 
 class SavedExport(unittest.TestCase):

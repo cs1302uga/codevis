@@ -13,10 +13,11 @@ import tempfile
 
 import codevis_core as core
 import codevis_renderer_memory_map as maps
+import codevis_tracer_java as java
 from codevis_core import native
 
 import codevis
-from codevis import _preview
+from codevis import _java_export, _jobs, _preview
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -487,20 +488,24 @@ def _maintenance(args: argparse.Namespace) -> str:
     return "\n".join(lines)
 
 
-def _execute(args: argparse.Namespace, guest: list[str]) -> int:
+def _execute(
+    args: argparse.Namespace, guest: list[str], tracer: _jobs.Tracer | None
+) -> int:
     """Dispatches a validated request and delivers its primary output.
 
     Args:
         args: Parsed command options.
         guest: Arguments following the separator, unchanged.
+        tracer: Optional engine for trace and visualize requests.
 
     Returns:
-        Zero on success, one on execution failure or three on output failure.
+        Zero on success, one on execution failure, three on output failure
+        or 130 after an interrupted trace delivery.
 
     Raises:
         OSError: A required input could not be read.
         ValueError: Configuration or source selection failed.
-        KeyboardInterrupt: Delivery stopped after attempting recovery.
+        KeyboardInterrupt: Interrupted during execution or drawing.
     """
     if args.command == "cache":
         report = _maintenance(args)
@@ -559,22 +564,29 @@ def _execute(args: argparse.Namespace, guest: list[str]) -> int:
     )
     if args.command == "breakpoints":
         return _report(args, target, codevis.breakpoints(job))
-    result = codevis.trace(job, cache=args.cache, cache_dir=args.cache_dir)
+    result = codevis.trace(
+        job, tracer=tracer, cache=args.cache, cache_dir=args.cache_dir
+    )
     action = "cache hit" if result.cached else "fresh request"
     print(f"codevis: {action} (cache {args.cache})", file=sys.stderr)
     for message in result.diagnostics:
         print(message, file=sys.stderr)
     if result.failure:
         print(f"codevis: {result.failure}", file=sys.stderr)
-    if result.trace is None:
-        return 1
     if args.command == "visualize":
+        if result.trace is None:
+            return 1
         status = _draw(args, result.trace, target)
         return status or (1 if result.failure else 0)
-    native_bytes = native.dumps(result.trace)
+    native_bytes = None
     try:
-        payload = native_bytes
-        if args.format == "modern":
+        if args.format == "modern" and result._java_facts is not None:
+            payload = _java_export.encode(
+                result.trace, result._java_facts, "modern"
+            )
+        elif result.trace is None:
+            return 1
+        elif args.format == "modern":
             losses = _losses(result.trace)
             if losses:
                 print("Modern JSON loses " + ", ".join(losses), file=sys.stderr)
@@ -583,18 +595,23 @@ def _execute(args: argparse.Namespace, guest: list[str]) -> int:
             if result._modern is None:
                 raise OSError("No original modern document is available")
             payload = result._modern
+        else:
+            native_bytes = payload = native.dumps(result.trace)
         _write(payload, target, args.force)
-    except (OSError, KeyboardInterrupt) as exc:
+    except (OSError, java.ExportError, KeyboardInterrupt) as exc:
         print(f"Trace delivery failed: {exc}", file=sys.stderr)
-        _recover(result.trace, target, native_bytes=native_bytes)
-        if isinstance(exc, KeyboardInterrupt):
-            raise
-        return 3
+        if result.trace is not None:
+            _recover(result.trace, target, native_bytes=native_bytes)
+        return 130 if isinstance(exc, KeyboardInterrupt) else 3
     return 1 if result.failure else 0
 
 
-def main() -> int:
+def main(*, tracer: _jobs.Tracer | None = None) -> int:
     """Parses commands and translates expected errors into exit statuses.
+
+    Args:
+        tracer: Supplied trace and visualization engine for integration
+            checks. The installed command uses the preview by default.
 
     Returns:
         Zero for success, 1 for execution, 2 for configuration, 3 for
@@ -619,7 +636,7 @@ def main() -> int:
     ):
         parser.error("Use --cache-dir with reuse or refresh")
     try:
-        return _execute(args, argv[split + 1 :])
+        return _execute(args, argv[split + 1 :], tracer)
     except (OSError, ValueError, IndexError) as exc:
         parser.error(str(exc))
     except KeyboardInterrupt:

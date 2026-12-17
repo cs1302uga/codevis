@@ -43,6 +43,27 @@ with identical bytes cannot supply the job's measurements. Run
 root wheel without Java. Repeat direct and reloaded exports with live
 results from both pinned JDKs.
 
+## Fresh Java delivery
+
+The installed CLI still uses the external preview. For integration checks
+with trusted inputs, supply the standalone tracer to the root CLI in a
+Python process. Run from a directory containing your own `Main.java`
+with all four wheels installed and a pinned JDK selected.
+
+```sh
+python -I -c 'from codevis import cli, _standalone
+raise SystemExit(cli.main(tracer=_standalone.trace))' \
+  trace Main.java --format modern -o run.json
+```
+
+This internal path exercises fresh `trace` and `visualize` jobs. Keep the
+cache off and omit the preview's shared heap flag. Use the same inputs
+and limits for native, modern, SVG and PNG delivery. Check the v1 document
+against the submitted job, including final output, stopped runs and
+compile failures. Use an independent side effect to verify that refused
+exports and failed writes never repeat the guest. Check the recovered
+native file with Java unavailable.
+
 ## Java tracer development
 
 Develop and fix the Python tracer in [packages/tracer-java](packages/tracer-java/)
