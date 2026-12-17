@@ -300,13 +300,17 @@ def _observe() -> None:
 
 
 def _abandon(
-    parent: pathlib.Path, *, should_hold: bool = False
+    parent: pathlib.Path,
+    *,
+    should_hold: bool = False,
+    should_fail: bool = False,
 ) -> pathlib.Path:
     """Exits a disposable host without running workspace finalizers.
 
     Args:
         parent: Isolated temporary area shared with the test.
         should_hold: Pause the supervisor with its child still running.
+        should_fail: Request an executable that does not exist.
 
     Returns:
         Workspace path reported by the original host.
@@ -338,6 +342,13 @@ with _workspace.directory() as work, _workspace.directory() as sibling:
     (sibling / "peer").write_bytes(b"preserved")
     (work / "sentinel").write_bytes(b"owned")
     print(work, flush=True)
+    if sys.argv[2] == "True":
+        try:
+            _supervisor.Process([str(parent / "missing")], cwd=work)
+        except FileNotFoundError:
+            pass
+        else:
+            raise AssertionError("Missing child started")
     if sys.argv[1] == "True":
         _supervisor.__file__ = str(parent / "hold.py")
         process = _supervisor.Process(
@@ -350,7 +361,14 @@ with _workspace.directory() as work, _workspace.directory() as sibling:
     os._exit(0)
 """
     path = subprocess.check_output(
-        [sys.executable, "-I", "-c", program, str(should_hold)],
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            program,
+            str(should_hold),
+            str(should_fail),
+        ],
         cwd=parent,
         timeout=10,
         text=True,
@@ -369,6 +387,72 @@ class Recovery(unittest.TestCase):
             mock.patch.object(tempfile, "tempdir", str(self.parent))
         )
         self.root = _workspace._root()
+
+    def test_setup_failure(self) -> None:
+        """A failed record write leaves no unfinished group or workspace."""
+        header = _workspace._header
+
+        def fail_log(folder: pathlib.Path, record: pathlib.Path) -> bytes:
+            """Fails after the workspace and its log both exist.
+
+            Args:
+                folder: Directory being registered.
+                record: Owner record or workspace log.
+
+            Returns:
+                The original header for the group.
+
+            Raises:
+                OSError: The workspace log cannot be initialized.
+            """
+            if record.suffix == ".log":
+                raise OSError("log failure")
+            return header(folder, record)
+
+        for failure in (OSError("owner failure"), fail_log):
+            with (
+                self.subTest(failure=failure),
+                mock.patch.object(_workspace, "_header", side_effect=failure),
+                self.assertRaisesRegex(OSError, "failure"),
+                _workspace.directory(),
+            ):
+                self.fail("Unregistered directory was returned")
+            self.assertFalse(list(self.root.iterdir()))
+
+    def test_failed_launch(self) -> None:
+        """A confirmed failed exec leaves no unaccounted child."""
+        work = _abandon(self.parent, should_fail=True)
+        with java.Session() as session:
+            self.assertFalse(session._recovery_skips)
+            self.assertFalse(work.parent.exists())
+
+    def test_removal_retry(self) -> None:
+        """A failed removal restores the claim for a later session."""
+        work = _abandon(self.parent)
+        unlink = pathlib.Path.unlink
+
+        def deny(entry: pathlib.Path, **options: Any) -> None:
+            """Denies removal of one verified workspace file.
+
+            Args:
+                entry: File selected for removal.
+                **options: Ordinary unlink options.
+
+            Raises:
+                PermissionError: The protected file is still in use.
+            """
+            if entry.name == "sentinel":
+                raise PermissionError
+            unlink(entry, **options)
+
+        with (
+            mock.patch.object(pathlib.Path, "unlink", deny),
+            java.Session() as session,
+        ):
+            self.assertTrue(session._recovery_skips)
+            self.assertEqual((work / "sentinel").read_bytes(), b"owned")
+        with java.Session():
+            self.assertFalse(list(self.root.iterdir()))
 
     def test_surviving_child(self) -> None:
         """All work stays until a real surviving child is reaped."""

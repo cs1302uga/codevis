@@ -292,8 +292,10 @@ Opening a standalone session checks the current user's private Codevis
 temporary directory for work left by a terminated host. Overlapping jobs
 and parser workers share a host record. Each workspace has a separate log.
 Before each launch the host updates a digest of all workspace identities
-and expected launch counts. Each supervisor records its own process ID in
-the matching log only after it has reaped the child.
+and expected launch counts. Each supervisor records its process ID in
+the matching log after reaping its child or confirming that no child
+started. An interrupted launch without either confirmation prevents
+recovery.
 
 Recovery requires exclusive access to the host record, matching directory
 and file identities, a complete log for every workspace and confirmation

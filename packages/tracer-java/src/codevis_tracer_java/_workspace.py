@@ -196,6 +196,37 @@ def _record_members(group: pathlib.Path) -> None:
         raise OSError("Incomplete workspace membership record")
 
 
+def _register(folder: pathlib.Path, record: pathlib.Path) -> _Log:
+    """Creates a directory and its record, rolling back incomplete setup.
+
+    Args:
+        folder: New host group or workspace.
+        record: Sibling owner file or supervisor log to create exclusively.
+
+    Returns:
+        An open record with its original identity header.
+
+    Raises:
+        OSError: Creation, locking or initialization failed.
+        ValueError: The directory or record identity is ambiguous.
+    """
+    with contextlib.ExitStack() as rollback:
+        stream = record.open("x+b", buffering=0)
+        rollback.callback(record.unlink)
+        rollback.enter_context(stream)
+        if record.suffix == ".owner":
+            _lock(stream)
+        folder.mkdir(mode=0o700)
+        rollback.callback(folder.rmdir)
+        header = _header(folder, record)
+        if record.suffix == ".owner":
+            header = bytes(32) + header + _identity(folder.parent).encode()
+        if stream.write(header) != len(header):
+            raise OSError("Incomplete workspace header")
+        rollback.pop_all()
+        return _Log(stream, header)
+
+
 @contextlib.contextmanager
 def directory() -> Generator[pathlib.Path]:
     """Allocates one job or parser workspace until its children are reaped.
@@ -220,34 +251,21 @@ def directory() -> Generator[pathlib.Path]:
             if owner is None:
                 group = root / f"{os.getpid()}-{secrets.token_hex(16)}"
                 record = group.with_suffix(".owner")
-                with contextlib.ExitStack() as setup:
-                    owner = setup.enter_context(record.open("x+b", buffering=0))
-                    _lock(owner)
-                    group.mkdir(mode=0o700)
-                    owner.write(
-                        bytes(32)
-                        + _header(group, record)
-                        + _identity(root).encode()
-                    )
-                    _owner_by_root[key] = owner
-                    setup.pop_all()
+                _owner_by_root[key] = _register(group, record).stream
             else:
                 group = pathlib.Path(owner.name).with_suffix("")
             resources.callback(_release, key, group)
             work = group / secrets.token_hex(16)
-            work.mkdir(mode=0o700)
             log_path = work.with_suffix(".log")
-            log = resources.enter_context(log_path.open("x+b", buffering=0))
-            header = _header(work, log_path)
-            log.write(header)
-            _log_by_work[work] = _Log(log, header)
+            log = _register(work, log_path)
+            _log_by_work[work] = log
         try:
             with _mutex:
                 _record_members(group)
             yield work
         finally:
             try:
-                log.close()
+                log.stream.close()
                 shutil.rmtree(work)
                 log_path.unlink()
             finally:
@@ -365,10 +383,12 @@ def _verify(group: pathlib.Path, digest: bytes) -> dict[pathlib.Path, str]:
         _require(contents.startswith(header))
         launches = contents[len(header) :]
         _require(
-            re.fullmatch(rb"(reaped [1-9][0-9]{0,9}\n){0,2}", launches)
+            re.fullmatch(
+                rb"((?:reaped|not_started) [1-9][0-9]{0,9}\n){0,2}", launches
+            )
             is not None
         )
-        supervisor_ids = re.findall(rb"reaped ([0-9]+)", launches)
+        supervisor_ids = re.findall(rb" ([0-9]+)", launches)
         members.append(header + bytes([len(supervisor_ids)]))
         for pid in supervisor_ids:
             _require(_exited(int(pid)))
@@ -408,7 +428,9 @@ def _recover(record: pathlib.Path) -> None:
         _require(owner.read(512) == expected)
         identity_by_path = _verify(group, digest)
         # A fresh, private parent makes the rename target unoccupied.
-        claim = pathlib.Path(tempfile.mkdtemp(dir=record.parent))
+        claim = pathlib.Path(
+            tempfile.mkdtemp(dir=record.parent, prefix=".claim-")
+        )
         claimed = claim / group.name
         try:
             group.rename(claimed)
@@ -418,21 +440,30 @@ def _recover(record: pathlib.Path) -> None:
                     == expected
                 )
                 _require(_verify(claimed, digest) == identity_by_path)
+                # Keep all logs and workspace directories until their
+                # contents are gone so a transient failure can be retried.
+                for relative in sorted(
+                    identity_by_path,
+                    key=lambda path: len(path.parts),
+                    reverse=True,
+                ):
+                    entry = claimed / relative
+                    _require(_identity(entry) == identity_by_path[relative])
+                    if entry.is_dir(follow_symlinks=False):
+                        entry.rmdir()
+                    else:
+                        entry.unlink()
             except OSError, ValueError:
                 if not os.path.lexists(group):
                     claimed.rename(group)
                 raise
-            # Never recursively sweep new entries in a checked directory.
-            for relative in reversed(identity_by_path):
-                entry = claimed / relative
-                _require(_identity(entry) == identity_by_path[relative])
-                if entry.is_dir(follow_symlinks=False):
-                    entry.rmdir()
-                else:
-                    entry.unlink()
         finally:
-            claim.rmdir()
-    if _identity(record) == record_id:
+            with contextlib.suppress(OSError):
+                claim.rmdir()
+        if sys.platform != "win32" and _identity(record) == record_id:
+            record.unlink()
+    # Windows denies deletion while the owner stream is open.
+    if sys.platform == "win32" and _identity(record) == record_id:
         record.unlink()
 
 
@@ -449,6 +480,9 @@ def recover() -> tuple[str, ...]:
         return ("inaccessible root",)
     reasons = []
     for entry in entries:
+        if entry.name.startswith(".claim-"):
+            reasons.append("workspace already claimed")
+            continue
         if entry.suffix != ".owner":
             if entry.with_suffix(".owner") not in entries:
                 reasons.append("missing owner")

@@ -176,6 +176,19 @@ def _watch(reader: int, stopped: threading.Event) -> None:
     stopped.set()
 
 
+def _receipt(log: int, outcome: str) -> None:
+    """Reports a reaped child or a launch known to have started no child.
+
+    Args:
+        log: Workspace descriptor, or -1 for an unregistered workspace.
+        outcome: Confirmed supervisor outcome for this launch.
+    """
+    if log >= 0:
+        # An incomplete receipt prevents later startup recovery.
+        with contextlib.suppress(OSError):
+            os.write(log, f"{outcome} {os.getpid()}\n".encode())
+
+
 def _run(
     host_pid: int, reader: int, reporter: int, log: int, command: list[str]
 ) -> int:
@@ -194,10 +207,12 @@ def _run(
     stopped = threading.Event()
     threading.Thread(target=_watch, args=(reader, stopped), daemon=True).start()
     if stopped.is_set() or (os.name != "nt" and os.getppid() != host_pid):
+        _receipt(log, "not_started")
         return 1
     try:
         child = subprocess.Popen(command, stdin=0, stdout=1, stderr=2)
     except OSError as error:
+        _receipt(log, "not_started")
         os.write(reporter, str(error.errno or errno.EIO).encode())
         return 1
     # Only this thread signals and waits, so a reaped PID is never targeted.
@@ -215,10 +230,7 @@ def _run(
             if child.poll() is None:
                 child.kill()
             child.wait()
-            if log >= 0:
-                # An incomplete receipt prevents later startup recovery.
-                with contextlib.suppress(OSError):
-                    os.write(log, f"reaped {os.getpid()}\n".encode())
+            _receipt(log, "reaped")
         return child.returncode
 
 
