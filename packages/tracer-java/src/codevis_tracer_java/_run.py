@@ -16,7 +16,7 @@ import time
 from collections.abc import Callable
 from typing import IO
 
-from codevis_tracer_java import _debug, _model, _source, _wire
+from codevis_tracer_java import _debug, _model, _source, _supervisor, _wire
 
 _JVM_PATHS = (
     "lib/server/libjvm.dylib",
@@ -84,7 +84,7 @@ def compile_java(
         output,
         *(src / p for p in sub.files),
     ]
-    with subprocess.Popen(
+    with _supervisor.Process(
         args,
         cwd=work,
         stdin=subprocess.DEVNULL,
@@ -181,17 +181,13 @@ class DeclarationWorker:
                 concurrent.futures.ThreadPoolExecutor(max_workers=1)
             )
             self._process = resources.enter_context(
-                subprocess.Popen(
+                _supervisor.Process(
                     command,
                     cwd=directory,
                     env=environment,
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
-                    start_new_session=os.name != "nt",
-                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP
-                    if os.name == "nt"
-                    else 0,
                 )
             )
             # Kill before joining so a blocked pipe write or read can finish.
@@ -618,7 +614,7 @@ class Guest:
                 self.program.main.name,
                 *job.args,
             ]
-            with subprocess.Popen(
+            with _supervisor.Process(
                 args,
                 stdin=stdin,
                 stdout=subprocess.PIPE,

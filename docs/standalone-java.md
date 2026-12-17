@@ -265,6 +265,29 @@ stop. If the tracer has already finalized the outcome and capture,
 closing during cleanup preserves the complete result, including a
 failure.
 
+### Host termination
+
+Each compiler, declaration worker and guest has a small Python supervisor.
+The supervisor starts one child and waits for it. The child inherits the
+requested streams directly. The supervisor runs no JVM and does not consume
+a JVM slot. Normal cancellation asks it to stop and reap its child before
+the session releases the slot.
+
+If the Python host is killed, its control pipes close. The supervisors
+stop their children independently. Across all sessions, every owned
+process must exit within five seconds of host termination. This covers
+the supervisors themselves. It does not cover arbitrary subprocesses
+started by submitted Java code. A killed host can leave temporary files.
+
+The installed test starts four sessions in a disposable host. An independent
+observer tracks a compiler, running and suspended guests, active and idle
+declaration workers and their supervisors. It terminates only the host,
+checks every exit against one deadline and verifies that an unrelated
+process survives. Timing starts just before the termination request so
+the reported intervals include the time needed to stop the host.
+
+### Session options
+
 Select a JDK with `SessionOptions(jdk_home=path)`, `JAVA_HOME` or the
 launcher on `PATH`, in that order. Pass the options when creating a
 session. Set `max_jvms` there to bound concurrent JVMs. The four settings

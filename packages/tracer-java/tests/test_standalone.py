@@ -18,7 +18,15 @@ from typing import Any
 from unittest import mock
 
 import codevis_tracer_java as java
-from codevis_tracer_java import _debug, _frames, _model, _run, _source, _wire
+from codevis_tracer_java import (
+    _debug,
+    _frames,
+    _model,
+    _run,
+    _source,
+    _supervisor,
+    _wire,
+)
 
 _SOURCE = """public class Demo {
     static int twice(int value) {
@@ -223,7 +231,7 @@ class Admission(unittest.TestCase):
             path.write_text(_SOURCE, encoding="utf-8")
             job = java.Job.from_file(path)
             path.unlink()
-            with mock.patch("subprocess.Popen") as launch:
+            with mock.patch.object(_supervisor, "Process") as launch:
                 with self.assertRaises(FileNotFoundError):
                     session.trace_all([java.Job.from_text(_SOURCE), job])
                 with self.assertRaises(ValueError):
@@ -270,8 +278,8 @@ class Live(unittest.TestCase):
             with mock.patch.dict(
                 os.environ, {"JAVA_TOOL_OPTIONS": f'-Dmarker="{marker}"'}
             ):
-                with mock.patch(
-                    "subprocess.Popen", wraps=subprocess.Popen
+                with mock.patch.object(
+                    _supervisor, "Process", wraps=_supervisor.Process
                 ) as launch:
                     locs = session.breakpoints(job)
                 self.assertEqual(launch.call_count, 1)
@@ -331,7 +339,7 @@ class Live(unittest.TestCase):
         plain = java.Job.from_text(_SOURCE)
         settings = java.SessionOptions(max_jvms=2, worker_max_requests=2)
         workers = []
-        launch = subprocess.Popen
+        launch = _supervisor.Process
 
         def observe(command: list, **options: Any) -> subprocess.Popen:
             """Tracks the parser processes launched by this session.
@@ -349,7 +357,7 @@ class Live(unittest.TestCase):
             return process
 
         with (
-            mock.patch.object(subprocess, "Popen", observe),
+            mock.patch.object(_supervisor, "Process", observe),
             java.Session(settings) as session,
         ):
             original = session.trace(first)
@@ -376,7 +384,7 @@ class Live(unittest.TestCase):
 
     def test_heap_limits(self) -> None:
         """Measures independent JVM maxima for discovery and tracing."""
-        launch = subprocess.Popen
+        launch = _supervisor.Process
         option_names = {
             "JAVA_TOOL_OPTIONS",
             "_JAVA_OPTIONS",
@@ -479,7 +487,7 @@ class Live(unittest.TestCase):
                 defaults = java.SessionOptions(max_jvms=2, **settings)
                 with (
                     java.Session(defaults) as session,
-                    mock.patch.object(subprocess, "Popen", observe),
+                    mock.patch.object(_supervisor, "Process", observe),
                 ):
                     for discovery_options in (inherited, larger):
                         discovery = java.Job.from_text(
@@ -537,7 +545,7 @@ class Live(unittest.TestCase):
         contention_seen = threading.Event()
         barrier = threading.Barrier(3, action=contention_seen.set, timeout=15)
         snapshot = _debug.Recording._snapshot
-        launch = subprocess.Popen
+        launch = _supervisor.Process
         launch_lock = threading.Lock()
         children = []
         roles = []
@@ -590,7 +598,7 @@ class Live(unittest.TestCase):
         slots = session._slots
         with (
             session,
-            mock.patch.object(subprocess, "Popen", observe),
+            mock.patch.object(_supervisor, "Process", observe),
             mock.patch.object(_debug.Recording, "_snapshot", hold),
             mock.patch.object(session, "_slots") as admission,
             concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool,
@@ -1670,6 +1678,7 @@ class Show {
             """
             killed_workers.append(worker)
             worker._process.kill()
+            worker._process.wait(timeout=5)
             return exchange(worker, request)
 
         with java.Session(java.SessionOptions(max_jvms=2)) as session:
@@ -2493,8 +2502,9 @@ public class Gap {
                             "Dispatched before validation"
                         ),
                     ) as submit,
-                    mock.patch(
-                        "subprocess.Popen",
+                    mock.patch.object(
+                        _supervisor,
+                        "Process",
                         side_effect=AssertionError(
                             "Launched before validation"
                         ),
@@ -2665,7 +2675,9 @@ public class Gap {
         with (
             java.Session() as session,
             mock.patch.object(java, "time") as clock,
-            mock.patch("subprocess.Popen", wraps=subprocess.Popen) as launch,
+            mock.patch.object(
+                _supervisor, "Process", wraps=_supervisor.Process
+            ) as launch,
         ):
             clock.monotonic.return_value = 0.0
 
@@ -3286,7 +3298,7 @@ public class Mixed {
             try:
                 other_guest = control_ready.result(timeout=15)
                 with mock.patch.object(
-                    subprocess, "Popen", wraps=subprocess.Popen
+                    _supervisor, "Process", wraps=_supervisor.Process
                 ) as launch:
                     batch = pool.submit(session.trace_all, jobs)
                     active_guest = active_ready.result(timeout=30)
@@ -3547,7 +3559,7 @@ public class Mixed {
         ):
             with (
                 java.Session() as session,
-                mock.patch("subprocess.Popen") as launch,
+                mock.patch.object(_supervisor, "Process") as launch,
             ):
                 compiler = launch.return_value.__enter__.return_value
                 compiler.communicate.return_value = (compiler_output, None)
