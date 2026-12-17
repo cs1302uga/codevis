@@ -282,6 +282,8 @@ class _Snapshot:
         number_by_object: dict[str, int],
         is_modern: bool,
         is_multithread: bool,
+        *,
+        should_inline_strings: bool,
     ) -> None:
         """Keeps only the object table visible at this step.
 
@@ -290,14 +292,16 @@ class _Snapshot:
             number_by_object: Recording-wide heap numbers.
             is_modern: Whether to use modern reference records.
             is_multithread: Whether the recording includes thread context.
+            should_inline_strings: Whether Python Tutor slots show string text.
         """
         self._objects = objects
         self._number_by_object = number_by_object
         self._is_modern = is_modern
         self._is_multithread = is_multithread
+        self._should_inline_strings = should_inline_strings and not is_modern
 
     def _slot(self, slot: tuple) -> Any:
-        """Encodes a scalar or reference without expanding its target.
+        """Encodes a slot, optionally replacing a string reference with text.
 
         Args:
             slot: Observed value without declaration metadata.
@@ -310,6 +314,10 @@ class _Snapshot:
         """
         match slot:
             case ("ref", object_id) if object_id in self._objects:
+                if self._should_inline_strings:
+                    match self._objects[object_id]:
+                        case ("string", _, str(text)):
+                            return text
                 number = self._number_by_object[object_id]
                 return {"ref": number} if self._is_modern else ["REF", number]
             case ("null", str()):
@@ -510,7 +518,7 @@ class _Snapshot:
                     attributes[key] = {
                         "type": [field["type"] for field in fields]
                     }
-                else:
+                elif not self._should_inline_strings:
                     heap[key] = [
                         "INSTANCE",
                         "String",
@@ -732,7 +740,11 @@ class _Snapshot:
 
 
 def sequence(
-    capture: _model.Capture, stdin: str, *, is_modern: bool
+    capture: _model.Capture,
+    stdin: str,
+    *,
+    is_modern: bool,
+    should_inline_strings: bool,
 ) -> list[Row]:
     """Writes each retained position once, including identical neighbors.
 
@@ -740,6 +752,7 @@ def sequence(
         capture: Original recording with complete stream chunks.
         stdin: Submitted standard input text.
         is_modern: Whether to write the modern format.
+        should_inline_strings: Whether Python Tutor slots show string text.
 
     Returns:
         Steps in retained order.
@@ -773,7 +786,11 @@ def sequence(
     previous_stdout_count = previous_stderr_count = 0
     for position, step in enumerate(steps, 1):
         snapshot = _Snapshot(
-            step.objects, number_by_object, is_modern, capture.multithread
+            step.objects,
+            number_by_object,
+            is_modern,
+            capture.multithread,
+            should_inline_strings=should_inline_strings,
         )
         row = snapshot.state(step, number_by_call, position)
         active_ids = set()
