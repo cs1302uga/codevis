@@ -28,6 +28,19 @@ hold two calls on the same tracer and close one. Check that its queued
 jobs never launch and the other call finishes. Interrupt drawing with
 a pending write and verify the next lookup misses. Repeat with ordinary
 close and require a hit.
+Run [the publication tests](tests/integration/java_publication.py) from
+outside the checkout with all four wheels installed. Set `JAVA_HOME` to
+each pinned JDK in turn and use the installed environment's Python.
+
+```sh
+python -I "$checkout/tests/integration/java_publication.py" -v
+```
+
+The guest appends one letter per execution in a disposable directory.
+After close, the next session must reuse both captures. After interrupt,
+it must execute both jobs again. A previously saved third job must hit
+in either case.
+
 For [JVM limits](docs/preview.md#share-a-jvm-budget), overlap discovery
 with a single call and a mixed batch. Check one-slot progress with the
 independent test adapter. Verify the preview refuses fresh work at one

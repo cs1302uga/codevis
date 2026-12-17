@@ -38,6 +38,9 @@ engine for breakpoint discovery and tracing. Start with the
   compiler, declaration worker and guest launches on both JDKs.
   Preserve completed captures on close and discard pending
   writes on interrupt. Keep caller-owned adapters reusable.
+  Run the [installed publication tests](tests/integration/java_publication.py)
+  with both pinned JDKs. Check guest side effects in a new session after
+  close and interrupt during drawing.
   For [saved Java exports](docs/java-results.md#export-a-saved-java-trace),
   reload the native file and use the receipt from that save. Keep the
   job facts out of the native file. Test identical traces from distinct
