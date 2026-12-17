@@ -193,6 +193,13 @@ contains the first `size` elements, including duplicates, nulls and
 references back to the list. Modern v1 shows an array and Python Tutor
 shows a `LIST`. Neither writer exposes unused capacity.
 
+Lists from `List.of` and `List.copyOf` use the same ordered record.
+On the supported JDKs, `ImmutableCollections$ListN` stores its elements
+in an array. `ImmutableCollections$List12` stores one or two references.
+The tracer compares the second reference with the JDK's empty marker
+by identity. An ordinary `Object` in that position remains a member.
+If the marker cannot be identified, the contents remain unavailable.
+
 The tracer records `java.util.LinkedHashSet` elements and
 `java.util.LinkedHashMap` entries in iteration order. It reads each key
 and value together while the guest is suspended. It never calls `get`,
@@ -209,10 +216,10 @@ Submitted subclasses retain their submitted fields. Field-only inspection
 (`inspection="FIELDS"`) and multithread capture skip these logical views.
 
 Each list position, set element, map key, map value and boxed payload
-counts once toward `max_elements`. The tracer checks the list's size
-against the budget before requesting its elements. Backing arrays and
-linked nodes stay out of the logical view. A native
-save containing a set or map requires the existing
+counts once toward `max_elements`. The tracer checks the budget before
+requesting array elements or following the references in a short list.
+Backing arrays, empty markers and linked nodes stay out of the logical
+view. A native save containing a set or map requires the existing
 [`java.collections` feature](native-traces.md#java-collections).
 
 Other library object bodies remain unavailable. The v1 writers use

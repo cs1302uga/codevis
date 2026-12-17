@@ -9,8 +9,11 @@ from codevis_tracer_java import _model, _source, _wire
 _ELEMENT_BYTES = 64
 _LAMBDA_MARKER = "$$Lambda.0x"
 _ARRAY_LIST = "Ljava/util/ArrayList;"
+_LIST12 = "Ljava/util/ImmutableCollections$List12;"
+_LIST_N = "Ljava/util/ImmutableCollections$ListN;"
 _LINKED_MAP = "Ljava/util/LinkedHashMap;"
 _LINKED_SET = "Ljava/util/LinkedHashSet;"
+_COLLECTIONS = (_ARRAY_LIST, _LIST12, _LIST_N, _LINKED_MAP, _LINKED_SET)
 _ENTRY = "Ljava/util/LinkedHashMap$Entry;"
 _OBJECT = "Ljava/lang/Object;"
 _TAG_BY_WRAPPER = {
@@ -205,6 +208,7 @@ class Frames:
         self.methods: dict[Method, tuple[str, str]] = {}
         self._loader_id: int | None = None
         self._can_read_pool: bool | None = None
+        self._list_sentinel_id: int | None = None
         self._host_by_name: dict[str, _source.ClassFile] = {}
         self._functional_by_class: dict[
             int, tuple[str, str | None, list[Field] | None]
@@ -560,10 +564,7 @@ class Frames:
                 or _LAMBDA_MARKER in actual
                 or (
                     self._options["inspection"] == "TRUSTED"
-                    and (
-                        actual in (_ARRAY_LIST, _LINKED_MAP, _LINKED_SET)
-                        or actual in _TAG_BY_WRAPPER
-                    )
+                    and (actual in _COLLECTIONS or actual in _TAG_BY_WRAPPER)
                 )
             ):
                 pending.append((object_id, class_id, actual))
@@ -800,14 +801,31 @@ class Frames:
         Returns:
             The original stream ID, or zero if it cannot be identified.
         """
+        return self._static_reference(
+            "Ljava/lang/System;", "in", "Ljava/io/InputStream;"
+        )
+
+    def _static_reference(self, owner: str, name: str, signature: str) -> int:
+        """Reads a known JDK reference without adding a heap root.
+
+        Args:
+            owner: Runtime descriptor of the declaring class.
+            name: Declared static field name.
+            signature: Expected reference descriptor.
+
+        Returns:
+            The reference ID, or zero if the field cannot be identified.
+        """
         vm = self._vm
-        classes = vm.command(1, 2, _wire.string("Ljava/lang/System;"))
+        classes = vm.command(1, 2, _wire.string(owner))
         if classes.num(4) != 1:
             return 0
         classes.take(1)
         class_id = classes.num(vm.type_id_bytes)
-        for field_id, name, signature, _, _ in self._declared_fields(class_id):
-            if (name, signature) == ("in", "Ljava/io/InputStream;"):
+        for field_id, field_name, descriptor, _, flags in self._declared_fields(
+            class_id
+        ):
+            if flags & 0x0008 and (field_name, descriptor) == (name, signature):
                 reply = self._field_values(
                     class_id, (field_id,), is_static=True
                 )
@@ -948,14 +966,64 @@ class Frames:
             return None
         return position
 
+    def _short_list(
+        self, object_id: int, class_id: int, pending: Pending
+    ) -> tuple:
+        """Reads one or two members by checking the JDK's empty marker.
+
+        Args:
+            object_id: Suspended list to inspect.
+            class_id: Exact List12 runtime class.
+            pending: Referenced objects awaiting inspection.
+
+        Returns:
+            An ordered array record or an unavailable record for an
+            unrecognized layout.
+
+        Raises:
+            StopError: A snapshot budget would be exceeded.
+            ProtocolError: The VM rejected a read or returned a wrong count.
+        """
+        label = self._type_name(_LIST12)
+        unavailable = ("unavailable", label)
+        field_by_signature = self._platform_fields(class_id)
+        first_id = field_by_signature.get(("e0", _OBJECT))
+        second_id = field_by_signature.get(("e1", _OBJECT))
+        if first_id is None or second_id is None:
+            return unavailable
+        if self._list_sentinel_id is None:
+            self._list_sentinel_id = self._static_reference(
+                "Ljava/util/ImmutableCollections;", "EMPTY", _OBJECT
+            )
+        if not self._list_sentinel_id:
+            return unavailable
+        reply = self._field_values(object_id, (first_id, second_id))
+        member_ids = []
+        for _ in range(2):
+            reply.take(1)
+            member_id = reply.num(self._vm.object_id_bytes)
+            if not member_id:
+                return unavailable
+            member_ids.append(member_id)
+        if member_ids[1] == self._list_sentinel_id:
+            member_ids.pop()
+        self._charge(len(member_ids))
+        component_type = self._type_name(_OBJECT)
+        elements = tuple(
+            self._reference(member_id, component_type, pending)
+            for member_id in member_ids
+        )
+        return ("array", label, elements)
+
     def _list_storage(
-        self, object_id: int, class_id: int
+        self, object_id: int, class_id: int, descriptor: str
     ) -> tuple[bytes, int] | None:
-        """Finds the occupied prefix of a suspended JDK ArrayList.
+        """Finds the occupied prefix of a suspended array-backed JDK list.
 
         Args:
             object_id: List identity to keep in the snapshot.
-            class_id: Exact ArrayList runtime class.
+            class_id: Runtime class of the list.
+            descriptor: Exact ArrayList or ListN descriptor.
 
         Returns:
             Encoded array ID and logical size, or None if the layout or
@@ -965,21 +1033,32 @@ class Frames:
             ProtocolError: The VM rejected a read or returned a wrong count.
         """
         field_by_signature = self._platform_fields(class_id)
-        size_id = field_by_signature.get(("size", "I"))
-        storage_id = field_by_signature.get(("elementData", "[" + _OBJECT))
-        if size_id is None or storage_id is None:
+        is_mutable = descriptor == _ARRAY_LIST
+        name = "elementData" if is_mutable else "elements"
+        storage_id = field_by_signature.get((name, "[" + _OBJECT))
+        if storage_id is None:
             return None
-        reply = self._field_values(object_id, (size_id, storage_id))
-        if reply.take(1) != b"I":
-            return None
-        size = reply.num(4)
+        size = None
+        if is_mutable:
+            size_id = field_by_signature.get(("size", "I"))
+            if size_id is None:
+                return None
+            reply = self._field_values(object_id, (size_id, storage_id))
+            if reply.take(1) != b"I":
+                return None
+            size = reply.num(4)
+        else:
+            reply = self._field_values(object_id, (storage_id,))
         if reply.take(1) != b"[":
             return None
         array_id = reply.take(self._vm.object_id_bytes)
         target_id = int.from_bytes(array_id, "big")
         if not target_id or self.reference_type(target_id)[1] != "[" + _OBJECT:
             return None
-        if size > self._vm.command(13, 1, array_id).num(4):
+        capacity = self._vm.command(13, 1, array_id).num(4)
+        if size is None:
+            return array_id, capacity
+        if size > capacity:
             return None
         return array_id, size
 
@@ -1248,8 +1327,13 @@ class Frames:
                         primitive[2],
                     )
                 continue
-            if descriptor == _ARRAY_LIST:
-                storage = self._list_storage(object_id, class_id)
+            if descriptor == _LIST12:
+                self.objects[str(object_id)] = self._short_list(
+                    object_id, class_id, pending
+                )
+                continue
+            if descriptor in (_ARRAY_LIST, _LIST_N):
+                storage = self._list_storage(object_id, class_id, descriptor)
                 if storage is None:
                     continue
                 array_id, length = storage

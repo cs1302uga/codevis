@@ -106,6 +106,28 @@ _REASONS_BY_BUDGET = {
 class Admission(unittest.TestCase):
     """Checks validation and control flow without starting a JVM."""
 
+    def test_missing_list_sentinel(self) -> None:
+        """Refuses to guess the length when the JDK marker is unavailable."""
+        vm = mock.Mock()
+        frames = _frames.Frames(vm, {"type_style": "simple"})
+        field_by_signature = {
+            ("e0", "Ljava/lang/Object;"): 3,
+            ("e1", "Ljava/lang/Object;"): 4,
+        }
+        vm.command.return_value = _source.Reader(_wire.integer(0))
+        with mock.patch.object(
+            frames, "_platform_fields", return_value=field_by_signature
+        ):
+            frames._expand([(1, 2, "Ljava/util/ImmutableCollections$List12;")])
+        self.assertEqual(
+            frames.objects,
+            {"1": ("unavailable", "ImmutableCollections$List12")},
+        )
+        self.assertEqual(frames.elements, 0)
+        vm.command.assert_called_once_with(
+            1, 2, _wire.string("Ljava/util/ImmutableCollections;")
+        )
+
     def test_array_list_layout(self) -> None:
         """Leaves a list opaque for missing fields or insufficient storage."""
         vm = mock.Mock(object_id_bytes=4)
@@ -2048,6 +2070,50 @@ class Parent {
         self.assertEqual(
             [binding[3][2] for binding in fields.values()], [7, 1, 2]
         )
+
+    def test_short_list_identity(self) -> None:
+        """Distinguishes a second Object member from the JDK sentinel."""
+        source = """import java.util.List;
+public class Pair {
+    public static void main(String[] args) {
+        Object member = new Object();
+        List<Object> single = List.of(member);
+        List<Object> pair = List.of(single, member);
+        System.out.print(pair.size());
+    }
+}
+"""
+        for inspection in ("TRUSTED", "FIELDS"):
+            result = java.trace(
+                source,
+                options=java.TraceOptions(
+                    inspection=inspection,
+                    breakpoints=(7,),
+                    remove_main_args=True,
+                    max_elements=7,
+                    max_heap_objects=3,
+                    type_style="simple",
+                ),
+            )
+            self.assertEqual(result.status, "completed", result.diagnostics)
+            assert result.capture
+            (step,) = result.capture.steps
+            bindings = step.threads[0][1][-1][2]
+            member = bindings["member"][3]
+            single = bindings["single"][3]
+            pair = bindings["pair"][3]
+            self.assertEqual(set(step.objects), {member[1], single[1], pair[1]})
+            label = "ImmutableCollections$List12"
+            for reference, members in (
+                (single, (member,)),
+                (pair, (single, member)),
+            ):
+                expected = (
+                    ("array", label, members)
+                    if inspection == "TRUSTED"
+                    else ("unavailable", label)
+                )
+                self.assertEqual(step.objects[reference[1]], expected)
 
     def test_array_list_limits(self) -> None:
         """Checks logical size before reading storage and skips subclasses."""
