@@ -5,6 +5,7 @@ import contextlib
 import copy
 import os
 import pathlib
+import re
 import struct
 import subprocess
 import sys
@@ -137,6 +138,27 @@ class Admission(unittest.TestCase):
                     java.TraceOptions(**{key: bad})
         with self.assertRaises(TypeError):
             java.TraceOptions(max_jvms=1)
+
+    def test_heap_options(self) -> None:
+        """Rejects invalid heap limits and directs callers to named roles."""
+        names = ("compiler_heap_mib", "worker_heap_mib", "guest_heap_mib")
+        for name in names:
+            for invalid in (None, True, 1.5):
+                with self.assertRaisesRegex(TypeError, name):
+                    java.SessionOptions(**{name: invalid})
+            for invalid_mib in (0, -1):
+                with self.assertRaisesRegex(ValueError, name):
+                    java.SessionOptions(**{name: invalid_mib})
+        for name in ("compiler_heap_mib", "worker_heap_mib"):
+            with self.assertRaisesRegex(TypeError, name):
+                java.SessionOptions(**{name: "jvm-default"})
+        with self.assertRaisesRegex(TypeError, "compiler_heap_mib"):
+            java.TraceOptions(compiler_heap_mib="jvm-default")
+        for overrides in ({}, {"guest_heap_mib": 256}):
+            with self.assertRaises(TypeError) as rejected:
+                java.TraceOptions(heap_mib=512, **overrides)
+            for name in names:
+                self.assertIn(name, str(rejected.exception))
 
     def test_disable_one_budget(self) -> None:
         """Disabling one budget leaves every other finite limit intact."""
@@ -351,6 +373,158 @@ class Live(unittest.TestCase):
             binding_by_name = step.threads[0][1][-1][2]
             self.assertIs(binding_by_name["view"][2], result is not updated)
             self.assertEqual("".join(result.capture.stdout[0]), "sharedshared")
+
+    def test_heap_limits(self) -> None:
+        """Measures independent JVM maxima for discovery and tracing."""
+        launch = subprocess.Popen
+        option_names = {
+            "JAVA_TOOL_OPTIONS",
+            "_JAVA_OPTIONS",
+            "JDK_JAVA_OPTIONS",
+        }
+
+        def observe(command: list, **options: Any) -> subprocess.Popen:
+            """Logs the configured maximum without changing heap selection.
+
+            Args:
+                command: Original compiler, parser or guest arguments.
+                **options: Settings for this child process.
+
+            Returns:
+                The live process with a private HotSpot diagnostic log.
+            """
+            role = pathlib.Path(command[0]).stem
+            if any(
+                str(argument).endswith("_declarations.py")
+                for argument in command
+            ):
+                role = "parser"
+            log = pathlib.Path(directory) / f"{len(logs)}.log"
+            logs.append((role, log))
+            diagnostic = f"-Xlog:gc+heap=debug:file={log}"
+            environment = options.get("env", os.environ)
+            if role == "java":
+                self.assertTrue(option_names.isdisjoint(environment))
+                guest_flags.append(
+                    [
+                        argument
+                        for argument in command
+                        if str(argument).startswith(
+                            ("-Xmx", "-XX:MaxHeap", "-XX:MaxRAM")
+                        )
+                    ]
+                )
+                command = [command[0], diagnostic, *command[1:]]
+            else:
+                options["env"] = {
+                    **environment,
+                    "JAVA_TOOL_OPTIONS": f'"{diagnostic}"',
+                }
+            return launch(command, **options)
+
+        inherited = java.TraceOptions()
+        larger = java.TraceOptions(compiler_heap_mib=1024)
+        automatic = java.TraceOptions(guest_heap_mib="jvm-default")
+        capped = java.TraceOptions(guest_heap_mib=256)
+        # The first two compiler maxima cover inherited and overridden
+        # discovery. The remaining maxima correspond to the trace jobs.
+        # A guest maximum of None means the JVM chooses its own limit.
+        cases = (
+            (
+                {},
+                (inherited, larger, inherited),
+                (512, 1024, 512, 1024, 512),
+                512,
+                (512, 512, 512),
+            ),
+            (
+                {"worker_heap_mib": 256},
+                (inherited,),
+                (512, 1024, 512),
+                256,
+                (512,),
+            ),
+            (
+                {"compiler_heap_mib": 768, "worker_heap_mib": 384},
+                (inherited, larger, inherited),
+                (768, 1024, 768, 1024, 768),
+                384,
+                (512, 512, 512),
+            ),
+            (
+                {"guest_heap_mib": 768},
+                (inherited, automatic, inherited),
+                (512, 1024, 512, 512, 512),
+                512,
+                (768, None, 768),
+            ),
+            (
+                {"guest_heap_mib": "jvm-default"},
+                (inherited, capped, inherited),
+                (512, 1024, 512, 512, 512),
+                512,
+                (None, 256, None),
+            ),
+        )
+        for settings, overrides, compilers_mib, worker_mib, guests_mib in cases:
+            logs = []
+            guest_flags = []
+            with (
+                self.subTest(settings=settings),
+                tempfile.TemporaryDirectory() as directory,
+                mock.patch.dict(os.environ),
+            ):
+                for name in option_names:
+                    os.environ.pop(name, None)
+                defaults = java.SessionOptions(max_jvms=2, **settings)
+                with (
+                    java.Session(defaults) as session,
+                    mock.patch.object(subprocess, "Popen", observe),
+                ):
+                    for discovery_options in (inherited, larger):
+                        discovery = java.Job.from_text(
+                            _SCOPES, options=discovery_options
+                        )
+                        self.assertIn(
+                            ("Scopes.java", 6), session.breakpoints(discovery)
+                        )
+                    for options in overrides:
+                        result = session.trace(
+                            java.Job.from_text(_SCOPES, options=options)
+                        )
+                        self.assertEqual(
+                            result.status, "completed", result.diagnostics
+                        )
+                        self.assertEqual(result.label_quality, "resolved")
+                self.assertEqual(
+                    guest_flags,
+                    [
+                        [] if cap_mib is None else [f"-Xmx{cap_mib}m"]
+                        for cap_mib in guests_mib
+                    ],
+                )
+                bytes_by_role = {"javac": [], "parser": [], "java": []}
+                for role, log in logs:
+                    heap_match = re.search(
+                        rb"Maximum heap (\d+)", log.read_bytes()
+                    )
+                    self.assertIsNotNone(heap_match, role)
+                    assert heap_match
+                    bytes_by_role[role].append(int(heap_match[1]))
+                self.assertEqual(
+                    bytes_by_role["parser"], [worker_mib * 1024**2]
+                )
+                self.assertEqual(
+                    bytes_by_role["javac"],
+                    [cap_mib * 1024**2 for cap_mib in compilers_mib],
+                )
+                for maximum_bytes, cap_mib in zip(
+                    bytes_by_role["java"], guests_mib, strict=True
+                ):
+                    if cap_mib is None:
+                        self.assertGreater(maximum_bytes, 0)
+                    else:
+                        self.assertEqual(maximum_bytes, cap_mib * 1024**2)
 
     def test_single_slot(self) -> None:
         """Discovery and a batch both progress after a suspended guest."""
