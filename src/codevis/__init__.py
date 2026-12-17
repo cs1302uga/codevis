@@ -8,6 +8,7 @@ from codevis._cache import (
     inspect_cache,
     remove_cache_entry,
 )
+from codevis._java_export import JavaTraceReceipt, export_java, save_java_trace
 from codevis._jobs import (
     Breakpoint,
     BreakpointResult,
@@ -37,6 +38,7 @@ __all__ = [
     "CacheEntry",
     "CacheIdentity",
     "CacheMode",
+    "JavaTraceReceipt",
     "Job",
     "RenderResult",
     "Renderer",
@@ -48,10 +50,12 @@ __all__ = [
     "breakpoints_file",
     "cancellation_requested",
     "clear_cache",
+    "export_java",
     "inspect_cache",
     "remove_cache_entry",
     "render",
     "renderers",
+    "save_java_trace",
     "trace",
     "trace_file",
     "tracers",
