@@ -42,7 +42,9 @@ engine for breakpoint discovery and tracing. Start with the
   the installed suite on both pinned Temurin builds. Keep the concurrent
   label test on the default analysis timeout. Check both
   [result envelopes](docs/standalone-java.md#version-1-result-envelopes)
-  against independent inputs without rerunning the guest. Keep the wheel
+  against independent inputs without rerunning the guest. Preserve
+  [retained positions and stream prefixes](docs/standalone-java.md#single-stack-steps)
+  in each writer. Keep the wheel
   import check independent of Java. Keep JavaParser in an isolated analysis
   process. Keep [declaration workers](docs/standalone-java.md#declaration-workers)
   private to their session and count idle workers toward its JVM limit.

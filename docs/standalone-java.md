@@ -213,15 +213,16 @@ for native trace conversion.
 
 ## Version 1 result envelopes
 
-The internal JSON writer handles absent recordings and recordings with
-zero steps. Populated steps, ordinary JSON and the public serialization
-API are still under development. Writing uses the original result and
-never starts a guest.
+The internal JSON writer handles absent recordings, recordings with zero
+steps and single-stack histories within the limits below. Writing uses
+the original result and never starts a guest. Ordinary JSON and the
+public serialization API are still under development.
 
 | Job observation | Modern v1 | Python Tutor v1 |
 | --- | --- | --- |
 | No recording, including a compile failure | `trace: null` | `trace: null` |
 | A recording with no committed steps | `trace.steps: []` | `trace.trace: []` |
+| Single-stack steps | `trace.steps` in order | `trace.trace` in order |
 
 A missed breakpoint can leave a complete recording with zero steps.
 A limit can interrupt the first snapshot and leave an incomplete one.
@@ -239,6 +240,30 @@ Keep the typed result for the separate guest outcome and exception type.
 When an uncaught exception causes the job to fail, the tracer includes
 the observed exception type in the diagnostics. This leaves the guest's
 stderr and measured byte counts unchanged.
+
+### Single-stack steps
+
+Both writers keep one entry per retained snapshot, even for identical
+neighbors. Each step carries only the stdout and stderr visible at that
+stop. For example, if a loop prints `012` and stops just before each
+print, the three stdout prefixes are `""`, `"0"` and `"01"`. The envelope
+keeps `"012"`. A snapshot limit can leave a shorter history.
+
+Both formats use `step_line` for single-stack events. Modern v1 also
+records the [snapshot cause](java-results.md#snapshot-causes). A normal
+return names the returning frame's `callId` and preserves the observed
+`isEntry` flag. Python Tutor uses that invocation number as `frame_id`
+and its decimal spelling as `unique_hash`. Locals appear in scope-start
+order, with slot number breaking ties. A loop counter follows locals
+from the enclosing scope. The writers preserve the recorded order.
+
+The writers support declared bindings, primitive values, typed nulls,
+receivers, strings, arrays and objects with recorded fields. References
+share one heap identity across steps. The writer can report an exact
+UTF-16 input prefix or a zero byte bound. It refuses a positive byte
+bound or unknown cursor because read-ahead can hide the logical position.
+It also refuses populated multithread histories, unsupported heap views
+such as boxes and logical collections, and references without a target.
 
 ## Standard input
 

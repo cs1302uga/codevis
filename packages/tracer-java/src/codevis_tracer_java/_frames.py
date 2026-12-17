@@ -612,6 +612,8 @@ class Frames:
                             is_final,
                         )
                     )
+            # javac can list an inner scope before its enclosing locals.
+            rows.sort(key=lambda scope: (scope[0], scope[5]))
             self._variables[key] = rows
         return self._variables[key]
 
