@@ -72,6 +72,21 @@ _SCOPES = r"""public class Scopes {
 """
 
 
+_REASONS_BY_BUDGET = {
+    "timeout_ms": ("source_analysis_timeout", "timeout"),
+    "max_snapshots": ("snapshot_limit",),
+    "max_output_bytes": ("output_limit",),
+    "max_heap_objects": ("heap_limit",),
+    "max_elements": ("element_limit",),
+    "max_trace_bytes": ("trace_limit",),
+    "max_source_bytes": ("source_limit",),
+    "max_source_files": ("source_file_limit",),
+    "max_snapshot_bytes": ("snapshot_byte_limit",),
+    "max_frames": ("frame_limit",),
+    "max_threads": ("thread_limit",),
+}
+
+
 class Admission(unittest.TestCase):
     """Checks validation and control flow without starting a JVM."""
 
@@ -171,30 +186,39 @@ class Admission(unittest.TestCase):
     def test_disable_one_budget(self) -> None:
         """Disabling one budget leaves every other finite limit intact."""
         defaults = java.SessionOptions().resolve(None)
-        keys = {
-            "timeout_ms",
-            "max_snapshots",
-            "max_output_bytes",
-            "max_heap_objects",
-            "max_elements",
-            "max_trace_bytes",
-            "max_source_bytes",
-            "max_source_files",
-            "max_snapshot_bytes",
-            "max_frames",
-            "max_threads",
-        }
-        for key in keys:
+        self.assertEqual(set(_REASONS_BY_BUDGET), set(_model.LIMITS))
+        for name in _REASONS_BY_BUDGET:
+            disabled = java.TraceOptions(**{name: None})
+            restored = java.TraceOptions(**{name: 3})
             other = (
                 "max_output_bytes"
-                if key == "max_snapshots"
+                if name == "max_snapshots"
                 else "max_snapshots"
             )
-            change = {key: None, other: 1}
-            self.assertEqual(
-                java.SessionOptions().resolve(java.TraceOptions(**change)),
-                defaults | change,
-            )
+            changes = {name: None, other: 1}
+            for overrides in ({}, {name: 2}, {name: None}):
+                with self.subTest(name=name, overrides=overrides):
+                    settings = java.SessionOptions(**overrides)
+                    self.assertEqual(
+                        settings.resolve(None), defaults | overrides
+                    )
+                    self.assertEqual(
+                        settings.resolve(java.TraceOptions(**changes)),
+                        defaults | changes,
+                    )
+                    self.assertEqual(
+                        settings.resolve(disabled), defaults | {name: None}
+                    )
+                    self.assertEqual(
+                        settings.resolve(restored), defaults | {name: 3}
+                    )
+            for option_type in (java.SessionOptions, java.TraceOptions):
+                for invalid in (0, -1, False, True, 1.5, "1"):
+                    error_type = (
+                        ValueError if type(invalid) is int else TypeError
+                    )
+                    with self.assertRaisesRegex(error_type, name):
+                        option_type(**{name: invalid})
 
     def test_oversized_string_header(self) -> None:
         """Stops on a valid oversized string header without reading its body."""
@@ -818,7 +842,7 @@ class Show {
         limited = java.Job.from_text(
             _SCOPES,
             options=java.TraceOptions(
-                breakpoints=(6,), analysis_timeout_ms=100
+                breakpoints=(6,), analysis_timeout_ms=100, timeout_ms=None
             ),
         )
         with java.Session(settings) as session:
@@ -838,6 +862,7 @@ class Show {
             self.assertEqual(len(session._idle_workers), 1)
             self.assertIsNot(session._idle_workers[0], worker)
         self.assertTrue(fallback.diagnostics)
+        self.assertIsNone(fallback.context.limits["timeout_ms"])
         for result in (original, fallback, replacement):
             self.assertEqual(result.status, "completed", result.diagnostics)
             self.assertEqual(result.guest_exit_code, 0)
@@ -2593,6 +2618,112 @@ public class Gap {
                     assert job.options is not None
                     self.assertEqual(
                         job.options.values, {"breakpoints": (3, 4)} | overrides
+                    )
+
+    def test_budget_thresholds(self) -> None:
+        """Crosses each disabled cap and still stops at a second finite cap."""
+        source = """// --- Run.java ---
+public class Run {
+    public static void main(String[] args) throws Exception {
+        Worker worker = new Worker();
+        worker.start();
+        worker.join();
+    }
+}
+// --- Worker.java ---
+class Worker extends Thread {
+    public void run() {
+        System.out.print("ok");
+    }
+}
+"""
+
+        def job(**limits: int | None) -> java.Job:
+            """Requests the same multithreaded recording with given limits.
+
+            Args:
+                **limits: Explicit budget overrides for this job.
+
+            Returns:
+                A bounded two-file job with a joined worker.
+            """
+            return java.Job.from_text(
+                source, options=java.TraceOptions(multithread=True, **limits)
+            )
+
+        inherited = job()
+        for name, reasons in _REASONS_BY_BUDGET.items():
+            other = (
+                "max_output_bytes"
+                if name == "max_snapshots"
+                else "max_snapshots"
+            )
+            disabled = job(**{name: None})
+            restored = job(**{name: 1})
+            with self.subTest(budget=name):
+                with java.Session(
+                    java.SessionOptions(max_jvms=2, **{name: 1})
+                ) as session:
+                    capped, uncapped, repeated = session.trace_all(
+                        (inherited, disabled, inherited)
+                    )
+                with java.Session(
+                    java.SessionOptions(max_jvms=2, **{name: None})
+                ) as session:
+                    reset, unlimited = session.trace_all((restored, inherited))
+                with java.Session(
+                    java.SessionOptions(**{name: 1, other: 1})
+                ) as session:
+                    independent = session.trace(disabled)
+                for result in (capped, repeated, reset):
+                    self.assertEqual(
+                        result.context.limits, _model.LIMITS | {name: 1}
+                    )
+                    self.assertEqual(
+                        result.status, "stopped", result.diagnostics
+                    )
+                    self.assertIn(result.reason, reasons)
+                    if name in ("max_source_files", "max_source_bytes"):
+                        self.assertEqual(result.phase, "source")
+                        self.assertIsNone(result.capture)
+                    else:
+                        self.assertEqual(result.phase, "trace")
+                self.assertEqual(
+                    independent.context.limits,
+                    _model.LIMITS | {name: None, other: 1},
+                )
+                self.assertEqual(independent.status, "stopped")
+                self.assertIn(independent.reason, _REASONS_BY_BUDGET[other])
+                partial = independent.capture
+                assert partial is not None, independent.diagnostics
+                self.assertEqual(partial.stop_reason, "limit")
+                if other == "max_snapshots":
+                    self.assertEqual(len(partial.steps), 1)
+                else:
+                    self.assertEqual("".join(partial.stdout[0]), "o")
+                    self.assertTrue(partial.stdout[1])
+                for result in (uncapped, unlimited):
+                    self.assertEqual(
+                        result.context.limits, _model.LIMITS | {name: None}
+                    )
+                    self.assertEqual(
+                        result.status, "completed", result.diagnostics
+                    )
+                    self.assertEqual(result.guest_exit_code, 0)
+                    capture = result.capture
+                    assert capture is not None
+                    self.assertEqual("".join(capture.stdout[0]), "ok")
+                    self.assertGreater(len(capture.steps), 1)
+                    self.assertTrue(
+                        any(
+                            step.thread_details
+                            and sum(
+                                state != "TERMINATED"
+                                for _, state in step.thread_details.values()
+                            )
+                            >= 2
+                            for step in capture.steps
+                        )
                     )
 
     def test_execution_defaults(self) -> None:
