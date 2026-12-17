@@ -328,6 +328,36 @@ class PreviewTest(unittest.TestCase):
         )
         self.assertEqual(self.launch.call_count, 2)
 
+    def test_package_paths(self) -> None:
+        """Uses package tokens for discovery and preserves the source bytes."""
+        folder = self.root / "a" / "b"
+        folder.mkdir(parents=True)
+        entry = folder / "Main.java"
+        for declaration, root, name in (
+            (
+                "/* package fake; */ package a /* note */ .\n b;",
+                self.root,
+                "a/b/Main.java",
+            ),
+            ("package a. // note\n b;", self.root, "a/b/Main.java"),
+            ("package a . other;", folder, "a/other/Main.java"),
+            (
+                'class Note { String text = """\n\\"""\npackage a.b;\n"""; }',
+                folder,
+                "Main.java",
+            ),
+        ):
+            with self.subTest(declaration=declaration):
+                source_bytes = (declaration + "\r\n" + _MAIN).encode()
+                entry.write_bytes(source_bytes)
+                self.assertEqual(self._cli(str(entry))[0], 0)
+                command = self.launch.call_args.args[0]
+                self.assertIn(f"--source-path={root}", command)
+                self.assertEqual(
+                    self.launch.call_args.kwargs["source_bytes"],
+                    f"// --- {name} ---\n".encode() + source_bytes,
+                )
+
     def test_exit_codes(self) -> None:
         """Reports guest exits independently of the preview process status."""
         self.response["counters"]["guestExitCode"] = 0

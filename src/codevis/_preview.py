@@ -35,12 +35,13 @@ LIMITS = {
     "max_frames": "frames",
     "max_threads": "threads",
 }
-_PACKAGE = re.compile(r"\bpackage\s+([\w.]+)\s*;")
+_PACKAGE = re.compile(r"(?<![\w$])package\s+([\w$]+(?:\s*\.\s*[\w$]+)*)\s*;")
 _BUNDLE_HEADER = re.compile(
     r"^//[ \t]*[=-]{3,}.*\.java[ \t]*[=-]{3,}", re.MULTILINE
 )
 _LITERAL = re.compile(
-    r'//[^\n\r]*|/\*.*?\*/|""".*?"""|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+    r'//[^\n\r]*|/\*.*?\*/|"""(?:\\.|[^\\])*?"""|"(?:\\.|[^"\\])*"|'
+    r"'(?:\\.|[^'\\])*'",
     re.DOTALL,
 )
 
@@ -89,6 +90,21 @@ class Budget:
         yield "cancelled"
 
 
+def _package_parts(source: str) -> tuple[str, ...]:
+    """Finds package components outside comments and literals.
+
+    Args:
+        source: Java source text from one named file.
+
+    Returns:
+        Directory names in declaration order, or an empty tuple if absent.
+    """
+    package = _PACKAGE.search(_LITERAL.sub(" ", source))
+    if package is None:
+        return ()
+    return tuple(part.strip() for part in package[1].split("."))
+
+
 def neighbor_roots(files: tuple[pathlib.Path, ...]) -> tuple[pathlib.Path, ...]:
     """Infers CLI roots from matching package suffixes or source parents.
 
@@ -104,12 +120,9 @@ def neighbor_roots(files: tuple[pathlib.Path, ...]) -> tuple[pathlib.Path, ...]:
     roots = {}
     for source_path in files:
         parent = source_path.resolve(strict=True).parent
-        code = _LITERAL.sub(" ", source_path.read_text(encoding="utf-8"))
-        package = _PACKAGE.search(code)
-        if package:
-            parts = package[1].split(".")
-            if parent.parts[-len(parts) :] == tuple(parts):
-                parent = parent.parents[len(parts) - 1]
+        parts = _package_parts(source_path.read_text(encoding="utf-8"))
+        if parts and parent.parts[-len(parts) :] == parts:
+            parent = parent.parents[len(parts) - 1]
         roots[parent] = None
     return tuple(roots)
 
@@ -135,10 +148,7 @@ def _source(
     files = {}
     for path in job.files:
         text = path.read_bytes().decode("utf-8")
-        code = _LITERAL.sub(" ", text)
-        package = _PACKAGE.search(code)
-        prefix = package[1].replace(".", "/") + "/" if package else ""
-        name = prefix + path.name
+        name = "/".join((*_package_parts(text), path.name))
         if (
             not re.fullmatch(r"[\w$]+(?:/[\w$]+)*\.java", name)
             or name in files
