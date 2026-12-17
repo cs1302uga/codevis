@@ -184,7 +184,8 @@ jobs:
           fi
           home="$RUNNER_TEMP/jdk"
           if [[ "$RUNNER_OS" == Windows ]]; then
-            unzip -q jdk.zip -d jdk
+            uv run --no-project --python "$(cat "$GITHUB_WORKSPACE/.python-version")" \
+              python -I -m zipfile -e jdk.zip jdk
             roots=(jdk/*)
             [[ ${#roots[@]} -eq 1 ]]
             home="$RUNNER_TEMP/${roots[0]}"
