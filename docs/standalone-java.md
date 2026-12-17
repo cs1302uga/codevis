@@ -265,6 +265,21 @@ stores `17` in the heap record's `value` with `kind: "box"`. Python Tutor
 stores it in an instance field named `value` with primitive type `int`.
 Two distinct wrappers keep separate IDs even when their values are equal.
 
+Set `should_include_primitive_bits=True` on the internal envelope writer
+to add bit patterns to either format. For example, a `byte` holding
+`-2` keeps its displayed value and gains a `binary` descriptor with
+`type` set to `byte`, `encoding` set to `twos-complement` and `bits` set
+to `11111110`. Booleans use one logical bit. A `char` uses one UTF-16
+code unit. Floating-point descriptors preserve the captured IEEE 754
+bits, including the sign of zero and any recorded NaN payload.
+
+Modern v1 puts `binary` on primitive bindings, fields and boxed heap
+records. Python Tutor puts it in `locals_attrs`, `globals_attrs` or
+`heap_attrs` and aligns `fieldBinary` with instance fields. Both formats
+align `elementBinary` with array and set elements. References and nulls
+have a `null` entry in these lists. An empty list stays empty. By default
+the writers omit all three metadata properties.
+
 By default, Python Tutor displays a string instance as `String`. Its
 `heap_attrs` entry keeps the recorded type, either `java.lang.String`
 or `String`. Modern v1 uses that recorded type on the heap entry itself.

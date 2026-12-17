@@ -4,7 +4,7 @@ import math
 import struct
 from collections.abc import Iterable, Mapping
 from itertools import chain
-from typing import Any
+from typing import Any, NamedTuple
 
 from codevis_tracer_java import _model
 
@@ -43,6 +43,20 @@ _THREAD_STATES = (
     "TERMINATED",
     "UNKNOWN",
 )
+
+
+class Display(NamedTuple):
+    """Selects how the v1 writer displays an existing recording.
+
+    Attributes:
+        format_name: Either modern or pytutor.
+        should_inline_strings: Show string text in Python Tutor slots.
+        should_include_primitive_bits: Include primitive bit descriptors.
+    """
+
+    format_name: str
+    should_inline_strings: bool
+    should_include_primitive_bits: bool
 
 
 def _numbers(identities: Iterable[str]) -> dict[str, int]:
@@ -256,6 +270,41 @@ def _floating(
     return ["SPECIAL_FLOAT" if label == "double" else "NUMBER-LITERAL", text]
 
 
+def _binary(slot: tuple) -> Row | None:
+    """Describes a validated primitive slot before any display rounding.
+
+    Args:
+        slot: Recorded slot, including the raw IEEE bits for floats.
+
+    Returns:
+        A fixed-width bit descriptor or None for a reference or null.
+
+    Raises:
+        ValueError: A signed integer cannot fit its declared width.
+    """
+    if slot[0] != "primitive":
+        return None
+    _, label, payload = slot
+    if label == "boolean":
+        encoding = "logical"
+        digits = "1" if payload else "0"
+    elif label == "char":
+        encoding = "utf16-code-unit"
+        digits = f"{ord(payload):016b}"
+    elif label in ("float", "double"):
+        width = 32 if label == "float" else 64
+        encoding = f"ieee754-binary{width}"
+        digits = f"{int(payload, 16):0{width}b}"
+    else:
+        width = _INTEGER_BITS[label]
+        bound = 1 << (width - 1)
+        if not -bound <= payload < bound:
+            raise ValueError("integer out of range")
+        encoding = "twos-complement"
+        digits = f"{payload % (1 << width):0{width}b}"
+    return {"type": label, "encoding": encoding, "bits": digits}
+
+
 def _tutor_scope(bindings: list[Row]) -> tuple[Row, Row]:
     """Separates Python Tutor binding values and declaration metadata.
 
@@ -267,7 +316,11 @@ def _tutor_scope(bindings: list[Row]) -> tuple[Row, Row]:
     """
     slots = {record["name"]: record["value"] for record in bindings}
     attributes = {
-        record["name"]: {"type": record["type"], "final": record["final"]}
+        record["name"]: {
+            key: record[key]
+            for key in ("type", "final", "binary")
+            if key in record
+        }
         for record in bindings
     }
     return slots, attributes
@@ -280,25 +333,27 @@ class _Snapshot:
         self,
         objects: Mapping[str, tuple],
         number_by_object: dict[str, int],
-        is_modern: bool,
+        display: Display,
         is_multithread: bool,
-        *,
-        should_inline_strings: bool,
     ) -> None:
         """Keeps only the object table visible at this step.
 
         Args:
             objects: Snapshot object records by original ID.
             number_by_object: Recording-wide heap numbers.
-            is_modern: Whether to use modern reference records.
+            display: Output format and optional primitive and string displays.
             is_multithread: Whether the recording includes thread context.
-            should_inline_strings: Whether Python Tutor slots show string text.
         """
         self._objects = objects
         self._number_by_object = number_by_object
-        self._is_modern = is_modern
+        self._is_modern = display.format_name == "modern"
         self._is_multithread = is_multithread
-        self._should_inline_strings = should_inline_strings and not is_modern
+        self._should_inline_strings = (
+            display.should_inline_strings and not self._is_modern
+        )
+        self._should_include_primitive_bits = (
+            display.should_include_primitive_bits
+        )
 
     def _slot(self, slot: tuple) -> Any:
         """Encodes a slot, optionally replacing a string reference with text.
@@ -355,14 +410,18 @@ class _Snapshot:
                     encoded = self._slot(slot)
                     if slot[0] in ("primitive", "null") and label != slot[1]:
                         raise ValueError("binding type")
-                    records.append(
-                        {
-                            "name": name,
-                            "type": label,
-                            "final": binding[2],
-                            "value": encoded,
-                        }
-                    )
+                    record: Row = {
+                        "name": name,
+                        "type": label,
+                        "final": binding[2],
+                        "value": encoded,
+                    }
+                    if (
+                        self._should_include_primitive_bits
+                        and slot[0] == "primitive"
+                    ):
+                        record["binary"] = _binary(slot)
+                    records.append(record)
                 case _:
                     raise ValueError("missing declaration for " + name)
         return records
@@ -433,6 +492,7 @@ class _Snapshot:
             else:
                 raise ValueError("unsupported heap record")
             fields = elements = payload = None
+            metadata: Row = {}
             match kind:
                 case "lambda":
                     if not isinstance(label, str) or not label.strip():
@@ -481,20 +541,25 @@ class _Snapshot:
                     )
                     if primitive is None:
                         raise ValueError("unknown wrapper type")
-                    payload = self._slot(("primitive", primitive, contents))
+                    slot = ("primitive", primitive, contents)
+                    payload = self._slot(slot)
                     if primitive in _INTEGER_BITS:
                         bound = 1 << (_INTEGER_BITS[primitive] - 1)
                         if not -bound <= payload < bound:
                             raise ValueError("boxed integer out of range")
+                    if self._should_include_primitive_bits:
+                        metadata["binary"] = _binary(slot)
                     if not self._is_modern:
                         heap[key] = ["INSTANCE", label, ["value", payload]]
-                        attributes[key] = {"type": [primitive]}
+                        attributes[key] = {"type": [primitive], **metadata}
                         continue
                 case "fields":
                     fields = self._bindings(contents)
                     kind = "object"
                 case _:
                     raise ValueError("unsupported heap record")
+            if self._should_include_primitive_bits and elements is not None:
+                metadata["elementBinary"] = [_binary(slot) for slot in contents]
             if self._is_modern:
                 heap[key] = {
                     "id": number,
@@ -504,9 +569,10 @@ class _Snapshot:
                     "elements": elements,
                     "value": payload,
                     "sam": method,
+                    **metadata,
                 }
             else:
-                attributes[key] = {"type": label}
+                attributes[key] = {"type": label, **metadata}
                 if elements is not None:
                     heap[key] = ["SET" if kind == "set" else "LIST", *elements]
                 elif fields is not None:
@@ -518,6 +584,10 @@ class _Snapshot:
                     attributes[key] = {
                         "type": [field["type"] for field in fields]
                     }
+                    if self._should_include_primitive_bits:
+                        attributes[key]["fieldBinary"] = [
+                            field.get("binary") for field in fields
+                        ]
                 elif not self._should_inline_strings:
                     heap[key] = [
                         "INSTANCE",
@@ -742,17 +812,14 @@ class _Snapshot:
 def sequence(
     capture: _model.Capture,
     stdin: str,
-    *,
-    is_modern: bool,
-    should_inline_strings: bool,
+    display: Display,
 ) -> list[Row]:
     """Writes each retained position once, including identical neighbors.
 
     Args:
         capture: Original recording with complete stream chunks.
         stdin: Submitted standard input text.
-        is_modern: Whether to write the modern format.
-        should_inline_strings: Whether Python Tutor slots show string text.
+        display: Output format and optional primitive and string displays.
 
     Returns:
         Steps in retained order.
@@ -788,9 +855,8 @@ def sequence(
         snapshot = _Snapshot(
             step.objects,
             number_by_object,
-            is_modern,
+            display,
             capture.multithread,
-            should_inline_strings=should_inline_strings,
         )
         row = snapshot.state(step, number_by_call, position)
         active_ids = set()

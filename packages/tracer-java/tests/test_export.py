@@ -300,6 +300,94 @@ class Envelope(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "reference"):
                 _export.envelope(result, format_name=format_name)
 
+    def test_primitive_bits(self) -> None:
+        """Reads primitive bits from captured slots without converting text."""
+        cases = (
+            ("boolean", False, "logical", "0"),
+            ("byte", -2, "twos-complement", "11111110"),
+            ("short", 3, "twos-complement", "0" * 14 + "11"),
+            ("int", -4, "twos-complement", "1" * 30 + "00"),
+            ("long", 2**63 - 1, "twos-complement", "0" + "1" * 63),
+            ("char", "\ud800", "utf16-code-unit", "11011" + "0" * 11),
+            ("float", "80000000", "ieee754-binary32", "1" + "0" * 31),
+            (
+                "double",
+                "7ff8000000000001",
+                "ieee754-binary64",
+                "0" + "1" * 12 + "0" * 50 + "1",
+            ),
+        )
+        locals_by_name = {
+            label: ("declared", label, False, ("primitive", label, payload))
+            for label, payload, _, _ in cases
+        }
+        expected_by_name = {
+            label: {"type": label, "encoding": encoding, "bits": digits}
+            for label, _, encoding, digits in cases
+        }
+        result = _recording()
+        call = ("0", "main", locals_by_name, "Run.java", 3)
+        step = types.SimpleNamespace(
+            threads=(("1", (call,)),),
+            statics={},
+            objects={},
+            visible_chunks=(1, 0),
+            input=("exact", 2, "utf16"),
+            cause=("line_step",),
+        )
+        result.capture.steps = (step,)
+        result.context.counters.update(
+            snapshotsCaptured=1, snapshotsRetained=1, retainedBytes=500
+        )
+        original = copy.deepcopy(result)
+        with mock.patch("subprocess.Popen", side_effect=AssertionError):
+            for format_name in ("modern", "pytutor"):
+                default = _export.envelope(result, format_name=format_name)
+                self.assertNotIn(b'"binary"', default)
+                encoded = _export.envelope(
+                    result,
+                    format_name=format_name,
+                    should_include_primitive_bits=True,
+                )
+                document = json.loads(encoded)
+                if format_name == "modern":
+                    (row,) = document["trace"]["steps"]
+                    bindings = row["callStack"][0]["locals"]
+                    by_name = {binding["name"]: binding for binding in bindings}
+                else:
+                    (row,) = document["trace"]["trace"]
+                    by_name = row["stack_to_render"][0]["locals_attrs"]
+                self.assertEqual(
+                    {
+                        name: record.pop("binary")
+                        for name, record in by_name.items()
+                    },
+                    expected_by_name,
+                )
+                self.assertEqual(document, json.loads(default))
+            self.assertEqual(result, original)
+            invalid_flag: Any = 1
+            with self.assertRaisesRegex(
+                ValueError, "should_include_primitive_bits"
+            ):
+                _export.envelope(
+                    result,
+                    format_name="modern",
+                    should_include_primitive_bits=invalid_flag,
+                )
+            locals_by_name["byte"] = (
+                "declared",
+                "byte",
+                False,
+                ("primitive", "byte", 128),
+            )
+            with self.assertRaisesRegex(ValueError, "integer out of range"):
+                _export.envelope(
+                    result,
+                    format_name="modern",
+                    should_include_primitive_bits=True,
+                )
+
     def test_inline_strings(self) -> None:
         """Resolves inline text only from the current snapshot."""
         result = _recording()
@@ -965,6 +1053,100 @@ class Envelope(unittest.TestCase):
 
 class Live(unittest.TestCase):
     """Checks the recorded facts of independent standalone jobs."""
+
+    def test_primitive_bits(self) -> None:
+        """Aligns optional descriptors with fields and elements at each hit."""
+        source = """public class Bits {
+    static int total = -1;
+    String title = "hi";
+    short count = -2;
+    Object empty = null;
+    public static void main(String[] args) {
+        Integer boxed = total;
+        Bits holder = new Bits();
+        int[] numbers = {total};
+        Object[] many = {boxed, null};
+        numbers[0] = 0;
+        System.out.print(total);
+    }
+}
+"""
+        jobs = tuple(
+            java.Job.from_text(
+                source,
+                options=java.TraceOptions(
+                    breakpoints=(11, 12), max_snapshots=snapshot_limit
+                ),
+            )
+            for snapshot_limit in (None, 1)
+        )
+        with java.Session(java.SessionOptions(max_jvms=2)) as session:
+            results = session.trace_all(jobs)
+        negative = {
+            "type": "int",
+            "encoding": "twos-complement",
+            "bits": "1" * 32,
+        }
+        zero = {**negative, "bits": "0" * 32}
+        count = {
+            "type": "short",
+            "encoding": "twos-complement",
+            "bits": "1" * 15 + "0",
+        }
+        for result, reason in zip(
+            results, (None, "snapshot_limit"), strict=True
+        ):
+            self.assertEqual(result.reason, reason, result.diagnostics)
+            for format_name in ("modern", "pytutor"):
+                encoded = _export.envelope(
+                    result,
+                    format_name=format_name,
+                    should_inline_strings=True,
+                    should_include_primitive_bits=True,
+                )
+                payload = json.loads(encoded)["trace"]
+                is_modern = format_name == "modern"
+                rows = payload["steps" if is_modern else "trace"]
+                self.assertEqual(
+                    [row["line"] for row in rows], [11] if reason else [11, 12]
+                )
+                for row in rows:
+                    if is_modern:
+                        bindings = row["callStack"][0]["locals"]
+                        self.assertFalse(
+                            any("binary" in binding for binding in bindings)
+                        )
+                        heap_by_name = {
+                            binding["name"]: row["heap"][
+                                str(binding["value"]["ref"])
+                            ]
+                            for binding in bindings
+                        }
+                        (total,) = row["statics"]
+                        fields = heap_by_name["holder"]["fields"]
+                        descriptors = [field.get("binary") for field in fields]
+                    else:
+                        frame = row["stack_to_render"][0]
+                        self.assertNotIn(
+                            "binary", frame["locals_attrs"]["boxed"]
+                        )
+                        heap_by_name = {
+                            name: row["heap_attrs"][str(slot[1])]
+                            for name, slot in frame["encoded_locals"].items()
+                        }
+                        total = row["globals_attrs"]["Bits.total"]
+                        descriptors = heap_by_name["holder"]["fieldBinary"]
+                    self.assertEqual(total["binary"], negative)
+                    self.assertEqual(heap_by_name["boxed"]["binary"], negative)
+                    self.assertEqual(descriptors, [None, count, None])
+                    self.assertEqual(
+                        heap_by_name["numbers"]["elementBinary"],
+                        [negative if row["line"] == 11 else zero],
+                    )
+                    self.assertEqual(
+                        heap_by_name["many"]["elementBinary"], [None, None]
+                    )
+                    self.assertEqual(heap_by_name["args"]["elementBinary"], [])
 
     def test_inline_strings(self) -> None:
         """Inlines strings through aliases and containers only on request."""
