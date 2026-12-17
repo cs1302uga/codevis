@@ -3223,39 +3223,154 @@ public class Mixed {
                 self.assertEqual(pending.result(timeout=15), expected_result)
 
     def test_cancel(self) -> None:
-        """Closes a session with a running guest and one queued job."""
-        src = """public class Block {
+        """Preserves earlier results and cancels only this session's work."""
+        source = """public class Batch {
     public static void main(String[] args) throws Exception {
-        java.nio.file.Files.writeString(java.nio.file.Path.of(args[0]), "x");
-        Thread.sleep(15000);
+        System.out.println(args[0]);
+        if (args[0].equals("throw")) throw new IllegalStateException();
+        if (args[0].equals("active")) Thread.sleep(60000);
     }
 }
 """
+        labels = ("ok", "limit", "throw", "active", "queued")
+        selected = java.TraceOptions(breakpoints=(3,))
+        limited = java.TraceOptions(breakpoints=(3, 4), max_snapshots=1)
+        jobs = [
+            java.Job.from_text(
+                source,
+                args=(label,),
+                options=limited if label == "limit" else selected,
+            )
+            for label in labels
+        ]
+        control = java.Job.from_text(
+            source, args=("control",), options=selected
+        )
+        active_ready = concurrent.futures.Future[_run.Guest]()
+        control_ready = concurrent.futures.Future[_run.Guest]()
+        resume_control = threading.Event()
+        original_poll = _run.Guest.poll
+
+        def observe(guest: _run.Guest) -> None:
+            """Pauses the control at VM start and the active job after output.
+
+            Args:
+                guest: Running guest in either session.
+
+            Raises:
+                _model.StopError: The session closed or a limit was reached.
+            """
+            original_poll(guest)
+            if (
+                guest.submission.job.args == ("control",)
+                and guest.recording.has_started
+                and not control_ready.done()
+            ):
+                control_ready.set_result(guest)
+                self.assertTrue(resume_control.wait(60))
+            if not active_ready.done() and "active" in "".join(
+                guest.stdout.chunks
+            ):
+                active_ready.set_result(guest)
+                self.assertTrue(guest.closed.wait(30))
+                original_poll(guest)
+
+        settings = java.SessionOptions(max_jvms=1, timeout_ms=None)
         with (
-            tempfile.TemporaryDirectory() as temp_dir,
-            concurrent.futures.ThreadPoolExecutor(1) as pool,
-            java.Session(
-                java.SessionOptions(max_jvms=1, timeout_ms=None)
-            ) as session,
+            concurrent.futures.ThreadPoolExecutor(2) as pool,
+            java.Session(settings) as other_session,
+            java.Session(settings) as session,
+            mock.patch.object(_run.Guest, "poll", observe),
         ):
-            first, second = (
-                pathlib.Path(temp_dir) / n for n in ("first", "second")
+            independent = pool.submit(other_session.trace, control)
+            try:
+                other_guest = control_ready.result(timeout=15)
+                with mock.patch.object(
+                    subprocess, "Popen", wraps=subprocess.Popen
+                ) as launch:
+                    batch = pool.submit(session.trace_all, jobs)
+                    active_guest = active_ready.result(timeout=30)
+                    workspace = pathlib.Path(launch.call_args.kwargs["cwd"])
+                    self.assertTrue(workspace.is_dir())
+                    self.assertIsNone(active_guest.process.poll())
+                    self.assertIsNone(other_guest.process.poll())
+                    session.close()
+                    self.assertIsNotNone(active_guest.process.returncode)
+                    self.assertFalse(workspace.exists())
+                    self.assertIsNone(other_guest.process.poll())
+                    results = batch.result(timeout=15)
+            finally:
+                resume_control.set()
+            control_result = independent.result(timeout=15)
+            self.assertEqual(
+                control_result.status, "completed", control_result.diagnostics
             )
-            jobs = tuple(
-                java.Job.from_text(src, args=(str(p),)) for p in (first, second)
+            self.assertEqual(control_result.guest_exit_code, 0)
+            assert control_result.capture
+            self.assertEqual(
+                "".join(control_result.capture.stdout[0]).splitlines(),
+                ["control"],
             )
-            batch = pool.submit(session.trace_all, jobs)
-            end = time.monotonic() + 10
-            while not first.exists() and time.monotonic() < end:
-                time.sleep(0.02)
-            self.assertTrue(first.exists())
-            session.close()
-            running, queued = batch.result()
-            self.assertEqual(running.status, "cancelled")
-            self.assertIsNone(running.guest_exit_code)
-            self.assertEqual(queued.status, "cancelled")
-            self.assertIsNone(queued.guest_outcome)
-            self.assertFalse(second.exists())
+
+        commands = [call.args[0] for call in launch.call_args_list]
+        self.assertEqual(
+            [pathlib.Path(command[0]).stem for command in commands],
+            ["javac", "java"] * 4,
+        )
+        self.assertEqual(
+            tuple(command[-1] for command in commands[1::2]), labels[:-1]
+        )
+        self.assertEqual(
+            [result.context.args for result in results],
+            [(label,) for label in labels],
+        )
+        self.assertEqual(
+            [result.status for result in results],
+            ["completed", "stopped", "failed", "cancelled", "cancelled"],
+        )
+        self.assertEqual(
+            [result.reason for result in results],
+            [
+                None,
+                "snapshot_limit",
+                "guest_exception",
+                "cancelled",
+                "cancelled",
+            ],
+        )
+        self.assertEqual(
+            [result.guest_exit_code for result in results],
+            [0, None, 1, None, None],
+        )
+        self.assertEqual(
+            [result.guest_outcome for result in results],
+            [
+                ("success", None),
+                ("unknown", None),
+                ("uncaught_exception", "java.lang.IllegalStateException"),
+                ("unknown", None),
+                None,
+            ],
+        )
+        self.assertIsNone(results[-1].capture)
+        for result, stop_reason in zip(
+            results[:-1], (None, "limit", None, "cancelled"), strict=True
+        ):
+            capture = result.capture
+            assert capture
+            self.assertEqual(capture.stop_reason, stop_reason)
+            self.assertEqual(
+                capture.completeness,
+                "complete" if result.status == "completed" else "incomplete",
+            )
+            self.assertEqual(
+                "".join(capture.stdout[0]).splitlines(),
+                list(result.context.args),
+            )
+            self.assertEqual(
+                [step.threads[0][1][-1][4] for step in capture.steps],
+                [3, 4] if result.reason == "guest_exception" else [3],
+            )
 
     def test_notices(self) -> None:
         """Charges guest output identical to a verified startup notice."""
