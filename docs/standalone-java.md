@@ -708,6 +708,11 @@ the checkout, using only the tracer's declared dependencies. Separately
 run the workspace wheel checks with Java hidden from the import probes.
 
 The Linux PR jobs run this suite on both [pinned JDKs](../CONTRIBUTING.md#java-tracer-development).
+The macOS and Windows jobs run the host termination and recovery tests
+plus `test_worker_retirement` on both JDKs. The retirement test checks
+that the worker survives discovery, exits after its last allowed analysis
+and leaves its final labels intact. Session close reaps its replacement.
+
 `test_label_allowance` synchronizes four sessions after compilation.
 Each session has two JVM slots so it can keep its worker during guest
 execution. All four requests must overlap within the analysis allowance.
