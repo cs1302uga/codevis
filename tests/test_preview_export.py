@@ -17,7 +17,7 @@ import codevis_tracer_java as tracer
 from codevis_core import java, native
 
 import codevis
-from codevis import _cache, _standalone, cli
+from codevis import _cache, _jobs, _standalone, cli
 
 _FORMATS = ("modern", "pytutor")
 
@@ -154,6 +154,61 @@ class FreshExport(unittest.TestCase):
                 notices.getvalue(),
                 submit.call_args.args[0],
             )
+
+    def test_standalone_limits(self) -> None:
+        """Each CLI zero disables only its own limit for both commands."""
+        result = _job()
+        names = tuple(result.context.limits)
+        self.assertEqual(len(names), 11)
+        defaults = codevis.TraceOptions()
+        expected = {name: getattr(defaults, name) for name in names}
+        for command in ("trace", "visualize"):
+            for name in names:
+                flag = "--" + name.replace("_", "-")
+                with self.subTest(command=command, flag=flag):
+                    status, _, _, request = self._run(
+                        result, flag, "0", command=command
+                    )
+                    self.assertEqual(status, 0)
+                    assert request.options is not None
+                    actual = request.options.values
+                    self.assertEqual(
+                        {key: actual[key] for key in names},
+                        {**expected, name: None},
+                    )
+
+    def test_invalid_limits(self) -> None:
+        """Rejects malformed budgets and zero heaps before dispatch."""
+        with (
+            mock.patch.object(tracer, "Session") as session,
+            mock.patch.object(_cache, "prepare") as prepare,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            for command in ("trace", "visualize"):
+                for flag in (
+                    "--timeout-ms=-1",
+                    "--max-elements=bad",
+                    "--heap-mib=0",
+                ):
+                    with (
+                        self.subTest(command=command, flag=flag),
+                        mock.patch.object(
+                            sys,
+                            "argv",
+                            [
+                                "codevis",
+                                command,
+                                "Demo.java",
+                                "--no-source-discovery",
+                                flag,
+                            ],
+                        ),
+                        self.assertRaises(SystemExit) as raised,
+                    ):
+                        cli.main(tracer=_standalone.trace)
+                    self.assertEqual(raised.exception.code, 2)
+            prepare.assert_not_called()
+            session.assert_not_called()
 
     def test_formats(self) -> None:
         """The same Java inputs and budgets feed trace and drawing formats."""
@@ -392,6 +447,7 @@ class StandaloneReuse(unittest.TestCase):
             mock.patch.object(_standalone, "__file__", str(self.adapter))
         )
         session = self.enterContext(mock.patch.object(tracer, "Session"))
+        self.standalone = session
         self.submit = session.return_value.__enter__.return_value.trace
         self.submit.return_value = _job()
         self.source = self.root / "Demo.java"
@@ -433,6 +489,127 @@ class StandaloneReuse(unittest.TestCase):
         self.assertFalse(self._trace(self.job).cached)
         self.assertTrue(self._trace(self.job).cached)
         self.assertEqual(self.submit.call_count, 5)
+
+    def test_session_budgets(self) -> None:
+        """Resolves independent inherited, disabled and restored job limits."""
+        jobs = (
+            self.job,
+            dataclasses.replace(
+                self.job, options=codevis.TraceOptions(timeout_ms=None)
+            ),
+            dataclasses.replace(
+                self.job, options=codevis.TraceOptions(timeout_ms=30_000)
+            ),
+            dataclasses.replace(
+                self.job, options=codevis.TraceOptions(max_snapshots=10)
+            ),
+        )
+        for timeout_ms, batch in ((7000, jobs), (None, jobs[::-1])):
+            with (
+                codevis.Session(
+                    tracer=_standalone.trace,
+                    timeout_ms=timeout_ms,
+                    max_snapshots=4,
+                ) as session,
+                mock.patch.object(
+                    _standalone, "_execute", wraps=_standalone._execute
+                ) as execute,
+            ):
+                results = session.trace_all(batch)
+            self.assertTrue(all(result.trace for result in results))
+            observed = []
+            for call in execute.call_args_list:
+                settings = call.args[0].options.values
+                observed.append(
+                    (settings["timeout_ms"], settings["max_snapshots"])
+                )
+            self.assertCountEqual(
+                observed,
+                [
+                    (timeout_ms, 4),
+                    (None, 4),
+                    (30_000, 4),
+                    (timeout_ms, 10),
+                ],
+            )
+        self.assertEqual(self.job.options.timeout_ms, 30_000)
+        self.assertEqual(self.job.options.max_snapshots, 1000)
+
+    def test_untimed_cancellation(self) -> None:
+        """Each standalone submission observes only its owning session."""
+        with (
+            codevis.Session(tracer=_standalone.trace, timeout_ms=None) as first,
+            codevis.Session(tracer=_standalone.trace, timeout_ms=None) as other,
+        ):
+            first.trace(self.job)
+            first_stop = self.standalone.call_args.kwargs["_cancel"]
+            other.trace(self.job)
+            other_stop = self.standalone.call_args.kwargs["_cancel"]
+            self.assertFalse(first_stop.is_set())
+            first.close()
+            self.assertTrue(first_stop.is_set())
+            self.assertFalse(other_stop.is_set())
+        self.assertTrue(other_stop.is_set())
+
+    def test_budget_keys(self) -> None:
+        """Cache keys use effective limits even for unbounded reads."""
+        for name in _job().context.limits:
+            with self.subTest(name=name):
+                job = dataclasses.replace(self.job, args=(name,))
+                disabled = dataclasses.replace(
+                    job,
+                    options=codevis.TraceOptions(
+                        **cast(_jobs._Budgets, {name: None})
+                    ),
+                )
+                finite = dataclasses.replace(
+                    job,
+                    options=codevis.TraceOptions(
+                        **cast(_jobs._Budgets, {name: 777})
+                    ),
+                )
+                with codevis.Session(
+                    tracer=_standalone.trace,
+                    cache="reuse",
+                    cache_dir=self.root,
+                    **cast(_jobs._Budgets, {name: None}),
+                ) as session:
+                    self.assertFalse(session.trace(job).cached)
+                    self.assertFalse(session.trace(finite).cached)
+                self.assertTrue(self._trace(disabled).cached)
+                self.assertFalse(self._trace(job).cached)
+                with codevis.Session(
+                    tracer=_standalone.trace,
+                    cache="reuse",
+                    cache_dir=self.root,
+                    **cast(_jobs._Budgets, {name: 777}),
+                ) as session:
+                    self.assertTrue(session.trace(job).cached)
+        self.assertEqual(self.submit.call_count, 33)
+
+    def test_preview_preflight(self) -> None:
+        """An unsupported last job prevents preview lookup and execution."""
+        with (
+            codevis.Session(cache="reuse", cache_dir=self.root) as session,
+            mock.patch.object(_cache, "prepare") as prepare,
+        ):
+            for name in _job().context.limits:
+                job = dataclasses.replace(
+                    self.job,
+                    options=codevis.TraceOptions(
+                        **cast(_jobs._Budgets, {name: None})
+                    ),
+                )
+                with self.assertRaisesRegex(ValueError, name):
+                    session.trace_all((self.job, job))
+                with self.assertRaisesRegex(ValueError, name):
+                    session.breakpoints(job)
+                for invalid in (0, -1, True, 1.5, "1", 2**31):
+                    for factory in (codevis.TraceOptions, codevis.Session):
+                        with self.assertRaisesRegex(ValueError, name):
+                            factory(**cast(_jobs._Budgets, {name: invalid}))
+            prepare.assert_not_called()
+            self.submit.assert_not_called()
 
     def test_changed_build(self) -> None:
         """Replacing a build during execution prevents publication."""

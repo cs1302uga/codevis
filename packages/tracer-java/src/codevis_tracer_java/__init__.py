@@ -150,11 +150,18 @@ def _failure(stop: _model.StopError, context: Context) -> Result:
 class Session:
     """Shares JDK selection and JVM slots across independent requests."""
 
-    def __init__(self, options: SessionOptions | None = None) -> None:
+    def __init__(
+        self,
+        options: SessionOptions | None = None,
+        *,
+        _cancel: threading.Event | None = None,
+    ) -> None:
         """Validates the JDK and session defaults without starting a guest.
 
         Args:
             options: Fixed resource settings and inherited job limits.
+            _cancel: Optional integration stop signal. This session observes
+                it during execution and never sets it.
 
         Raises:
             TypeError: Invalid options type.
@@ -169,6 +176,11 @@ class Session:
         self._max = defaults["max_jvms"]
         self._slots = threading.BoundedSemaphore(self._max)
         self._closed = threading.Event()
+        self._stop = (
+            self._closed
+            if _cancel is None
+            else _run.Cancellation(self._closed, _cancel)
+        )
         self._condition = threading.Condition()
         self._active = 0
         self._idle_workers: list[_run.DeclarationWorker] = []
@@ -222,7 +234,7 @@ class Session:
             OSError: The worker could not start.
         """
         with self._condition:
-            if self._closed.is_set():
+            if self._stop.is_set():
                 raise _model.StopError("cancelled")
             while self._idle_workers and not self._idle_workers[-1].is_alive():
                 self._idle_workers.pop().close()
@@ -233,7 +245,7 @@ class Session:
             yield worker
             with self._condition:
                 if (
-                    not self._closed.is_set()
+                    not self._stop.is_set()
                     and worker.completed < self._worker_max_requests
                     and self._active + len(self._idle_workers) < self._max
                 ):
@@ -287,7 +299,7 @@ class Session:
         context = _context(submission.job, submission.options)
         with self._slots:
             with self._condition:
-                if self._closed.is_set():
+                if self._stop.is_set():
                     return _failure(_model.StopError("cancelled"), context)
                 # Each active job reserves one slot from javac through exit.
                 # Reap under the lock before another compiler can start.
@@ -296,7 +308,7 @@ class Session:
                 self._active += 1
             try:
                 path_error = _source.class_path_error(submission)
-                if self._closed.is_set():
+                if self._stop.is_set():
                     return _failure(_model.StopError("cancelled"), context)
                 if path_error is not None:
                     return _failure(
@@ -308,7 +320,7 @@ class Session:
                     )
                 with _workspace.directory() as work:
                     classes_dir = _run.compile_java(
-                        submission, work, self._java, self._closed
+                        submission, work, self._java, self._stop
                     )
                     start_seconds = time.monotonic()
                     timeout_ms = (
@@ -323,7 +335,7 @@ class Session:
                         Raises:
                             StopError: Session closed or tracing budget spent.
                         """
-                        if self._closed.is_set():
+                        if self._stop.is_set():
                             raise _model.StopError("cancelled")
                         if timeout_ms is None:
                             return
@@ -351,7 +363,7 @@ class Session:
                     )
                     checkpoint()
                     result = _run.Guest(
-                        submission, compiled, self._closed, start_seconds
+                        submission, compiled, self._stop, start_seconds
                     ).run(work, self._java, context)
                     diagnostics = result.diagnostics
                     if quality not in (None, "resolved"):

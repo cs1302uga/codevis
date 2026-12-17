@@ -64,6 +64,12 @@ compile failures. Use an independent side effect to verify that refused
 exports and failed writes never repeat the guest. Check the recovered
 native file with Java unavailable.
 
+For [tracing budgets](docs/preview.md#override-tracing-budgets), compare
+Python `None` with CLI zero on both commands for each limit. With reuse
+enabled, check that matching effective limits hit the same entry and
+that restoring a finite value forces a miss. Use a bounded guest and an
+external watchdog to test cancellation with the tracing deadline off.
+
 For [cached delivery](docs/java-results.md#deliver-a-cached-java-trace),
 use the same internal adapter with `JAVA_HOME` set to a pinned JDK and
 `--no-source-discovery --cache reuse --cache-dir DIR`. Start with an empty

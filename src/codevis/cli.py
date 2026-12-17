@@ -17,11 +17,31 @@ import codevis_tracer_java as java
 from codevis_core import native
 
 import codevis
-from codevis import _java_export, _jobs, _preview
+from codevis import _java_export, _jobs, _preview, _standalone
 
 
-def _parser() -> argparse.ArgumentParser:
+def _budget(argument: str) -> int | None:
+    """Parses an explicit standalone tracing limit.
+
+    Args:
+        argument: Decimal CLI value in the option's units.
+
+    Returns:
+        A finite budget or None for zero.
+
+    Raises:
+        argparse.ArgumentTypeError: The argument is not a nonnegative integer.
+    """
+    if not argument.isdecimal():
+        raise argparse.ArgumentTypeError("expected a nonnegative integer")
+    return int(argument) or None
+
+
+def _parser(*, can_disable: bool = False) -> argparse.ArgumentParser:
     """Builds the command parser without configuring a JDK.
+
+    Args:
+        can_disable: Accept zero for standalone trace and visualize budgets.
 
     Returns:
         A parser with the same budgets as the Python entry points.
@@ -152,11 +172,15 @@ def _parser() -> argparse.ArgumentParser:
         ):
             targets.append(locations)
         for command in targets:
+            can_disable_limit = (
+                can_disable and command is not locations and key != "heap_mib"
+            )
             command.add_argument(
                 "--" + key.replace("_", "-"),
-                type=int,
+                type=_budget if can_disable_limit else int,
                 default=getattr(defaults, key),
-                help="Default: %(default)s.",
+                help="Default: %(default)s."
+                + (" Zero disables this limit." if can_disable_limit else ""),
             )
     return parser
 
@@ -624,7 +648,7 @@ def main(*, tracer: _jobs.Tracer | None = None) -> int:
     Raises:
         SystemExit: Help, version or invalid command syntax.
     """
-    parser = _parser()
+    parser = _parser(can_disable=tracer is _standalone.trace)
     argv = sys.argv[1:]
     split = argv.index("--") if "--" in argv else len(argv)
     args = parser.parse_args(argv[:split])

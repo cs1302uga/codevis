@@ -58,6 +58,7 @@ class Session(contextlib.AbstractContextManager["Session"]):
         renderer: _visualize.Renderer = maps,
         cache: _jobs.CacheMode = "off",
         cache_dir: _jobs.PathInput | None = None,
+        **budgets: Unpack[_jobs._Budgets],
     ) -> None:
         """Configures tracing without launching Java or touching storage.
 
@@ -68,14 +69,18 @@ class Session(contextlib.AbstractContextManager["Session"]):
             renderer: Caller-owned drawing adapter for visualization.
             cache: Execute fresh, reuse eligible matches or refresh.
             cache_dir: Private storage location for reuse or refresh.
+            **budgets: Defaults for omitted job limits. None disables a
+                standalone limit. An explicit job setting always wins.
 
         Raises:
-            TypeError: The tracer or its cancel_all hook cannot be called.
-            ValueError: The JVM limit is invalid or a tracer was supplied
-                with an explicit limit.
+            TypeError: Unknown budget or noncallable tracer or cancel_all.
+            ValueError: Invalid tracing budget or JVM limit, or a supplied
+                tracer with an explicit JVM limit.
         """
         if tracer is not None and not callable(tracer):
             raise TypeError("Expected a callable tracer")
+        _jobs._validate_budgets(budgets)
+        self._budgets = budgets
         self._tracer = tracer
         if tracer is not None and jvm_limit is not None:
             raise ValueError("Configure jvm_limit on the supplied tracer")
@@ -133,7 +138,7 @@ class Session(contextlib.AbstractContextManager["Session"]):
             OSError: An input or executable is unavailable.
             KeyboardInterrupt: Discovery was interrupted.
         """
-        self._validate((job,))
+        (job,) = self._validate((job,))
         discover = (
             _preview.breakpoints
             if self._tracer is None
@@ -336,6 +341,7 @@ class Session(contextlib.AbstractContextManager["Session"]):
         Raises:
             RuntimeError: Session is closed.
             TypeError: A position is not a Job.
+            ValueError: A disabled budget would reach the external preview.
         """
         if self._closed.is_set():
             raise RuntimeError("Session is closed")
@@ -344,6 +350,18 @@ class Session(contextlib.AbstractContextManager["Session"]):
             isinstance(job, _jobs.Job) for job in batch
         ):
             raise TypeError("Expected a sequence of Job instances")
+        if self._budgets:
+            batch = tuple(
+                dataclasses.replace(
+                    job, options=job.options._resolve(self._budgets)
+                )
+                for job in batch
+            )
+        if self._tracer is None:
+            for job in batch:
+                for name in _preview.LIMITS:
+                    if getattr(job.options, name) is None:
+                        raise ValueError(f"The preview requires finite {name}")
         return batch
 
     @contextlib.contextmanager

@@ -32,6 +32,8 @@ engine for breakpoint discovery and tracing. Start with the
   internal standalone adapter verify the installed builds and compare
   the source bytes used for lookup with the actual submission. Test a
   dependency changed and restored during compilation on both JDKs.
+  Compare [effective budgets](docs/preview.md#override-tracing-budgets)
+  across Python, CLI and cache reuse. Check cancellation without a deadline.
   Preserve completed captures on close and discard pending
   writes on interrupt. Keep caller-owned adapters reusable.
   For [saved Java exports](docs/java-results.md#export-a-saved-java-trace),

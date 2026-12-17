@@ -275,6 +275,7 @@ def _adapt(
         stop = "tracer_failure"
     is_capped = reason == "output_limit"
     budget = job.options.max_output_bytes
+    assert budget is not None
     err = result["stderr"]
     notice = notice.rstrip("\n") + (
         "\r\n" if err.startswith(notice.rstrip("\n") + "\r\n") else "\n"
@@ -547,6 +548,7 @@ def _launch(
     """
     options = job.options
     java, jar, roots, env, notice = engine
+    assert options.timeout_ms is not None
     budgets = [
         f"--{key.replace('_', '-')}={getattr(options, key)}" for key in LIMITS
     ]
@@ -663,6 +665,9 @@ def breakpoints(job: _jobs.Job) -> _jobs.BreakpointResult:
     source, filename = _source(job, is_listing=True)
     options = job.options
     java, jar, roots, env, notice = _engine(options)
+    assert options.timeout_ms is not None
+    assert options.max_source_bytes is not None
+    assert options.max_source_files is not None
     file_count = len(job.files)
     if job.text is not None:
         file_count = max(1, len(_BUNDLE_HEADER.findall(job.text)))
