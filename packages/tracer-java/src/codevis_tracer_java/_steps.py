@@ -22,6 +22,18 @@ _PRIMITIVE_BY_WRAPPER = {
 }
 _INTEGER_BITS = {"byte": 8, "short": 16, "int": 32, "long": 64}
 
+_READER_TYPES = (
+    "java.io.BufferedReader",
+    "BufferedReader",
+    "java.io.InputStreamReader",
+    "InputStreamReader",
+)
+_THREAD_TYPES = (
+    "java.lang.Thread",
+    "Thread",
+    "java.lang.VirtualThread",
+    "VirtualThread",
+)
 _THREAD_STATES = (
     "NEW",
     "RUNNABLE",
@@ -398,14 +410,13 @@ class _Snapshot:
         for object_id, record in self._objects.items():
             number = self._number_by_object[object_id]
             key = str(number)
-            # Modern v1 represents opaque threads with no reported fields.
-            if self._is_multithread and record in (
-                ("unavailable", "java.lang.Thread"),
-                ("unavailable", "Thread"),
-                ("unavailable", "java.lang.VirtualThread"),
-                ("unavailable", "VirtualThread"),
-            ):
-                record = ("fields", record[1], {})
+            # The v1 formats show opaque readers and threads without fields.
+            if len(record) == 2 and record[0] == "unavailable":
+                label = record[1]
+                if label in _READER_TYPES or (
+                    self._is_multithread and label in _THREAD_TYPES
+                ):
+                    record = ("fields", label, {})
             method = None
             if len(record) == 4 and record[0] == "lambda":
                 kind, label, method, contents = record
