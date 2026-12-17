@@ -56,8 +56,9 @@ engine for breakpoint discovery and tracing. Start with the
   `cs1302-tracer` source. Preserve applicable notices. Keep one root `uv.lock`.
   Run [standalone tests](docs/standalone-java.md#verification) in
   `packages/tracer-java/tests/` with a full JDK. The Linux PR jobs run
-  the installed suite on both pinned Temurin builds. Keep the concurrent
-  label test on the default analysis timeout. Verify
+  the installed suite on both pinned Temurin builds. Check normal worker
+  retirement separately from host termination on Linux, macOS and Windows.
+  Keep the concurrent label test on the default analysis timeout. Verify
   [standalone saves](docs/standalone-java.md#save-a-standalone-result)
   after session close, including jobs without a capture. Exercise
   [fresh CLI delivery](CONTRIBUTING.md#fresh-java-delivery) through the

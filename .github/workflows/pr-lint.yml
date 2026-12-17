@@ -196,7 +196,7 @@ jobs:
           fi
           "$home/bin/java" -version
           echo "JAVA_HOME=$home" >> "$GITHUB_ENV"
-      - name: Check host loss and recovery everywhere and run the full Linux suite
+      - name: Check worker retirement, host loss and recovery on every platform
         shell: bash
         run: |
           uv lock --check
@@ -215,15 +215,17 @@ jobs:
           pattern = "test*.py" if full else "test_host_exit.py"
           suite = unittest.defaultTestLoader.discover("tests", pattern=pattern)
           from test_host_exit import HostExit, Recovery
+          from test_standalone import Live
 
           if not hasattr(HostExit, "test_host_exit"):
               raise SystemExit("Missing host termination test")
           if not hasattr(Recovery, "test_surviving_child"):
               raise SystemExit("Missing workspace recovery test")
           if full:
-              from test_standalone import Live
               if not hasattr(Live, "test_label_allowance"):
                   raise SystemExit("Missing concurrent label test")
+          else:
+              suite.addTest(Live("test_worker_retirement"))
           result = unittest.TextTestRunner(verbosity=2).run(suite)
           if not result.testsRun or result.skipped or not result.wasSuccessful():
               raise SystemExit("Standalone checks must run and pass without skips")

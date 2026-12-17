@@ -39,7 +39,7 @@
           - "tests/integration/java_publication.py"
           - "tests/test_preview*.py"  # Java delivery, JVM slots, limits and cache identity.
           - "tests/test_workflow.py"
-          - "packages/tracer-java/tests/test_standalone.py"  # Live JDK matrix.
+          - "packages/tracer-java/tests/test_standalone.py"  # Worker retirement on all runners.
           - "packages/tracer-java/tests/test_export.py"  # Result saves and display envelopes.
           - "packages/tracer-java/tests/test_host_exit.py"  # Host termination and recovery.
           - "tests/test_policy.py"
