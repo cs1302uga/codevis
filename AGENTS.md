@@ -27,7 +27,9 @@ engine for breakpoint discovery and tracing. Start with the
   select hits before dispatch, run every miss independently and publish
   the last eligible result per key in input order. The integrated
   [session](docs/preview.md#close-a-session-with-work-in-progress) owns
-  cancellation. Preserve completed captures on close and discard pending
+  cancellation. Check [cached Java delivery](docs/java-results.md#deliver-a-cached-java-trace)
+  without rerunning a valid hit when export facts are missing.
+  Preserve completed captures on close and discard pending
   writes on interrupt. Keep caller-owned adapters reusable.
   For [saved Java exports](docs/java-results.md#export-a-saved-java-trace),
   reload the native file and use the receipt from that save. Keep the

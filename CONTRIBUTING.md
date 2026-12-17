@@ -64,6 +64,16 @@ compile failures. Use an independent side effect to verify that refused
 exports and failed writes never repeat the guest. Check the recovered
 native file with Java unavailable.
 
+For [cached delivery](docs/java-results.md#deliver-a-cached-java-trace),
+use a supplied tracer with a verified identity. Start with an empty
+private cache and a write-only guest marker outside the input roots,
+working directory and cache. Request A, A and B in separate sessions.
+Check for A, A and AB in the marker after each request. Repeat with
+visualization first. Remove a required export field from a valid hit
+and check that refusal and native recovery leave the marker unchanged.
+Test a damaged checksum separately. Distinguish a controlled test
+identity from production verification of dependencies and builds.
+
 ## Java tracer development
 
 Develop and fix the Python tracer in [packages/tracer-java](packages/tracer-java/)

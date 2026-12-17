@@ -1,6 +1,7 @@
 """Checks direct and saved Java envelopes without a JDK or guest."""
 
 import contextlib
+import dataclasses
 import io
 import json
 import pathlib
@@ -15,7 +16,7 @@ import codevis_tracer_java as tracer
 from codevis_core import java, native
 
 import codevis
-from codevis import _standalone, cli
+from codevis import _cache, _standalone, cli
 
 _FORMATS = ("modern", "pytutor")
 
@@ -345,6 +346,195 @@ class FreshExport(unittest.TestCase):
                     trace.snapshot(1).input, core.InputCursor(*bound)
                 )
                 self.assertEqual(trace.output("stdout"), "a�")
+
+
+class CachedExport(unittest.TestCase):
+    """Reopens verified Java jobs in fresh root sessions without Java."""
+
+    def setUp(self) -> None:
+        """Isolates storage and supplies an independently identified job."""
+        self.root = pathlib.Path(
+            self.enterContext(tempfile.TemporaryDirectory())
+        )
+        self.enterContext(
+            mock.patch("subprocess.Popen", side_effect=AssertionError)
+        )
+        session = self.enterContext(mock.patch.object(tracer, "Session"))
+        self.submit = session.return_value.__enter__.return_value.trace
+        self.submit.return_value = _job()
+        identity = codevis.CacheIdentity("java", "adapter", "fixture")
+        self.engine = mock.Mock(spec=["cache_identity"])
+        self.engine.cache_identity.return_value = identity
+
+        def execute(job: codevis.Job) -> codevis.TraceResult:
+            """Attests the fixed test inputs after standalone adaptation.
+
+            Args:
+                job: Integrated request built by the CLI.
+
+            Returns:
+                Native recording with a matching test identity.
+            """
+            return dataclasses.replace(
+                _standalone.trace(job), cache_identity=identity
+            )
+
+        self.engine.side_effect = execute
+
+    def _run(
+        self, *options: str, command: str = "trace", argument: str = "x"
+    ) -> tuple[int, bytes, str]:
+        """Issues one CLI request with reuse enabled.
+
+        Args:
+            *options: Delivery flags.
+            command: Root CLI operation.
+            argument: Guest argument included in the key.
+
+        Returns:
+            Status, stdout bytes and separate notices.
+        """
+        argv = [
+            "codevis",
+            command,
+            "Demo.java",
+            "--no-source-discovery",
+            "--cache",
+            "reuse",
+            "--cache-dir",
+            str(self.root),
+            *options,
+            "--",
+            argument,
+        ]
+        output = io.BytesIO()
+        notices = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", argv),
+            contextlib.redirect_stdout(io.TextIOWrapper(output)),
+            contextlib.redirect_stderr(notices),
+        ):
+            status = cli.main(tracer=self.engine)
+            return status, output.getvalue(), notices.getvalue()
+
+    def test_reuse(self) -> None:
+        """Native and image requests preserve facts for later delivery."""
+        for command, argument in (("trace", "x"), ("visualize", "y")):
+            original = _job()
+            original.context.counters.update(
+                stdoutBytes=2 if argument == "x" else 4,
+                elapsedMillis=42 if argument == "x" else 51,
+            )
+            result = original._replace(
+                context=original.context._replace(args=(argument,)),
+                label_quality="unsupported",
+                diagnostics=("deterministic fallback",),
+            )
+            self.submit.return_value = result
+            status, _, notices = self._run(command=command, argument=argument)
+            self.assertEqual(status, 0, notices)
+            self.assertIn("fresh request", notices)
+        self.assertEqual(self.submit.call_count, 2)
+        self.submit.side_effect = AssertionError("unexpected fresh execution")
+        for argument, count_bytes, elapsed_ms in (("x", 2, 42), ("y", 4, 51)):
+            status, payload, notices = self._run(
+                "--format", "modern", argument=argument
+            )
+            self.assertEqual(status, 0, notices)
+            self.assertIn("cache hit", notices)
+            self.assertIn("deterministic fallback", notices)
+            doc = json.loads(payload)
+            self.assertEqual(doc["diagnostics"], ["deterministic fallback"])
+            self.assertEqual(doc["args"], [argument])
+            self.assertEqual(doc["counters"]["stdoutBytes"], count_bytes)
+            self.assertEqual(doc["counters"]["elapsedMillis"], elapsed_ms)
+            self.assertEqual(doc["limits"]["snapshots"], 2)
+            self.assertEqual(doc["stdout"], "a�")
+            self.assertEqual(doc["stderr"], "tail")
+            trace = core.loads(payload)
+            self.assertEqual(trace.output("stdout", 2), "a")
+            self.assertEqual(trace.snapshot(1).cause, ("line_step",))
+        self.assertEqual(self.engine.call_count, 2)
+
+    def test_missing_facts(self) -> None:
+        """A valid hit stays usable after modern delivery is refused."""
+        status, original, _ = self._run()
+        self.assertEqual(status, 0)
+        self.submit.side_effect = AssertionError("retry on a valid hit")
+        (path,) = self.root.rglob("*.entry")
+        entry = json.loads(path.read_bytes().split(b"\n", 1)[1])
+        self.assertIsNone(entry.get("modern"))
+        entry["modern"] = '{"format":"modern","steps":[]}'
+        target = self.root / "existing.json"
+        target.write_bytes(b"keep")
+        for missing in ("elapsedMillis", "phase", "java"):
+            if missing == "java":
+                del entry["java"]
+            elif missing == "phase":
+                del entry["java"]["phase"]
+            else:
+                del entry["java"]["context"]["counters"][missing]
+            encoded = json.dumps(entry).encode()
+            stored = _cache._checksum(path, encoded) + b"\n" + encoded
+            path.write_bytes(stored)
+            for options in ((), ("--allow-lossy",)):
+                status, payload, notices = self._run(
+                    "--format", "modern", "--force", "-o", str(target), *options
+                )
+                self.assertEqual((status, payload), (3, b""))
+                self.assertIn("cache hit", notices)
+                self.assertIn(
+                    "job facts" if missing == "java" else missing, notices
+                )
+                self.assertEqual(target.read_bytes(), b"keep")
+                (saved,) = self.root.glob("*.trace.json")
+                self.assertIn(str(saved), notices)
+                self.assertEqual(core.load(saved), core.loads(original))
+                saved.unlink()
+                self.assertEqual(path.read_bytes(), stored)
+            self.assertEqual(self._run()[:2], (0, original))
+        self.submit.assert_called_once()
+
+    def test_corruption(self) -> None:
+        """A checksum failure permits fresh execution and reports a miss."""
+        self._run()
+        (path,) = self.root.rglob("*.entry")
+        path.write_bytes(path.read_bytes() + b" ")
+        status, payload, notices = self._run("--format", "modern")
+        self.assertEqual(status, 0)
+        self.assertIn("checksum mismatch", notices)
+        self.assertIn("fresh request", notices)
+        self.assertEqual(json.loads(payload)["diagnostics"], ["original"])
+        self.assertEqual(self.submit.call_count, 2)
+
+    def test_transient(self) -> None:
+        """A verified input alone cannot authorize transient fallback."""
+        for quality in ("crash", "unavailable", "timeout"):
+            self.submit.return_value = _job()._replace(
+                label_quality=quality, diagnostics=(quality,)
+            )
+            for _ in range(2):
+                status, _, notices = self._run()
+                self.assertEqual(status, 0)
+                self.assertIn("Cache write skipped", notices)
+                self.assertIn(quality, notices)
+        self.assertEqual(self.submit.call_count, 6)
+        self.assertFalse(codevis.inspect_cache(self.root))
+
+    def test_label_evidence(self) -> None:
+        """A missing export field cannot mask a cached worker failure."""
+        self._run()
+        (path,) = self.root.rglob("*.entry")
+        entry = json.loads(path.read_bytes().split(b"\n", 1)[1])
+        entry["java"]["label_quality"] = "crash"
+        del entry["java"]["phase"]
+        encoded = json.dumps(entry).encode()
+        path.write_bytes(_cache._checksum(path, encoded) + b"\n" + encoded)
+        status, _, notices = self._run()
+        self.assertEqual(status, 0)
+        self.assertIn("label quality", notices)
+        self.assertIn("fresh request", notices)
+        self.assertEqual(self.submit.call_count, 2)
 
 
 class SavedExport(unittest.TestCase):
