@@ -1,5 +1,6 @@
 """Measures standalone Java result adaptation using the core benchmark."""
 
+import subprocess
 import sys
 from typing import cast
 
@@ -84,6 +85,12 @@ def check_reload() -> None:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 1:
+    if sys.argv[1:] == ["--check-reload"]:
         check_reload()
-    benchmark_java.run(__file__, {"StandaloneResult": standalone})
+    else:
+        if len(sys.argv) == 1:
+            # Linux children can inherit the parent's peak RSS across exec.
+            subprocess.run(
+                [sys.executable, __file__, "--check-reload"], check=True
+            )
+        benchmark_java.run(__file__, {"StandaloneResult": standalone})

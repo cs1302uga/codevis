@@ -400,7 +400,8 @@ The first command measures the two independent examples without the
 tracer. The [second](../tests/integration/benchmark_standalone.py)
 builds the tracer's own `Step`, `Capture`, `Context` and `Result` records
 from the same synthetic observations. It checks native reload and
-provenance before launching the timed children. Neither command runs Java.
+provenance in a separate process so that the timed children do not
+inherit the reload's peak memory. Neither command runs Java.
 
 Both commands write JSON lines. Each producer gets two warm-up pairs and
 ten measured pairs. Every path runs in a fresh process. Direct construction
