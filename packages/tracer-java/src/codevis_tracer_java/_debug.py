@@ -205,9 +205,7 @@ class Recording:
             self._opts, "max_snapshots", self.captured + 1, "snapshot_limit"
         )
         frames = self._frames
-        frames.objects = {}
-        frames.elements = 0
-        frames.string_bytes = 0
+        frames.begin_snapshot()
         details_by_thread_id = {}
         threads = []
         triggering_calls = ()

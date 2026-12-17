@@ -2332,6 +2332,33 @@ public class Gap {
                 self.assertEqual(calls.setdefault(role, frame[0]), frame[0])
         self.assertEqual(len(set(calls.values())), 5)
 
+    def test_snapshot_budgets(self) -> None:
+        """Each hit has its own heap, element count and string byte budget."""
+        source = """public class Text {
+    public static void main(String[] args) {
+        String label = "界".repeat(1024);
+        label = "語".repeat(1024);
+        System.out.print(label.length());
+    }
+}
+"""
+        # Each string takes 3072 modified UTF-8 bytes. Only one fits at once.
+        options = java.TraceOptions(
+            breakpoints=(4, 5),
+            remove_main_args=True,
+            max_heap_objects=1,
+            max_elements=2,
+            max_snapshot_bytes=5120,
+        )
+        result = java.trace(source, options=options)
+        self.assertEqual(result.status, "completed", result.diagnostics)
+        assert result.capture
+        for step, letter in zip(result.capture.steps, "界語", strict=True):
+            (record,) = step.objects.values()
+            self.assertEqual(
+                record, ("string", "java.lang.String", letter * 1024)
+            )
+
     def test_large_array(self) -> None:
         """Rejects an oversized array before requesting its contents."""
         source = """public class Large {
