@@ -31,8 +31,12 @@ close and require a hit.
 For [JVM limits](docs/preview.md#share-a-jvm-budget), overlap discovery
 with a single call and a mixed batch. Check one-slot progress with the
 independent test adapter. Verify the preview refuses fresh work at one
-slot and serves hits. Repeat the contention test with the standalone tracer
-before accepting its process limits.
+slot and serves hits. On both pinned JDKs, suspend a standalone guest
+and queue discovery and duplicate misses. Verify that a hit can return,
+each launched JVM exits before the next starts and close cancels waiting
+jobs. With two slots, check that the same worker serves successive jobs
+and exits on close. A changed toolchain must prevent publication under
+an identity that the existing worker cannot verify.
 Never commit the JAR, private inputs, cache entries or captured data.
 
 For [saved Java exports](docs/java-results.md#export-a-saved-java-trace),

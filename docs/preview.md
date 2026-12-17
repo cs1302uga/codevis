@@ -385,8 +385,37 @@ Java. Cache hits use no slots. Waiting for capacity holds no storage
 lock and precedes the launch timeout. Closing the session cancels
 queued requests and stops active launchers.
 
-For a supplied tracer, configure capacity on the tracer itself. Passing
-both `tracer` and `jvm_limit` raises `ValueError`. The tracer must provide
+The [internal standalone adapter](../CONTRIBUTING.md#fresh-java-delivery)
+shares one tracer session across discovery, single calls, batches and
+visualization. It opens that session on the first fresh request. A cache
+hit needs no JVM slot and can return while another guest is suspended.
+
+```python
+import codevis
+from codevis import _standalone
+
+job = codevis.Job.from_file("Main.java")
+with codevis.Session(tracer=_standalone.trace, jvm_limit=1) as session:
+    listing = session.breakpoints(job)
+    if listing.failure is None:
+        result = session.trace(job)
+```
+
+At one slot, the compiler, optional declaration worker and guest run
+in sequence. Each exits before the next starts. With spare capacity,
+the session can keep a healthy worker for another job. Idle workers
+count toward the limit. Closing the session signals queued and running
+jobs. The last active caller finishes cleanup.
+
+Set `JAVA_HOME` before creating the session to pin an explicit JDK.
+Keep the installation stable. A worker can survive across requests,
+so the adapter skips cache publication if it cannot verify the first
+trace's toolchain or detects a replacement. Open a new session after
+changing installed tools.
+
+For a caller-owned tracer, configure capacity on the tracer itself.
+Passing both `tracer` and `jvm_limit` raises `ValueError` in that case.
+The tracer must provide
 `breakpoints(job)` for discovery. Without it, discovery raises `TypeError`
 and never falls back to running the program.
 
