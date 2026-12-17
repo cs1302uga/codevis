@@ -265,6 +265,14 @@ stores `17` in the heap record's `value` with `kind: "box"`. Python Tutor
 stores it in an instance field named `value` with primitive type `int`.
 Two distinct wrappers keep separate IDs even when their values are equal.
 
+For a [reconstructed lambda](#lambdas-and-method-references), modern v1
+stores the method text in `sam` with `kind: "lambda"`. Unreported fields
+remain `null`. An empty list means the tracer observed no fields. Python
+Tutor stores the text in `["JAVA_LAMBDA", method]`. It cannot carry
+fields in that record, so the writer rejects any reported field list,
+even an empty one. Both formats keep a bound method reference as an
+ordinary object with a field pointing to the observed receiver.
+
 Both writers preserve the observed order of linked sets and maps at each
 step. A call to `get` can move an entry in an access-ordered map. Earlier
 steps keep the order they had before that call.

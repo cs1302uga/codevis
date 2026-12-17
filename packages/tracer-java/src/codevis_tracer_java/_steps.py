@@ -406,11 +406,30 @@ class _Snapshot:
                 ("unavailable", "VirtualThread"),
             ):
                 record = ("fields", record[1], {})
-            if len(record) != 3:
+            method = None
+            if len(record) == 4 and record[0] == "lambda":
+                kind, label, method, contents = record
+            elif len(record) == 3:
+                kind, label, contents = record
+            else:
                 raise ValueError("unsupported heap record")
-            kind, label, contents = record
             fields = elements = payload = None
             match kind:
+                case "lambda":
+                    if not isinstance(label, str) or not label.strip():
+                        raise ValueError("missing lambda type")
+                    if not isinstance(method, str) or not method.strip():
+                        raise ValueError("missing lambda method")
+                    if not self._is_modern:
+                        if contents is not None:
+                            raise ValueError("JAVA_LAMBDA cannot carry fields")
+                        heap[key] = ["JAVA_LAMBDA", method]
+                        attributes[key] = {"type": label}
+                        continue
+                    if contents is not None:
+                        if not isinstance(contents, Mapping):
+                            raise ValueError("invalid lambda fields")
+                        fields = self._bindings(contents)
                 case "array" if isinstance(contents, tuple):
                     elements = [self._slot(slot) for slot in contents]
                 case "set" if isinstance(contents, tuple):
@@ -465,7 +484,7 @@ class _Snapshot:
                     "fields": fields,
                     "elements": elements,
                     "value": payload,
-                    "sam": None,
+                    "sam": method,
                 }
             else:
                 attributes[key] = {"type": label}
