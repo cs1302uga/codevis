@@ -68,7 +68,10 @@ The [PR workflow](.github/workflows/pr-lint.yml) verifies the archive
 digests for Temurin 21.0.13.1+2 and 25.0.5.1+2. It runs the installed
 standalone suite on Ubuntu x86-64, including the
 [host termination trial](docs/standalone-java.md#host-termination).
-It repeats that trial on macOS Apple Silicon and Windows x86-64.
+It repeats that trial and the
+[workspace recovery checks](docs/standalone-java.md#workspace-recovery)
+on macOS Apple Silicon and Windows x86-64. Use disposable temporary roots
+for host loss, surviving children, concurrent claims and replacement tests.
 Update the build numbers and checksums together when changing these pins.
 
 ## Local setup

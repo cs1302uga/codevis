@@ -47,6 +47,9 @@ engine for breakpoint discovery and tracing. Start with the
   Keep each compiler, worker and guest under its own supervisor. Run the
   [host termination trial](docs/standalone-java.md#host-termination)
   from an independent observer with disposable inputs on both JDKs.
+  Limit [startup recovery](docs/standalone-java.md#workspace-recovery)
+  to verified private workspaces after every owned process has exited.
+  Test competing sessions and uncertain ownership in disposable roots.
   Verify the bundled parser digest and license in the
   [installed wheel checks](tests/integration/installed.py).
 - `.github/` contains workflows, templates and checks. `tests/` covers

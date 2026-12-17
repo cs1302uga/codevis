@@ -6,13 +6,12 @@ import os
 import pathlib
 import shutil
 import subprocess
-import tempfile
 import threading
 import time
 from collections.abc import Generator, Iterable
 from typing import Any, Self
 
-from codevis_tracer_java import _model, _run, _source
+from codevis_tracer_java import _model, _run, _source, _workspace
 from codevis_tracer_java._model import (
     Capture,
     Context,
@@ -165,6 +164,7 @@ class Session:
         self._settings = options or SessionOptions()
         defaults = self._settings.resolve(None)
         self._java = _jdk(defaults["jdk_home"])
+        self._recovery_skips = _workspace.recover()
         self._max = defaults["max_jvms"]
         self._slots = threading.BoundedSemaphore(self._max)
         self._closed = threading.Event()
@@ -294,8 +294,7 @@ class Session:
                     self._idle_workers.pop().close()
                 self._active += 1
             try:
-                with tempfile.TemporaryDirectory(prefix="codevis-") as folder:
-                    work = pathlib.Path(folder)
+                with _workspace.directory() as work:
                     classes_dir = _run.compile_java(
                         submission, work, self._java, self._closed
                     )

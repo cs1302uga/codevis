@@ -15,6 +15,9 @@ import threading
 import types
 from typing import Any
 
+if __name__ != "__main__":
+    from codevis_tracer_java import _workspace
+
 if sys.platform == "win32":
     import msvcrt
 else:
@@ -51,23 +54,22 @@ def _pipe() -> tuple[int, int]:
 
 
 def _inherit(
-    reader: int, reporter: int, options: dict[str, Any]
-) -> tuple[int, int]:
-    """Passes only the supervisor's pipe ends alongside the standard streams.
+    descriptors: tuple[int, ...], options: dict[str, Any]
+) -> tuple[int, ...]:
+    """Passes only the supervisor's descriptors alongside the standard streams.
 
     Args:
-        reader: Control pipe reader.
-        reporter: Launch status writer.
+        descriptors: Control reader, launch reporter and optional workspace log.
         options: Launch options to update in place.
 
     Returns:
-        Windows handles or POSIX file descriptors for the two pipe ends.
+        Windows handles or POSIX file descriptors for the supervisor.
 
     Raises:
         OSError: A Windows handle could not be shared.
     """
     if sys.platform == "win32":
-        handles = msvcrt.get_osfhandle(reader), msvcrt.get_osfhandle(reporter)
+        handles = tuple(map(msvcrt.get_osfhandle, descriptors))
         for handle in handles:
             os.set_handle_inheritable(handle, True)
         options["startupinfo"] = subprocess.STARTUPINFO(
@@ -75,9 +77,9 @@ def _inherit(
         )
         options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         return handles
-    options["pass_fds"] = (reader, reporter)
+    options["pass_fds"] = descriptors
     options["start_new_session"] = True
-    return reader, reporter
+    return descriptors
 
 
 class Process(subprocess.Popen[bytes]):
@@ -105,14 +107,20 @@ class Process(subprocess.Popen[bytes]):
                 response, reporter = _pipe()
                 pipes.callback(os.close, response)
                 with os.fdopen(reporter, "wb"):
-                    descriptors = _inherit(reader, reporter, options)
+                    log = _workspace.begin(options.get("cwd"))
+                    descriptors = (reader, reporter)
+                    if log >= 0:
+                        pipes.callback(os.close, log)
+                        descriptors += (log,)
+                    handles = _inherit(descriptors, options)
                     super().__init__(
                         [
                             _INTERPRETER,
                             "-IS",
                             pathlib.Path(__file__).resolve(),
                             str(os.getpid()),
-                            *map(str, descriptors),
+                            *map(str, handles),
+                            *([] if log >= 0 else ["-1"]),
                             *command,
                         ],
                         **options,
@@ -168,13 +176,16 @@ def _watch(reader: int, stopped: threading.Event) -> None:
     stopped.set()
 
 
-def _run(host_pid: int, reader: int, reporter: int, command: list[str]) -> int:
+def _run(
+    host_pid: int, reader: int, reporter: int, log: int, command: list[str]
+) -> int:
     """Launches and reaps one child, including when the host disappears.
 
     Args:
         host_pid: Original parent process ID on POSIX.
         reader: Read end of the host's private control pipe.
         reporter: Write end of the launch acknowledgment pipe.
+        log: Workspace launch log, or -1 outside a registered workspace.
         command: Complete compiler, parser or guest command.
 
     Returns:
@@ -204,17 +215,29 @@ def _run(host_pid: int, reader: int, reporter: int, command: list[str]) -> int:
             if child.poll() is None:
                 child.kill()
             child.wait()
+            if log >= 0:
+                # An incomplete receipt prevents later startup recovery.
+                with contextlib.suppress(OSError):
+                    os.write(log, f"reaped {os.getpid()}\n".encode())
         return child.returncode
 
 
 if __name__ == "__main__":
-    control_reader, launch_reporter = map(int, sys.argv[2:4])
+    control_reader, launch_reporter, launch_log = map(int, sys.argv[2:5])
     if sys.platform == "win32":
         control_reader = msvcrt.open_osfhandle(control_reader, os.O_RDONLY)
         launch_reporter = msvcrt.open_osfhandle(launch_reporter, os.O_WRONLY)
+        if launch_log >= 0:
+            launch_log = msvcrt.open_osfhandle(
+                launch_log, os.O_WRONLY | os.O_BINARY
+            )
     with contextlib.suppress(OSError):
         exit_code = _run(
-            int(sys.argv[1]), control_reader, launch_reporter, sys.argv[4:]
+            int(sys.argv[1]),
+            control_reader,
+            launch_reporter,
+            launch_log,
+            sys.argv[5:],
         )
         if exit_code < 0:
             # Reflect termination by signal as a negative Popen return code.
