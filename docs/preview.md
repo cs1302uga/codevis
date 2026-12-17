@@ -229,7 +229,7 @@ entry after clearing.
 
 ### Supplied tracers
 
-A plain callable always runs fresh. To support caching, implement
+An ordinary supplied callable runs fresh. To support caching, implement
 `cache_identity(job)` and return a `codevis.CacheIdentity` with exact
 tracer and adapter build IDs and a digest of all tracked inputs and
 settings. Include dependency contents, resolution order, runtime and

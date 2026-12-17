@@ -19,7 +19,7 @@ from typing import Any, Literal
 
 import codevis_core as core
 
-from codevis import _jobs
+from codevis import _build, _jobs
 
 # The CLI and the result envelope use different spellings for the same limits.
 LIMITS = {
@@ -350,25 +350,6 @@ def _engine(
     return java, jar, roots, env, notice
 
 
-def _fingerprint(paths: list[pathlib.Path]) -> str:
-    """Identifies installed build files by content, including their order.
-
-    Args:
-        paths: Files belonging to a trusted installation.
-
-    Returns:
-        A composite SHA-256 fingerprint.
-
-    Raises:
-        OSError: An installation file cannot be read.
-    """
-    digest = hashlib.sha256()
-    for path in paths:
-        with path.open("rb") as stream:
-            digest.update(hashlib.file_digest(stream, "sha256").digest())
-    return digest.hexdigest()
-
-
 def prepare(
     job: _jobs.Job, *, should_identify: bool = True
 ) -> tuple[_jobs.CacheIdentity | None, Callable[[], _jobs.TraceResult]]:
@@ -417,23 +398,26 @@ def prepare(
                 *sorted(pathlib.Path(core.__file__).parent.glob("*.py")),
             ]
             builds = [jar, *runtime, *adapter]
-            before = _stamps(builds)
+            before = _build.stamps(builds)
             inputs = [
                 str(jar.resolve()),
                 str(launcher),
-                _fingerprint(runtime),
+                _build.fingerprint(runtime),
                 [str(p.resolve()) for p in job.files],
                 hashlib.sha256(source).hexdigest(),
                 env,
             ]
             identity = _jobs.CacheIdentity(
                 digest,
-                _fingerprint(adapter),
+                _build.fingerprint(adapter),
                 hashlib.sha256(
                     json.dumps(inputs, sort_keys=True).encode()
                 ).hexdigest(),
             )
-            if before[0] != _stamp(initial) or _stamps(builds) != before:
+            if (
+                before[0] != _build.stamp(initial)
+                or _build.stamps(builds) != before
+            ):
                 identity = None
         except OSError:
             identity = None
@@ -451,45 +435,13 @@ def prepare(
             and not result.diagnostics
         ):
             try:
-                if _stamps(builds) == before:
+                if _build.stamps(builds) == before:
                     return dataclasses.replace(result, cache_identity=identity)
             except OSError:
                 pass
         return result
 
     return identity, execute
-
-
-def _stamp(file_stat: os.stat_result) -> tuple[int, int, int, int]:
-    """Identifies an installed artifact across build checks.
-
-    Args:
-        file_stat: Metadata from an open file or its path.
-
-    Returns:
-        Device, file identity and change timestamps.
-    """
-    return (
-        file_stat.st_dev,
-        file_stat.st_ino,
-        file_stat.st_ctime_ns,
-        file_stat.st_mtime_ns,
-    )
-
-
-def _stamps(paths: list[pathlib.Path]) -> list[tuple[int, int, int, int]]:
-    """Checks installed tools for replacement during a run.
-
-    Args:
-        paths: Build artifacts, excluding submitted source bytes.
-
-    Returns:
-        Device, file identity and change timestamps in input order.
-
-    Raises:
-        OSError: An artifact is no longer available.
-    """
-    return [_stamp(path.stat()) for path in paths]
 
 
 def _stop(process: subprocess.Popen[bytes]) -> None:

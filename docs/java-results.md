@@ -43,9 +43,26 @@ recovery. Even with `--allow-lossy`, it never substitutes a bare payload
 or reruns the guest. A later native request can still use the entry.
 A checksum failure instead causes a reported cache miss.
 
-The internal standalone adapter still bypasses caching on its own.
-The integration tests supply an identity for controlled inputs. Production
-reuse requires verification of the builds and inputs actually consumed.
+The internal standalone adapter can reuse literal text and explicitly
+named files with a full JDK selected by `JAVA_HOME`. Disable source
+discovery with `--no-source-discovery` for CLI checks. The adapter runs
+fresh if it cannot identify the installation, if source roots can add
+dependencies, or if Java or javac options come from the environment.
+
+The key covers the ordered source paths and bytes, resolved settings,
+working directory, arguments, stdin and inherited environment. It also
+covers the tracer, JavaParser, JPype, Python executable, adapter, core
+and selected JDK files (release, launchers, modules and JVM library).
+Keep installations and the process environment stable during use.
+The cache stores a digest of the environment. A change to an unrelated
+environment variable can also cause a miss.
+
+Before publication the adapter checks the source text the tracer staged.
+For a single input this includes any file separators. For multiple files
+it checks each unit in order. Restoring an edited dependency on disk
+cannot hide a different submission. If verification fails, the caller
+still receives the fresh result and a cache notice. Files read by guest
+code and the clock remain outside this check.
 
 ## Export a saved Java trace
 
