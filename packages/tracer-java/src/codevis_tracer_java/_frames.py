@@ -9,11 +9,16 @@ from codevis_tracer_java import _model, _source, _wire
 _ELEMENT_BYTES = 64
 _LAMBDA_MARKER = "$$Lambda.0x"
 _ARRAY_LIST = "Ljava/util/ArrayList;"
+_ARRAY_VIEW = "Ljava/util/Arrays$ArrayList;"
 _LIST12 = "Ljava/util/ImmutableCollections$List12;"
-_LIST_N = "Ljava/util/ImmutableCollections$ListN;"
+_STORAGE_BY_LIST = {
+    _ARRAY_LIST: "elementData",
+    _ARRAY_VIEW: "a",
+    "Ljava/util/ImmutableCollections$ListN;": "elements",
+}
 _LINKED_MAP = "Ljava/util/LinkedHashMap;"
 _LINKED_SET = "Ljava/util/LinkedHashSet;"
-_COLLECTIONS = (_ARRAY_LIST, _LIST12, _LIST_N, _LINKED_MAP, _LINKED_SET)
+_COLLECTIONS = (*_STORAGE_BY_LIST, _LIST12, _LINKED_MAP, _LINKED_SET)
 _ENTRY = "Ljava/util/LinkedHashMap$Entry;"
 _OBJECT = "Ljava/lang/Object;"
 _TAG_BY_WRAPPER = {
@@ -1025,7 +1030,7 @@ class Frames:
         Args:
             object_id: List identity to keep in the snapshot.
             class_id: Runtime class of the list.
-            descriptor: Exact ArrayList or ListN descriptor.
+            descriptor: Exact runtime descriptor of a supported list.
 
         Returns:
             Encoded array ID and logical size, or None if the layout or
@@ -1035,13 +1040,12 @@ class Frames:
             ProtocolError: The VM rejected a read or returned a wrong count.
         """
         field_by_signature = self._platform_fields(class_id)
-        is_mutable = descriptor == _ARRAY_LIST
-        name = "elementData" if is_mutable else "elements"
+        name = _STORAGE_BY_LIST[descriptor]
         storage_id = field_by_signature.get((name, "[" + _OBJECT))
         if storage_id is None:
             return None
         size = None
-        if is_mutable:
+        if descriptor == _ARRAY_LIST:
             size_id = field_by_signature.get(("size", "I"))
             if size_id is None:
                 return None
@@ -1055,7 +1059,14 @@ class Frames:
             return None
         array_id = reply.take(self._vm.object_id_bytes)
         target_id = int.from_bytes(array_id, "big")
-        if not target_id or self.reference_type(target_id)[1] != "[" + _OBJECT:
+        if not target_id:
+            return None
+        array_type = self.reference_type(target_id)[1]
+        if descriptor == _ARRAY_VIEW:
+            # Arrays.asList keeps the caller's reference array, e.g. String[].
+            if not array_type.startswith(("[L", "[[")):
+                return None
+        elif array_type != "[" + _OBJECT:
             return None
         capacity = self._vm.command(13, 1, array_id).num(4)
         if size is None:
@@ -1334,7 +1345,7 @@ class Frames:
                     object_id, class_id, pending
                 )
                 continue
-            if descriptor in (_ARRAY_LIST, _LIST_N):
+            if descriptor in _STORAGE_BY_LIST:
                 storage = self._list_storage(object_id, class_id, descriptor)
                 if storage is None:
                     continue

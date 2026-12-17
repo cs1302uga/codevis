@@ -1519,6 +1519,93 @@ public class Plain {
                                 {"type": [], "fieldBinary": []},
                             )
 
+    def test_array_view(self) -> None:
+        """Keeps separate array and list IDs through writes to either one."""
+        source = """import java.util.*;
+public class View {
+    public static void main(String[] args) {
+        String[] words = {"one", null, "one"};
+        List<String> view = Arrays.asList(words);
+        Object alias = view;
+        words[1] = "two";
+        view.set(0, null);
+        int[] digits = {1, 2};
+        List<int[]> nested = Arrays.asList(digits);
+        System.out.print(words[1]);
+    }
+}
+"""
+        jobs = tuple(
+            java.Job.from_text(
+                source,
+                options=java.TraceOptions(
+                    breakpoints=(7, 8, 11),
+                    remove_main_args=True,
+                    max_heap_objects=6,
+                    max_elements=element_limit,
+                ),
+            )
+            for element_limit in (15, 14)
+        )
+        with java.Session(java.SessionOptions(max_jvms=2)) as session:
+            complete, limited = session.trace_all(jobs)
+        self.assertEqual(complete.status, "completed", complete.diagnostics)
+        self.assertEqual(limited.status, "stopped", limited.diagnostics)
+        self.assertEqual(limited.reason, "element_limit", limited.diagnostics)
+        for result, lines in ((complete, [7, 8, 11]), (limited, [7, 8])):
+            assert result.capture
+            initial, changed, *remaining = result.capture.steps
+            bindings = initial.threads[0][1][-1][2]
+            words = bindings["words"][3]
+            view = bindings["view"][3]
+            self.assertNotEqual(words, view)
+            self.assertEqual(bindings["alias"][3], view)
+            first = initial.objects[words[1]][2][0]
+            self.assertEqual(
+                initial.objects[words[1]][2][1], ("null", "java.lang.String")
+            )
+            second = changed.objects[words[1]][2][1]
+            self.assertEqual(initial.objects[first[1]][2], "one")
+            self.assertEqual(changed.objects[second[1]][2], "two")
+            null = ("null", "java.lang.Object")
+            members = (
+                (first, null, first),
+                (first, second, first),
+                (null, second, first),
+            )
+            for step, expected in zip(
+                result.capture.steps, members[: len(lines)], strict=True
+            ):
+                self.assertEqual(
+                    step.objects[view[1]],
+                    ("array", "java.util.Arrays$ArrayList", expected),
+                )
+            if remaining:
+                (final,) = remaining
+                locals_by_name = final.threads[0][1][-1][2]
+                nested_id = locals_by_name["nested"][3][1]
+                self.assertEqual(
+                    final.objects[nested_id][2], (locals_by_name["digits"][3],)
+                )
+            for format_name in _FORMATS:
+                payload = json.loads(
+                    _export.envelope(result, format_name=format_name)
+                )["trace"]
+                is_modern = format_name == "modern"
+                rows = payload["steps" if is_modern else "trace"]
+                self.assertEqual([row["line"] for row in rows], lines)
+                for row in rows:
+                    array_record = row["heap"][words[1]]
+                    view_record = row["heap"][view[1]]
+                    if is_modern:
+                        self.assertEqual(view_record["kind"], "array")
+                        self.assertEqual(
+                            view_record["elements"], array_record["elements"]
+                        )
+                    else:
+                        self.assertEqual(view_record[0], "LIST")
+                        self.assertEqual(view_record, array_record)
+
     def test_immutable_lists(self) -> None:
         """Preserves factory list positions, including repeated references."""
         source = """import java.util.*;

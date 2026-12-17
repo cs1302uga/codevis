@@ -200,6 +200,14 @@ contains the first `size` elements, including duplicates, nulls and
 references back to the list. Modern v1 shows an array and Python Tutor
 shows a `LIST`. Neither writer exposes unused capacity.
 
+An `Arrays.asList(words)` view has its own ID. If the array `words`
+is also visible, each snapshot shows both objects with the same element
+references. A write through either one appears in both at the next stop.
+The tracer counts the positions of each visible object separately. A
+backing array reachable only through the view takes no extra heap slot.
+Passing an `int[]` to `Arrays.asList` produces a list with one member,
+the array itself.
+
 Lists from `List.of` and `List.copyOf` use the same ordered record.
 On the supported JDKs, `ImmutableCollections$ListN` stores its elements
 in an array. `ImmutableCollections$List12` stores one or two references.
