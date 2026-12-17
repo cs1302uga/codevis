@@ -91,9 +91,7 @@ def _context(job: Job, opts: dict[str, Any]) -> Context:
     if opts["all_breakpoints"]:
         selection = "chronological"
     elif opts["breakpoints"]:
-        selection = (
-            "accumulated" if opts["accumulate_breakpoints"] else "latest"
-        )
+        selection = "latest" if opts["keep"] == "latest" else "accumulated"
     return Context(
         selection,
         {k: opts[k] for k in _model.LIMITS},

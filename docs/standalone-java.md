@@ -72,9 +72,13 @@ Discovery reports the same failure through `DiscoveryError.result`.
 
 - For a final observation, omit the selection options. Recursive returns
   can leave more than one retained location.
-- For the latest stop per selected location, use
-  `TraceOptions(breakpoints=("Demo.java:4",))`. Add
-  `accumulate_breakpoints=True` to keep every hit.
+- Use `TraceOptions(breakpoints=("Demo.java:4",))` to keep every hit.
+  Selected lines do not add an entry return. An observed uncaught
+  exception can create its own step, even on the same line as a hit.
+- Add `keep="latest"` to retain only the newest line hit at each
+  source path and line. For visits to A, B and A, playback shows B
+  then A. All three commits count toward `max_snapshots`. A stop
+  during replacement leaves the earlier observation intact.
 - Use `all_breakpoints=True` for chronological capture. A selection filters
   the line events. Normal returns from the selected main method and
   uncaught throws in submitted code can create separate observations.
@@ -83,6 +87,12 @@ Discovery reports the same failure through `DiscoveryError.result`.
   second item is the invocation ID and the third identifies the entry
   invocation. Use `visible_chunks` for output visible at a stop. Later
   output remains available on the capture.
+
+When migrating, replace `accumulate_breakpoints=False` with
+`keep="latest"`. If you previously relied on the default for selected
+lines, make the same change. Remove `accumulate_breakpoints=True` or
+write `keep="all"`. Chronological and multithread capture reject
+`keep="latest"`.
 
 Each step records locals, strings, arrays and fields of submitted classes.
 Follow a reference value through its ID in `step.objects`. Two variables

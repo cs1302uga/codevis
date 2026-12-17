@@ -307,8 +307,9 @@ class Recording:
             "snapshot_byte_limit",
         )
         key = None
-        if not self._chrono and not (
-            self._selectors and self._opts["accumulate_breakpoints"]
+        if not self._chrono and (
+            (not self._selectors and cause[0] == "method_exit")
+            or (cause[0] == "line_step" and self._opts["keep"] == "latest")
         ):
             key = triggering_calls[-1][3], triggering_calls[-1][4]
         replaced_step, replaced_bytes = (

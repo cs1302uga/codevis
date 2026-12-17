@@ -2238,10 +2238,10 @@ public class Ledger {
                 options=java.TraceOptions(
                     breakpoints=(6,),
                     remove_main_args=True,
-                    accumulate_breakpoints=should_accumulate,
+                    keep=retention,
                 ),
             )
-            for should_accumulate in (False, True)
+            for retention in ("latest", "all")
         )
         with java.Session(java.SessionOptions(max_jvms=2)) as session:
             singles = tuple(session.trace(job) for job in jobs)
@@ -2294,7 +2294,7 @@ public class Ledger {
             for options in (
                 {"all_breakpoints": True},
                 {"all_breakpoints": True, "max_snapshots": 7},
-                {"breakpoints": (4,), "accumulate_breakpoints": True},
+                {"breakpoints": (4,)},
             )
         )
         with java.Session(java.SessionOptions(max_jvms=2)) as session:
