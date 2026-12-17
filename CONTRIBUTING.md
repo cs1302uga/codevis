@@ -52,7 +52,9 @@ expectations. Keep private evidence and student inputs out of Git.
 For the [version 1 envelopes](docs/standalone-java.md#version-1-result-envelopes),
 run the structural tests in [test_export.py](packages/tracer-java/tests/test_export.py)
 without Java and the live cases against both pinned JDKs. Compare both
-formats with the original result after each write.
+formats with the original result after each write. For
+[single-stack steps](docs/standalone-java.md#single-stack-steps), include
+repeated locations, a partial run and output after the last selected hit.
 
 The standalone tracer includes the unmodified Maven Central artifact
 `com.github.javaparser:javaparser-core:3.28.2` under

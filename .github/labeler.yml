@@ -38,7 +38,7 @@
           - "tests/test_preview*.py"  # Root wheel tests cover cache, cleanup and JVM limits.
           - "tests/test_workflow.py"
           - "packages/tracer-java/tests/test_standalone.py"  # Live JDK matrix.
-          - "packages/tracer-java/tests/test_export.py"  # Installed JSON writers.
+          - "packages/tracer-java/tests/test_export.py"  # Envelopes and step histories.
           - "packages/tracer-java/tests/test_host_exit.py"  # Host termination and recovery.
           - "tests/test_policy.py"
           - "tests/test_docstrings.py"

@@ -4,7 +4,7 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
-from codevis_tracer_java import _model
+from codevis_tracer_java import _model, _steps
 
 _WIRE_BY_LIMIT = {
     "timeout_ms": "timeoutMillis",
@@ -155,7 +155,7 @@ def _stream(stream: _model.Stream, name: str) -> str:
 def _payload(
     context: _model.Context, capture: _model.Capture, format_name: str
 ) -> dict[str, Any]:
-    """Builds the source header and preserves an empty recorded sequence.
+    """Builds the source header and preserves the recorded sequence.
 
     Args:
         context: Source and input metadata for this recording.
@@ -172,11 +172,13 @@ def _payload(
         raise ValueError("multithread")
     if capture.multithread and format_name == "pytutor":
         raise ValueError("pytutor cannot represent multithread recordings")
-    if not isinstance(capture.steps, tuple) or capture.steps:
-        raise ValueError("Only recordings with zero steps are supported")
+    if capture.steps is None or not isinstance(capture.steps, tuple):
+        raise ValueError("steps")
     if context.uncaptured_output is not None:
         raise ValueError("uncaptured_output conflicts with capture")
-    for name in ("code", "stdin", "entry_file"):
+    if type(context.stdin) is not str:
+        raise ValueError("stdin")
+    for name in ("code", "entry_file"):
         if type(getattr(context, name)) is not str:
             raise ValueError(name)
     sources = context.sources
@@ -194,10 +196,16 @@ def _payload(
         "sources": dict(sources),
         "entryFile": context.entry_file,
     }
+    try:
+        steps = _steps.sequence(
+            capture, context.stdin, is_modern=format_name == "modern"
+        )
+    except AttributeError as error:
+        raise ValueError(f"steps missing field: {error.name}") from error
     if format_name == "modern":
-        payload.update(format="modern", steps=[], breakpoints=None)
+        payload.update(format="modern", steps=steps, breakpoints=None)
     else:
-        payload.update(userlog="", trace=[])
+        payload.update(userlog="", trace=steps)
     return payload
 
 
@@ -256,6 +264,8 @@ def _document(result: _model.Result, format_name: str) -> dict[str, Any]:
         stdout, stderr = outputs
         payload = None
     else:
+        stdout = _stream(capture.stdout, "stdout")
+        stderr = _stream(capture.stderr, "stderr")
         payload = _payload(context, capture, format_name)
         if result.phase != "trace":
             raise ValueError("capture outside trace phase")
@@ -268,8 +278,6 @@ def _document(result: _model.Result, format_name: str) -> dict[str, Any]:
             != (capture.stop_reason == "cancelled")
         ):
             raise ValueError("capture stop_reason conflicts with status")
-        stdout = _stream(capture.stdout, "stdout")
-        stderr = _stream(capture.stderr, "stderr")
     counters = _counters(
         context.counters,
         len(capture.steps) if capture is not None else 0,
@@ -319,7 +327,7 @@ def envelope(result: _model.Result, *, format_name: str) -> bytes:
         format_name: Either modern or pytutor.
 
     Returns:
-        Complete UTF-8 JSON bytes for an absent or zero-step recording.
+        Complete UTF-8 JSON bytes for the supported recording.
 
     Raises:
         ValueError: Required evidence is missing, invalid or unsupported.
