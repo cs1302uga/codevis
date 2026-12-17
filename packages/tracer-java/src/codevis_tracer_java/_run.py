@@ -682,6 +682,7 @@ class Guest:
             stop_tag = "deadline" if reason == "timeout" else "limit"
         elif recording.exception:
             status, reason = "failed", "guest_exception"
+            messages += (f"Uncaught guest exception: {recording.exception}",)
         elif self.exit_code != 0:
             status, reason = "failed", "guest_exit"
         counts = context.counters
