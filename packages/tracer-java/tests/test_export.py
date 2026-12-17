@@ -298,6 +298,115 @@ class Envelope(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "reference"):
                 _export.envelope(result, format_name=format_name)
 
+    def test_collection_references(self) -> None:
+        """Keeps cycles and key identity without interpreting display text."""
+        result = _recording()
+        objects = {
+            "9": ("set", "LinkedHashSet", (("ref", "key"), ("ref", "map"))),
+            "map": (
+                "map",
+                "LinkedHashMap",
+                (
+                    (("ref", "key"), ("ref", "map")),
+                    (("null", "Object"), ("ref", "9")),
+                ),
+            ),
+            "key": ("string", "String", "Reference[ref=9]"),
+        }
+        step = types.SimpleNamespace(
+            threads=(("1", (("0", "main", {}, "Run.java", 3),)),),
+            statics={"Run.root": ("declared", "Object", False, ("ref", "9"))},
+            objects=objects,
+            visible_chunks=(1, 0),
+            input=("exact", 2, "utf16"),
+            cause=("line_step",),
+        )
+        result.capture.steps = (step,)
+        result.context.counters.update(
+            snapshotsCaptured=1, snapshotsRetained=1, retainedBytes=500
+        )
+        original = copy.deepcopy(result)
+        with mock.patch("subprocess.Popen", side_effect=AssertionError):
+            for format_name in (*_FORMATS, *_FORMATS[::-1]):
+                encoded = _export.envelope(result, format_name=format_name)
+                self.assertEqual(original, result)
+                trace = json.loads(encoded)["trace"]
+                if format_name == "modern":
+                    heap = trace["steps"][0]["heap"]
+                    self.assertEqual(
+                        heap["9"]["elements"], [{"ref": 11}, {"ref": 10}]
+                    )
+                    self.assertEqual(heap["11"]["value"], "Reference[ref=9]")
+                    self.assertEqual(
+                        heap["10"]["fields"],
+                        [
+                            {
+                                "name": "Reference[ref=11]",
+                                "type": "entry",
+                                "value": {"ref": 10},
+                                "final": False,
+                            },
+                            {
+                                "name": "null",
+                                "type": "entry",
+                                "value": {"ref": 9},
+                                "final": False,
+                            },
+                        ],
+                    )
+                else:
+                    heap = trace["trace"][0]["heap"]
+                    self.assertEqual(
+                        heap["9"], ["SET", ["REF", 11], ["REF", 10]]
+                    )
+                    self.assertEqual(
+                        heap["10"],
+                        [
+                            "DICT",
+                            [["REF", 11], ["REF", 10]],
+                            [None, ["REF", 9]],
+                        ],
+                    )
+        # A mutable key can occupy two buckets after its hash changes.
+        objects["map"] = (
+            "map",
+            "LinkedHashMap",
+            (
+                (("ref", "9"), ("ref", "key")),
+                (("ref", "9"), ("null", "Object")),
+            ),
+        )
+        modern = json.loads(_export.envelope(result, format_name="modern"))
+        fields = modern["trace"]["steps"][0]["heap"]["10"]["fields"]
+        self.assertEqual(
+            [field["name"] for field in fields], ["Reference[ref=9]"] * 2
+        )
+        self.assertEqual(
+            [field["value"] for field in fields], [{"ref": 11}, None]
+        )
+        tutor = json.loads(_export.envelope(result, format_name="pytutor"))
+        self.assertEqual(
+            tutor["trace"]["trace"][0]["heap"]["10"],
+            ["DICT", [["REF", 9], ["REF", 11]], [["REF", 9], None]],
+        )
+        earlier = copy.deepcopy(step)
+        earlier.objects["absent"] = ("string", "String", "gone")
+        result.capture.steps = (earlier, step)
+        result.context.counters.update(snapshotsCaptured=2, snapshotsRetained=2)
+        missing = ("ref", "absent")
+        null = ("null", "Object")
+        for record in (
+            ("set", "LinkedHashSet", (missing,)),
+            ("map", "LinkedHashMap", ((missing, null),)),
+            ("map", "LinkedHashMap", ((null, missing),)),
+            ("map", "LinkedHashMap", ((null,),)),
+            ("map", "LinkedHashMap", ((("primitive", "int", 1), null),)),
+        ):
+            objects["map"] = record
+            for format_name in _FORMATS:
+                with self.assertRaises(ValueError):
+                    _export.envelope(result, format_name=format_name)
+
     def test_boxed_values(self) -> None:
         """Encodes independent wrapper records without merging equal objects."""
         cases = (
@@ -687,6 +796,133 @@ class Envelope(unittest.TestCase):
 
 class Live(unittest.TestCase):
     """Checks the recorded facts of independent standalone jobs."""
+
+    def test_collection_order(self) -> None:
+        """Exports each set and map in the order observed at that stop."""
+        source = """import java.util.*;
+public class Ledger {
+    public static void main(String[] args) {
+        Integer shared = 17;
+        LinkedHashSet<Integer> set = new LinkedHashSet<>();
+        LinkedHashMap<String, Integer> map = new LinkedHashMap<>(8, .75f, true);
+        set.add(shared);
+        set.add(null);
+        set.add(5);
+        map.put("z", shared);
+        map.put(null, 5);
+        map.put("a", null);
+        map.get("z");
+        System.out.print(map);
+    }
+}
+"""
+        jobs = tuple(
+            java.Job.from_text(
+                source,
+                options=java.TraceOptions(
+                    breakpoints=(7, 13, 14),
+                    max_snapshots=snapshot_limit,
+                    type_style=style,
+                ),
+            )
+            for snapshot_limit, style in ((None, "fqn"), (2, "simple"))
+        )
+        with java.Session(java.SessionOptions(max_jvms=2)) as session:
+            results = session.trace_all(jobs)
+        for result, prefix, lines in zip(
+            results, ("java.util.", ""), ([7, 13, 14], [7, 13]), strict=True
+        ):
+            reason = None if len(lines) == 3 else "snapshot_limit"
+            self.assertEqual(result.reason, reason, result.diagnostics)
+            original = copy.deepcopy(result)
+            tutor = json.loads(_export.envelope(result, format_name="pytutor"))
+            self.assertEqual(result, original)
+            modern = json.loads(_export.envelope(result, format_name="modern"))
+            self.assertEqual(result, original)
+            for document in (modern, tutor):
+                self.assertIs(document["complete"], reason is None)
+                self.assertEqual(document["stopReason"], reason)
+                self.assertEqual(
+                    document["stdout"],
+                    "{null=5, a=null, z=17}" if reason is None else "",
+                )
+            assert result.capture is not None
+            initial = result.capture.steps[0].threads[0][1][-1][2]
+            set_id = initial["set"][3][1]
+            map_id = initial["map"][3][1]
+            shared_id = int(initial["shared"][3][1])
+            id_by_payload = {
+                record[2]: int(object_id)
+                for object_id, record in result.capture.steps[1].objects.items()
+                if record[0] in ("string", "box")
+            }
+            self.assertEqual(id_by_payload[17], shared_id)
+            five_id = id_by_payload[5]
+            for line, row, legacy in zip(
+                lines,
+                modern["trace"]["steps"],
+                tutor["trace"]["trace"],
+                strict=True,
+            ):
+                self.assertEqual((row["line"], legacy["line"]), (line, line))
+                heap = row["heap"]
+                for key, label in (
+                    (set_id, "LinkedHashSet"),
+                    (map_id, "LinkedHashMap"),
+                ):
+                    self.assertEqual(heap[key]["type"], prefix + label)
+                    self.assertEqual(
+                        legacy["heap_attrs"][key], {"type": prefix + label}
+                    )
+                self.assertEqual(heap[set_id]["kind"], "array")
+                self.assertEqual(heap[map_id]["kind"], "object")
+                if line == 7:
+                    self.assertEqual(heap[set_id]["elements"], [])
+                    self.assertEqual(heap[map_id]["fields"], [])
+                    self.assertEqual(legacy["heap"][set_id], ["SET"])
+                    self.assertEqual(legacy["heap"][map_id], ["DICT"])
+                    continue
+                self.assertEqual(
+                    heap[set_id]["elements"],
+                    [{"ref": shared_id}, None, {"ref": five_id}],
+                )
+                self.assertEqual(
+                    legacy["heap"][set_id],
+                    ["SET", ["REF", shared_id], None, ["REF", five_id]],
+                )
+                pairs = [
+                    (id_by_payload["z"], shared_id),
+                    (None, five_id),
+                    (id_by_payload["a"], None),
+                ]
+                if line == 14:
+                    pairs = pairs[1:] + pairs[:1]
+                self.assertEqual(
+                    [
+                        (field["name"], field["value"])
+                        for field in heap[map_id]["fields"]
+                    ],
+                    [
+                        (
+                            "null" if key is None else f"Reference[ref={key}]",
+                            None if member is None else {"ref": member},
+                        )
+                        for key, member in pairs
+                    ],
+                )
+                self.assertEqual(
+                    legacy["heap"][map_id],
+                    [
+                        "DICT",
+                        *[
+                            [
+                                None if key is None else ["REF", key],
+                                None if member is None else ["REF", member],
+                            ]
+                            for key, member in pairs
+                        ],
+                    ],
+                )
 
     def test_boxed_aliases(self) -> None:
         """Keeps wrapper aliases across complete and limited histories."""

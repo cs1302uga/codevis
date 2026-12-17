@@ -347,6 +347,43 @@ class _Snapshot:
                     raise ValueError("missing declaration for " + name)
         return records
 
+    def _member(self, slot: tuple) -> Any:
+        """Encodes a collection member without following a possible cycle.
+
+        Args:
+            slot: Recorded set element, map key or map value.
+
+        Returns:
+            The format's reference or null.
+
+        Raises:
+            ValueError: The member is neither a known reference nor null.
+        """
+        match slot:
+            case ("ref" | "null", str()):
+                return self._slot(slot)
+        raise ValueError("invalid collection member")
+
+    def _map_entries(self, pairs: tuple) -> list[tuple[Any, Any]]:
+        """Preserves association order without looking up a key in the guest.
+
+        Args:
+            pairs: Recorded key and value slots.
+
+        Returns:
+            Pairs of encoded references or nulls.
+
+        Raises:
+            ValueError: A pair is malformed or contains an invalid slot.
+        """
+        entries = []
+        for pair in pairs:
+            if not isinstance(pair, tuple) or len(pair) != 2:
+                raise ValueError("invalid map entry")
+            key_slot, member_slot = pair
+            entries.append((self._member(key_slot), self._member(member_slot)))
+        return entries
+
     def _heap(self) -> Row:
         """Builds the heap and Python Tutor metadata for this step.
 
@@ -354,7 +391,7 @@ class _Snapshot:
             Heap properties for the requested format.
 
         Raises:
-            ValueError: An object, field or array slot cannot be represented.
+            ValueError: An object or one of its slots cannot be represented.
         """
         heap: Row = {}
         attributes: Row = {}
@@ -376,6 +413,28 @@ class _Snapshot:
             match kind:
                 case "array" if isinstance(contents, tuple):
                     elements = [self._slot(slot) for slot in contents]
+                case "set" if isinstance(contents, tuple):
+                    elements = [self._member(slot) for slot in contents]
+                    if self._is_modern:
+                        kind = "array"
+                case "map" if isinstance(contents, tuple):
+                    entries = self._map_entries(contents)
+                    if not self._is_modern:
+                        heap[key] = ["DICT", *entries]
+                        attributes[key] = {"type": label}
+                        continue
+                    fields = [
+                        {
+                            "name": "null"
+                            if map_key is None
+                            else f"Reference[ref={map_key['ref']}]",
+                            "type": "entry",
+                            "value": member,
+                            "final": False,
+                        }
+                        for map_key, member in entries
+                    ]
+                    kind = "object"
                 case "string" if isinstance(contents, str):
                     payload = contents
                 case "box" if isinstance(label, str):
@@ -411,7 +470,7 @@ class _Snapshot:
             else:
                 attributes[key] = {"type": label}
                 if elements is not None:
-                    heap[key] = ["LIST", *elements]
+                    heap[key] = ["SET" if kind == "set" else "LIST", *elements]
                 elif fields is not None:
                     heap[key] = [
                         "INSTANCE",

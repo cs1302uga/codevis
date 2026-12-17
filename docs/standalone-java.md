@@ -206,10 +206,10 @@ Each set element, map key, map value and boxed payload counts once toward
 save containing a set or map requires the existing
 [`java.collections` feature](native-traces.md#java-collections).
 
-Other library object bodies remain unavailable. Generic heap labels,
-other logical collection views and standalone JSON writers remain
-under development. Use the [core adapter](java-results.md) separately
-for native trace conversion.
+Other library object bodies remain unavailable. The v1 writers use
+the recorded heap type. Generic arguments on a local belong to its
+declaration and do not change that heap type. Use the
+[core adapter](java-results.md) separately for native trace conversion.
 
 ## Version 1 result envelopes
 
@@ -265,11 +265,25 @@ stores `17` in the heap record's `value` with `kind: "box"`. Python Tutor
 stores it in an instance field named `value` with primitive type `int`.
 Two distinct wrappers keep separate IDs even when their values are equal.
 
-The writer can report an exact
-UTF-16 input prefix or a zero byte bound. It refuses a positive byte
-bound or unknown cursor because read-ahead can hide the logical position.
-It also refuses unsupported heap views such as logical collections and
-references without a target.
+Both writers preserve the observed order of linked sets and maps at each
+step. A call to `get` can move an entry in an access-ordered map. Earlier
+steps keep the order they had before that call.
+
+- Modern v1 represents a set as an array and a map as an object with
+  one field per entry. The field name is display text such as
+  `Reference[ref=12]` or `null`. Keep the typed recording when you need
+  set semantics or a structured map key.
+- Python Tutor uses `SET` for elements and `DICT` for key-value pairs.
+  A reference key remains a reference. A null key stays null.
+
+If a mutable key changes its hash and appears in two entries, both
+writers keep both positions. The modern reader rejects repeated field
+names, so use the typed recording for that case.
+
+Both writers reject references without a target in the same snapshot,
+including map keys. They can report an exact UTF-16 input prefix or a
+zero byte bound. They refuse a positive byte bound or unknown cursor
+because read-ahead can hide the logical position.
 
 ### Multithread steps
 
