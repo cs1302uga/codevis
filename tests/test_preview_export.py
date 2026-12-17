@@ -692,6 +692,45 @@ class StandaloneReuse(unittest.TestCase):
                 preview.trace_all((self.job, explicit))
             prepare.assert_not_called()
 
+    def test_shared_engine(self) -> None:
+        """Hits skip engine startup and fresh calls share the pinned JDK."""
+
+        def open_session() -> codevis.Session:
+            """Opens an independent session with identical reuse settings.
+
+            Returns:
+                A session sharing the test cache and one JVM slot.
+            """
+            return codevis.Session(
+                tracer=_standalone.trace,
+                jvm_limit=1,
+                cache="reuse",
+                cache_dir=self.root,
+            )
+
+        with open_session() as session:
+            self.assertFalse(session.trace(self.job).cached)
+        self.standalone.reset_mock()
+        with open_session() as session:
+            self.assertTrue(session.trace(self.job).cached)
+        self.standalone.assert_not_called()
+        other = dataclasses.replace(self.job, args=("other",))
+        with open_session() as session:
+            results = session.trace_all((other, self.job, other))
+            self.assertEqual([r.cached for r in results], [False, True, False])
+            with mock.patch.dict(
+                os.environ, {"JAVA_HOME": str(self.root / "other")}
+            ):
+                session.breakpoints(self.job)
+                session.trace(self.job)
+            self.standalone.assert_called_once()
+            effective = self.standalone.call_args.args[0].resolve(None)
+            self.assertEqual(effective["jdk_home"], self.root.resolve())
+            self.assertEqual(effective["max_jvms"], 1)
+            self.assertEqual(self.submit.call_count, 3)
+            self.standalone.return_value.__exit__.assert_not_called()
+        self.standalone.return_value.__exit__.assert_called_once()
+
     def test_session_budgets(self) -> None:
         """Resolves independent inherited, disabled and restored job limits."""
         jobs = (
@@ -812,6 +851,41 @@ class StandaloneReuse(unittest.TestCase):
                             factory(**cast(_jobs._Budgets, {name: invalid}))
             prepare.assert_not_called()
             self.submit.assert_not_called()
+
+    def test_bypassed_sources(self) -> None:
+        """Unverified source discovery does not invalidate a verified build."""
+        discovery = dataclasses.replace(
+            self.job, options=codevis.TraceOptions(source_roots=(self.root,))
+        )
+        with codevis.Session(
+            tracer=_standalone.trace, cache="reuse", cache_dir=self.root
+        ) as session:
+            self.assertFalse(session.trace(discovery).cached)
+            self.assertFalse(session.trace(self.job).cached)
+            self.assertTrue(session.trace(self.job).cached)
+        self.standalone.assert_called_once()
+        self.assertEqual(self.submit.call_count, 2)
+
+    def test_worker_build(self) -> None:
+        """A surviving worker cannot prove it loaded a replacement build."""
+        with codevis.Session(
+            tracer=_standalone.trace,
+            cache="reuse",
+            cache_dir=self.root,
+            jvm_limit=2,
+        ) as session:
+            original = session.trace(self.job)
+            self.assertIsNotNone(original.cache_identity)
+            self.producer.write_bytes(b"replacement")
+            changed = session.trace(self.job)
+            self.assertFalse(changed.cached)
+            self.assertIsNotNone(changed.trace)
+            self.assertIsNone(changed.cache_identity)
+            self.assertIn("Cache write skipped", str(changed.diagnostics))
+            self.assertFalse(session.trace(self.job).cached)
+        self.assertEqual(self.submit.call_count, 3)
+        self.assertFalse(self._trace(self.job).cached)
+        self.assertTrue(self._trace(self.job).cached)
 
     def test_changed_build(self) -> None:
         """Replacing a build during execution prevents publication."""

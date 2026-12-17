@@ -358,7 +358,7 @@ def _prepare(
             job, should_identify=root is not None
         )
     elif isinstance(tracer, _standalone.Adapter) and root is not None:
-        identity, execute = _standalone.prepare(job, tracer.worker_heap_mib)
+        identity, execute = _standalone.prepare(job, tracer)
     else:
         execute = functools.partial(tracer, job)
         if root is None:

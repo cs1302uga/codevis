@@ -61,12 +61,12 @@ class Session(contextlib.AbstractContextManager["Session"]):
         worker_heap_mib: int = 512,
         **budgets: Unpack[_jobs._Overrides],
     ) -> None:
-        """Configures tracing without launching Java or touching storage.
+        """Configures tracing without launching Java or opening the cache.
 
         Args:
             tracer: Thread-safe job callable or None for the Java preview.
-            jvm_limit: Preview JVM capacity shared by all calls. A supplied
-                tracer must configure its own limit.
+            jvm_limit: Shared capacity for the preview or internal standalone
+                adapter. Caller-supplied tracers configure their own limits.
             renderer: Caller-owned drawing adapter for visualization.
             cache: Execute fresh, reuse eligible matches or refresh.
             cache_dir: Private storage location for reuse or refresh.
@@ -87,19 +87,27 @@ class Session(contextlib.AbstractContextManager["Session"]):
             raise ValueError(
                 "worker_heap_mib must be a positive 32-bit integer"
             )
+        self._closed = threading.Event()
+        self._standalone = None
         if tracer is _standalone.trace:
-            tracer = _standalone.Adapter(worker_heap_mib)
+            self._standalone = _standalone.Adapter(
+                worker_heap_mib, jvm_limit, self._closed
+            )
+            tracer = self._standalone
         elif worker_heap_mib != 512:
             raise ValueError("worker_heap_mib requires the standalone adapter")
         self._budgets = budgets
         self._tracer = tracer
-        if tracer is not None and jvm_limit is not None:
+        if (
+            self._standalone is None
+            and tracer is not None
+            and jvm_limit is not None
+        ):
             raise ValueError("Configure jvm_limit on the supplied tracer")
         self._budget = _preview.Budget(jvm_limit) if tracer is None else None
         self._cache = cache
         self._directory = cache_dir
         self._renderer = renderer
-        self._closed = threading.Event()
         self._guard = threading.RLock()
         self._owns_tracer = False
         # Avoid manufacturing a cancellation hook via a dynamic __getattr__.
@@ -130,6 +138,8 @@ class Session(contextlib.AbstractContextManager["Session"]):
             if self._closed.is_set():
                 return
             self._closed.set()
+            if self._standalone is not None:
+                self._standalone.close()
             if self._owns_tracer and self._cancel_all is not None:
                 self._cancel_all()
 
@@ -418,7 +428,7 @@ class Session(contextlib.AbstractContextManager["Session"]):
 
     @contextlib.contextmanager
     def _admit(self) -> Generator[str | None]:
-        """Binds the caller's stop signal before waiting for preview slots.
+        """Binds the caller's stop signal before JVM admission.
 
         Yields:
             A refusal reason or None to proceed with fresh work.

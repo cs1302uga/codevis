@@ -43,8 +43,9 @@ engine for breakpoint discovery and tracing. Start with the
   job facts out of the native file. Test identical traces from distinct
   jobs and refuse stale measurements without launching Java.
   Share the [JVM budget](docs/preview.md#share-a-jvm-budget) across
-  discovery and fresh captures in one session. Supplied tracers own
-  their limits. Keep cache hits outside admission.
+  discovery and fresh captures in one session. Check standalone progress
+  at one slot and worker reuse with spare capacity. Caller-owned tracers
+  set their own limits. Keep cache hits outside admission.
   The libraries under `packages/` are
   `core`, `renderer-memory-map` and `tracer-java`. Develop the
   [standalone Java tracer](CONTRIBUTING.md#java-tracer-development)
