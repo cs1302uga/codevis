@@ -214,7 +214,7 @@ class Envelope(unittest.TestCase):
         )
         fields = {
             "next": ("declared", "Run", False, ("ref", "self")),
-            "name": ("declared", "String", True, ("ref", "7")),
+            "name": ("declared", "java.lang.String", True, ("ref", "7")),
         }
         bindings = {
             "this": ("ref", "self"),
@@ -223,7 +223,7 @@ class Envelope(unittest.TestCase):
         }
         objects = {
             "self": ("fields", "Run", fields),
-            "7": ("string", "String", "shared"),
+            "7": ("string", "java.lang.String", "shared"),
         }
         calls = (("7", "show", bindings, "Run.java", 4),)
         result.capture.steps = (
@@ -254,6 +254,7 @@ class Envelope(unittest.TestCase):
         link, name = row["heap"][str(owner)]["fields"]
         self.assertEqual(link["value"], frame["this"])
         self.assertEqual(name["value"], alias["value"])
+        self.assertEqual(row["heap"]["7"]["type"], "java.lang.String")
         self.assertEqual(row["heap"]["7"]["value"], "shared")
         (row,) = tutor["trace"]["trace"]
         (frame,) = row["stack_to_render"]
@@ -266,8 +267,9 @@ class Envelope(unittest.TestCase):
             ["INSTANCE", "Run", ["next", ["REF", owner]], ["name", ["REF", 7]]],
         )
         self.assertEqual(
-            row["heap_attrs"][str(owner)]["type"], ["Run", "String"]
+            row["heap_attrs"][str(owner)]["type"], ["Run", "java.lang.String"]
         )
+        self.assertEqual(row["heap_attrs"]["7"], {"type": "java.lang.String"})
         self.assertEqual(
             row["heap"]["7"],
             ["INSTANCE", "String", ["___NO_LABEL!___", "shared"]],
@@ -289,7 +291,7 @@ class Envelope(unittest.TestCase):
             objects["7"] = ("unavailable", "String")
             with self.assertRaisesRegex(ValueError, "heap record"):
                 _export.envelope(result, format_name=format_name)
-            objects["7"] = ("string", "String", "shared")
+            objects["7"] = ("string", "java.lang.String", "shared")
         dangling = copy.copy(result.capture.steps[0])
         dangling.objects = {"self": objects["self"]}
         result.capture.steps += (dangling,)
@@ -1189,6 +1191,17 @@ public class Ledger {
                     legacy["heap"][set_id],
                     ["SET", ["REF", shared_id], None, ["REF", five_id]],
                 )
+                string_type = "java.lang.String" if prefix else "String"
+                for text in ("z", "a"):
+                    string_id = str(id_by_payload[text])
+                    self.assertEqual(heap[string_id]["type"], string_type)
+                    self.assertEqual(
+                        legacy["heap_attrs"][string_id], {"type": string_type}
+                    )
+                    self.assertEqual(
+                        legacy["heap"][string_id],
+                        ["INSTANCE", "String", ["___NO_LABEL!___", text]],
+                    )
                 pairs = [
                     (id_by_payload["z"], shared_id),
                     (None, five_id),

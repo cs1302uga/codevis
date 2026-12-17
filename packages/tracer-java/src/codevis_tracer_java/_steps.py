@@ -513,7 +513,7 @@ class _Snapshot:
                 else:
                     heap[key] = [
                         "INSTANCE",
-                        label,
+                        "String",
                         ["___NO_LABEL!___", payload],
                     ]
         if self._is_modern:

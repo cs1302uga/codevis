@@ -265,6 +265,10 @@ stores `17` in the heap record's `value` with `kind: "box"`. Python Tutor
 stores it in an instance field named `value` with primitive type `int`.
 Two distinct wrappers keep separate IDs even when their values are equal.
 
+Python Tutor always displays a string instance as `String`. Its
+`heap_attrs` entry keeps the recorded type, either `java.lang.String`
+or `String`. Modern v1 uses that recorded type on the heap entry itself.
+
 For a [reconstructed lambda](#lambdas-and-method-references), modern v1
 stores the method text in `sam` with `kind: "lambda"`. Unreported fields
 remain `null`. An empty list means the tracer observed no fields. Python
