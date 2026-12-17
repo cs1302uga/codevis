@@ -103,7 +103,9 @@ result = codevis.trace(job)
 
 Python searches for neighboring files only under explicit roots. The CLI
 infers a root per named source by removing a matching package suffix from
-its parent directory. Otherwise it uses the parent. Repeated
+its parent directory. Comments, spaces and line breaks around the dots in
+a package name do not change the inferred root. If the directory does
+not match the package, the CLI uses the parent. Repeated
 `--source-root DIR` options replace inference. The native trace records the
 named files, roots, external engine digest and budgets. It can contain
 local paths, program data and output. Treat it as private.
