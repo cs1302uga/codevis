@@ -1419,6 +1419,97 @@ public class Functions {
                     ],
                 )
 
+    def test_immutable_lists(self) -> None:
+        """Preserves factory list positions, including repeated references."""
+        source = """import java.util.*;
+public class Factory {
+    public static void main(String[] args) {
+        String shared = new String("hi");
+        List<String> empty = List.of();
+        List<String> single = List.of(shared);
+        List<String> pair = List.of(shared, shared);
+        System.out.print(pair.size());
+        List<String> many = List.copyOf(Arrays.asList(shared, "end", shared));
+        System.out.print(many.size());
+    }
+}
+"""
+        jobs = tuple(
+            java.Job.from_text(
+                source,
+                options=java.TraceOptions(
+                    breakpoints=(8, 10),
+                    remove_main_args=True,
+                    max_heap_objects=6,
+                    max_elements=element_limit,
+                ),
+            )
+            for element_limit in (12, 11)
+        )
+        with java.Session(java.SessionOptions(max_jvms=2)) as session:
+            results = session.trace_all(jobs)
+        for result, reason in zip(
+            results, (None, "element_limit"), strict=True
+        ):
+            self.assertEqual(result.reason, reason, result.diagnostics)
+            self.assertEqual(
+                result.status, "stopped" if reason else "completed"
+            )
+            assert result.capture
+            self.assertEqual(
+                "".join(result.capture.stdout[0]), "2" if reason else "23"
+            )
+            for format_name in _FORMATS:
+                payload = json.loads(
+                    _export.envelope(result, format_name=format_name)
+                )["trace"]
+                is_modern = format_name == "modern"
+                rows = payload["steps" if is_modern else "trace"]
+                self.assertEqual(
+                    [row["line"] for row in rows], [8] if reason else [8, 10]
+                )
+                for row in rows:
+                    heap = row["heap"]
+                    if is_modern:
+                        slots = {
+                            local["name"]: local["value"]
+                            for local in row["callStack"][0]["locals"]
+                        }
+                    else:
+                        slots = row["stack_to_render"][0]["encoded_locals"]
+                    shared = slots["shared"]
+                    for name, size in (
+                        ("empty", 0),
+                        ("single", 1),
+                        ("pair", 2),
+                        ("many", 3),
+                    ):
+                        if size == 3 and row["line"] == 8:
+                            continue
+                        slot = slots[name]
+                        key = str(slot["ref"] if is_modern else slot[1])
+                        if is_modern:
+                            self.assertEqual(heap[key]["kind"], "array")
+                            elements = heap[key]["elements"]
+                        else:
+                            tag, *elements = heap[key]
+                            self.assertEqual(tag, "LIST")
+                        if size < 3:
+                            self.assertEqual(elements, [shared] * size)
+                        else:
+                            first, middle, last = elements
+                            self.assertEqual((first, last), (shared, shared))
+                            self.assertNotEqual(middle, shared)
+                            middle_key = str(
+                                middle["ref"] if is_modern else middle[1]
+                            )
+                            text = (
+                                heap[middle_key]["value"]
+                                if is_modern
+                                else heap[middle_key][2][1]
+                            )
+                            self.assertEqual(text, "end")
+
     def test_array_list(self) -> None:
         """Keeps the same list and element IDs through removal and clear."""
         source = """import java.util.*;
