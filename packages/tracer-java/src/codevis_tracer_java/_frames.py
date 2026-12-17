@@ -542,7 +542,9 @@ class Frames:
             kind = self._type_name(actual)
             self.objects[key] = ("unavailable", kind)
             limit_bytes = self._options["max_snapshot_bytes"]
-            if actual == "Ljava/lang/String;":
+            if actual == _OBJECT and not self._platform_fields(class_id):
+                self.objects[key] = ("fields", kind, {})
+            elif actual == "Ljava/lang/String;":
                 # Each UTF-16 unit uses at most three modified UTF-8 bytes.
                 # The reply includes a four-byte length before the string.
                 remaining_bytes = (

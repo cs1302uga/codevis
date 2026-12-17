@@ -153,6 +153,13 @@ bindings are `mark` and `Parent.mark`. The qualifier uses the parent's
 binary name, including its package. Each field records its declared type
 and whether it is final.
 
+For `new Object()`, the tracer records an empty field table when the
+debugger confirms that `java.lang.Object` has no instance fields. Two
+such objects keep distinct IDs. An `Object` variable that refers to a
+submitted class still shows that class's fields. An empty field table
+means the fields are known, while `unavailable` means their contents
+could not be observed.
+
 `step.statics` includes fields of prepared submitted classes, ordered by
 binary class name and then by declaration. Each name includes its declaring
 class, as in `Links.kept`. An object reachable only through a static field
