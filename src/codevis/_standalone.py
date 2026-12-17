@@ -18,24 +18,78 @@ from codevis_core import java
 from codevis import _build, _jobs
 
 
-def trace(
-    job: _jobs.Job, *, breakpoints: tuple[int | str, ...] | None = None
-) -> _jobs.TraceResult:
-    """Adapts one execution and retains its separate v1 job evidence.
+@dataclasses.dataclass(frozen=True)
+class Adapter:
+    """Binds the worker heap to one integrated session.
 
-    Args:
-        job: Integrated source, input, arguments and tracing limits.
-        breakpoints: Selected locations, or None for chronological tracing.
-
-    Returns:
-        Native observations and the job facts needed for later delivery.
-
-    Raises:
-        ValueError: Unsupported preview settings or malformed observations.
-        TypeError: Invalid source options or result fields.
-        OSError: A source or the selected JDK is unavailable.
+    Attributes:
+        worker_heap_mib: Declaration worker heap maximum in MiB.
     """
-    return _execute(_request(job, breakpoints), None)
+
+    worker_heap_mib: int = 512
+
+    def __call__(
+        self,
+        job: _jobs.Job,
+        *,
+        breakpoints: tuple[int | str, ...] | None = None,
+    ) -> _jobs.TraceResult:
+        """Adapts one execution and retains its separate v1 job evidence.
+
+        Args:
+            job: Integrated source, input, arguments and tracing limits.
+            breakpoints: Selected locations, or None for chronological tracing.
+
+        Returns:
+            Native observations and the job facts needed for later delivery.
+
+        Raises:
+            ValueError: Invalid settings or malformed observations.
+            TypeError: Invalid source options or result fields.
+            OSError: A source or the selected JDK is unavailable.
+        """
+        settings = tracer.SessionOptions(worker_heap_mib=self.worker_heap_mib)
+        return _execute(_request(job, breakpoints), settings)
+
+    def breakpoints(self, job: _jobs.Job) -> _jobs.BreakpointResult:
+        """Compiles the named sources without starting a worker or guest.
+
+        Args:
+            job: Integrated request with resolved source and compiler limits.
+
+        Returns:
+            Executable locations or diagnostics from the compiler.
+
+        Raises:
+            ValueError: Invalid source options or JDK configuration.
+            OSError: A source or executable is unavailable.
+        """
+        options = job.options
+        request = tracer.Job(
+            source=job.text,
+            paths=job.files,
+            main_class=job.main_class,
+            options=tracer.TraceOptions(
+                compiler_heap_mib=options.compiler_heap_mib,
+                source_roots=options.source_roots,
+                max_source_bytes=options.max_source_bytes,
+                max_source_files=options.max_source_files,
+            ),
+        )
+        with tracer.Session(_cancel=_jobs._cancellation.get()) as session:
+            try:
+                locations = session.breakpoints(request)
+            except tracer.DiscoveryError as exc:
+                return _jobs.BreakpointResult(
+                    diagnostics=exc.result.diagnostics,
+                    failure=exc.result.reason,
+                )
+        return _jobs.BreakpointResult(
+            tuple(_jobs.Breakpoint(loc.file, loc.line) for loc in locations)
+        )
+
+
+trace = Adapter()
 
 
 def _request(
@@ -51,12 +105,10 @@ def _request(
         A standalone job with the original ordered source paths.
 
     Raises:
-        ValueError: A preview-only setting or invalid option was supplied.
+        ValueError: An invalid option was supplied.
         TypeError: A source option has an invalid type.
     """
     limits = dataclasses.asdict(job.options)
-    if limits.pop("heap_mib") != _jobs.TraceOptions().heap_mib:
-        raise ValueError("The shared preview heap setting is unsupported")
     options = tracer.TraceOptions(
         **limits,
         all_breakpoints=breakpoints is None,
@@ -75,13 +127,13 @@ def _request(
 
 
 def _execute(
-    request: tracer.Job, settings: tracer.SessionOptions | None
+    request: tracer.Job, settings: tracer.SessionOptions
 ) -> _jobs.TraceResult:
     """Executes one request and preserves the submitted source evidence.
 
     Args:
         request: Standalone job.
-        settings: Pinned session settings or None for default JDK selection.
+        settings: Worker limit and optional pinned JDK.
 
     Returns:
         Adapted observations and the original job facts.
@@ -175,22 +227,25 @@ def _producer() -> list[pathlib.Path]:
 
 def prepare(
     job: _jobs.Job,
+    worker_heap_mib: int,
 ) -> tuple[_jobs.CacheIdentity | None, Callable[[], _jobs.TraceResult]]:
     """Matches explicit sources and verifies their consumption on a miss.
 
     Args:
         job: Integrated chronological request with caching enabled.
+        worker_heap_mib: Fixed declaration worker heap maximum in MiB.
 
     Returns:
         Lookup identity and execution, or a fresh-only execution when the
         selected installation or dependency set cannot be verified.
 
     Raises:
-        ValueError: A preview-only setting or invalid option was supplied.
+        ValueError: An invalid option was supplied.
         TypeError: A source option has an invalid type.
     """
     request = _request(job, None)
-    fresh = functools.partial(_execute, request, None)
+    defaults = tracer.SessionOptions(worker_heap_mib=worker_heap_mib)
+    fresh = functools.partial(_execute, request, defaults)
     environment = os.environ.copy()
     home = environment.get("JAVA_HOME")
     if (
@@ -212,7 +267,9 @@ def prepare(
         if sources is None:
             return None, fresh
         jdk = pathlib.Path(home).resolve(strict=True)
-        settings = tracer.SessionOptions(jdk_home=jdk)
+        settings = tracer.SessionOptions(
+            jdk_home=jdk, worker_heap_mib=worker_heap_mib
+        )
         suffix = ".exe" if os.name == "nt" else ""
         library = {
             "win32": "bin/server/jvm.dll",

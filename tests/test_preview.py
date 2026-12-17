@@ -682,7 +682,7 @@ class PreviewTest(unittest.TestCase):
         self.assertEqual(codevis.breakpoints(job).failure, "source_limit")
         self.launch.assert_not_called()
         self.launch.side_effect = subprocess.TimeoutExpired("java", 2)
-        options = codevis.TraceOptions(timeout_ms=2000, heap_mib=256)
+        options = codevis.TraceOptions(timeout_ms=2000, compiler_heap_mib=256)
         result = codevis.breakpoints(_MAIN, options=options)
         self.assertEqual(result.failure, "timeout")
         self.assertEqual(self.launch.call_args.kwargs["timeout"], 2)

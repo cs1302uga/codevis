@@ -177,6 +177,124 @@ class FreshExport(unittest.TestCase):
                         {**expected, name: None},
                     )
 
+    def test_heap_migration(self) -> None:
+        """Rejects both retired spellings before touching any job resources."""
+        with (
+            mock.patch.object(cli, "_destination") as destination,
+            mock.patch.object(_cache, "prepare") as prepare,
+            mock.patch("subprocess.Popen", side_effect=AssertionError),
+            mock.patch.object(tracer, "Session") as session,
+        ):
+            for command in ("trace", "visualize", "breakpoints"):
+                for flags in (
+                    ["--heap-mib", "256"],
+                    ["--compiler-heap-mib=512", "--heap-mib=256"],
+                ):
+                    notices = io.StringIO()
+                    with (
+                        self.subTest(command=command, flags=flags),
+                        mock.patch.object(
+                            sys,
+                            "argv",
+                            ["codevis", command, "Demo.java", *flags],
+                        ),
+                        contextlib.redirect_stderr(notices),
+                        self.assertRaises(SystemExit) as raised,
+                    ):
+                        cli.main(tracer=_standalone.trace)
+                    self.assertEqual(raised.exception.code, 2)
+                    message = notices.getvalue()
+                    self.assertIn("--heap-mib is retired", message)
+                    self.assertIn("--compiler-heap-mib", message)
+                    for role in ("worker", "guest"):
+                        self.assertEqual(
+                            f"--{role}-heap-mib" in message,
+                            command != "breakpoints",
+                        )
+            destination.assert_not_called()
+            prepare.assert_not_called()
+            session.assert_not_called()
+
+    def test_heap_flags(self) -> None:
+        """Forwards distinct maxima and preserves arguments after --."""
+        guest_args = [
+            "--heap-mib",
+            "256",
+            "--guest-heap-mib=512",
+            "--worker-heap-mib",
+            "128",
+            "--compiler-heap-mib=768",
+        ]
+        for command in ("trace", "visualize"):
+            for guest in (256, "jvm-default"):
+                argv = [
+                    "codevis",
+                    command,
+                    "Demo.java",
+                    "--no-source-discovery",
+                    "--compiler-heap-mib=768",
+                    "--worker-heap-mib",
+                    "384",
+                    "--guest-heap-mib",
+                    str(guest),
+                    "--",
+                    *guest_args,
+                ]
+                with (
+                    self.subTest(command=command, guest=guest),
+                    mock.patch.object(sys, "argv", argv),
+                    contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO())),
+                    contextlib.redirect_stderr(io.StringIO()),
+                    mock.patch.object(tracer, "Session") as session,
+                ):
+                    submit = session.return_value.__enter__.return_value.trace
+                    submit.return_value = _job()
+                    self.assertEqual(cli.main(tracer=_standalone.trace), 0)
+                request = submit.call_args.args[0]
+                self.assertEqual(request.args, tuple(guest_args))
+                settings = session.call_args.args[0].resolve(request.options)
+                self.assertEqual(settings["compiler_heap_mib"], 768)
+                self.assertEqual(settings["guest_heap_mib"], guest)
+                self.assertEqual(settings["worker_heap_mib"], 384)
+                self.assertNotIn("worker_heap_mib", request.options.values)
+
+    def test_compiler_heap(self) -> None:
+        """Discovery submits only the compiler and source settings."""
+        output = io.BytesIO()
+        with (
+            mock.patch.object(tracer, "Session") as session,
+            contextlib.redirect_stderr(io.StringIO()),
+            contextlib.redirect_stdout(io.TextIOWrapper(output)),
+        ):
+            engine = session.return_value.__enter__.return_value
+            engine.breakpoints.return_value = (tracer.Location("Demo.java", 3),)
+            argv = [
+                "codevis",
+                "breakpoints",
+                "Demo.java",
+                "--no-source-discovery",
+                "--compiler-heap-mib=768",
+            ]
+            with mock.patch.object(sys, "argv", argv):
+                self.assertEqual(cli.main(tracer=_standalone.trace), 0)
+            self.assertEqual(output.getvalue().strip(), b"Demo.java:3")
+            request = engine.breakpoints.call_args.args[0]
+            self.assertEqual(request.options.values["compiler_heap_mib"], 768)
+            self.assertNotIn("guest_heap_mib", request.options.values)
+            for invalid in (
+                "--guest-heap-mib=512",
+                "--worker-heap-mib=512",
+                "--compiler-heap-mib=jvm-default",
+            ):
+                with (
+                    mock.patch.object(sys, "argv", [*argv, invalid]),
+                    self.assertRaises(SystemExit) as raised,
+                ):
+                    cli.main(tracer=_standalone.trace)
+                self.assertEqual(raised.exception.code, 2)
+            engine.breakpoints.assert_called_once()
+            engine.trace.assert_not_called()
+
     def test_invalid_limits(self) -> None:
         """Rejects malformed budgets and zero heaps before dispatch."""
         with (
@@ -188,7 +306,9 @@ class FreshExport(unittest.TestCase):
                 for flag in (
                     "--timeout-ms=-1",
                     "--max-elements=bad",
-                    "--heap-mib=0",
+                    "--guest-heap-mib=0",
+                    "--worker-heap-mib=jvm-default",
+                    "--compiler-heap-mib=-1",
                 ):
                     with (
                         self.subTest(command=command, flag=flag),
@@ -489,6 +609,88 @@ class StandaloneReuse(unittest.TestCase):
         self.assertFalse(self._trace(self.job).cached)
         self.assertTrue(self._trace(self.job).cached)
         self.assertEqual(self.submit.call_count, 5)
+
+    def test_heap_options(self) -> None:
+        """Explains retired and misplaced options before any submission."""
+        for overrides in (
+            {"heap_mib": 256},
+            {"guest_heap_mib": 256, "heap_mib": 256},
+        ):
+            with self.assertRaisesRegex(
+                TypeError,
+                "heap_mib is retired.*guest_heap_mib.*compiler_heap_mib"
+                ".*TraceOptions.*worker_heap_mib.*Session only",
+            ):
+                codevis.TraceOptions(**cast(_jobs._Overrides, overrides))
+        with self.assertRaisesRegex(TypeError, "worker_heap_mib on Session"):
+            codevis.TraceOptions(
+                **cast(_jobs._Overrides, {"worker_heap_mib": 512})
+            )
+        for invalid in (None, True, 0, -1, 2**31, 1.5, "512", "jvm-default"):
+            for name in (
+                "guest_heap_mib",
+                "compiler_heap_mib",
+                "worker_heap_mib",
+            ):
+                if name == "guest_heap_mib" and invalid == "jvm-default":
+                    continue
+                overrides = cast(_jobs._Overrides, {name: invalid})
+                with self.assertRaisesRegex(ValueError, name):
+                    codevis.Session(tracer=_standalone.trace, **overrides)
+                if name != "worker_heap_mib":
+                    with self.assertRaisesRegex(ValueError, name):
+                        codevis.TraceOptions(**overrides)
+        self.standalone.assert_not_called()
+
+    def test_heap_inheritance(self) -> None:
+        """Restores independent job limits and shares only equal cache keys."""
+        automatic = dataclasses.replace(
+            self.job, options=codevis.TraceOptions(guest_heap_mib="jvm-default")
+        )
+        restored = dataclasses.replace(
+            self.job, options=codevis.TraceOptions(compiler_heap_mib=512)
+        )
+        explicit = dataclasses.replace(
+            self.job,
+            options=codevis.TraceOptions(
+                compiler_heap_mib=768, guest_heap_mib=256
+            ),
+        )
+        with codevis.Session(
+            tracer=_standalone.trace,
+            cache="reuse",
+            cache_dir=self.root,
+            worker_heap_mib=384,
+            compiler_heap_mib=768,
+            guest_heap_mib=256,
+        ) as session:
+            for job, compiler, guest in (
+                (self.job, 768, 256),
+                (automatic, 768, "jvm-default"),
+                (restored, 512, 256),
+            ):
+                self.assertFalse(session.trace(job).cached)
+                request = self.submit.call_args.args[0]
+                settings = self.standalone.call_args.args[0].resolve(
+                    request.options
+                )
+                self.assertEqual(settings["guest_heap_mib"], guest)
+                self.assertEqual(settings["compiler_heap_mib"], compiler)
+                self.assertEqual(settings["worker_heap_mib"], 384)
+            self.assertTrue(session.trace(explicit).cached)
+            self.assertTrue(session.trace(self.job).cached)
+            with self.assertRaisesRegex(ValueError, "guest_heap_mib"):
+                session.breakpoints(automatic)
+        self.assertFalse(self._trace(explicit).cached)
+        self.assertTrue(self._trace(explicit).cached)
+        self.assertEqual(self.submit.call_count, 4)
+        with (
+            codevis.Session(cache="reuse", cache_dir=self.root) as preview,
+            mock.patch.object(_cache, "prepare") as prepare,
+        ):
+            with self.assertRaisesRegex(ValueError, "heaps must match"):
+                preview.trace_all((self.job, explicit))
+            prepare.assert_not_called()
 
     def test_session_budgets(self) -> None:
         """Resolves independent inherited, disabled and restored job limits."""

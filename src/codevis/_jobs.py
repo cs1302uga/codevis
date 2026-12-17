@@ -30,7 +30,14 @@ class _Budgets(TypedDict, total=False):
     max_threads: int | None
 
 
-def _validate_budgets(budgets: _Budgets) -> None:
+class _Overrides(_Budgets, total=False):
+    """Job settings which inherit independently from a session."""
+
+    compiler_heap_mib: int
+    guest_heap_mib: int | Literal["jvm-default"]
+
+
+def _validate_overrides(budgets: _Overrides) -> None:
     """Rejects unknown or invalid overrides before session work.
 
     Args:
@@ -40,14 +47,27 @@ def _validate_budgets(budgets: _Budgets) -> None:
         TypeError: An unknown budget was supplied.
         ValueError: A finite budget is outside the positive Java range.
     """
+    if "heap_mib" in budgets:
+        raise TypeError(
+            "heap_mib is retired. Set guest_heap_mib and compiler_heap_mib "
+            "on TraceOptions or Session, and worker_heap_mib on Session only."
+        )
     for name, limit in budgets.items():
-        if name not in _Budgets.__annotations__:
-            raise TypeError(f"Unknown tracing budget: {name}")
-        if limit is not None and (
-            type(limit) is not int or not 0 < limit < 2**31
+        if name == "worker_heap_mib":
+            raise TypeError("Set worker_heap_mib on Session only")
+        if name not in _Overrides.__annotations__:
+            raise TypeError(f"Unknown tracing option: {name}")
+        if name in _Budgets.__annotations__ and limit is None:
+            continue
+        if (
+            name == "guest_heap_mib"
+            and isinstance(limit, str)
+            and limit == "jvm-default"
         ):
+            continue
+        if type(limit) is not int or not 0 < limit < 2**31:
             raise ValueError(
-                f"{name} must be a positive 32-bit integer or None"
+                f"{name} requires a positive 32-bit integer for a numeric limit"
             )
 
 
@@ -72,7 +92,9 @@ class TraceOptions:
         max_snapshot_bytes: Bytes per snapshot where supported.
         max_frames: Frame budget for multithread capture only.
         max_threads: Thread budget for multithread capture only.
-        heap_mib: Maximum heap in MiB for each preview JVM.
+        compiler_heap_mib: Compiler heap maximum in MiB, default 512.
+        guest_heap_mib: Guest maximum in MiB or "jvm-default" for Java
+            sizing. The preview needs equal numeric heaps when tracing.
     """
 
     source_roots: Sequence[PathInput] = ()
@@ -87,21 +109,22 @@ class TraceOptions:
     max_snapshot_bytes: int | None = 8 * 1024 * 1024
     max_frames: int | None = 512
     max_threads: int | None = 64
-    heap_mib: int = 512
+    compiler_heap_mib: int = 512
+    guest_heap_mib: int | Literal["jvm-default"] = 512
 
     def __init__(
         self,
         *,
         source_roots: Sequence[PathInput] = (),
-        heap_mib: int = 512,
-        **budgets: Unpack[_Budgets],
+        **budgets: Unpack[_Overrides],
     ) -> None:
         """Copies paths and retains only explicitly supplied budget overrides.
 
         Args:
             source_roots: Search directories in resolution order.
-            heap_mib: Positive preview JVM heap in MiB.
-            **budgets: Positive finite limits or None to disable one limit.
+            **budgets: Tracing limits and compiler or guest heap overrides.
+                None disables one tracing limit. Only the guest heap accepts
+                "jvm-default". Set worker_heap_mib on Session.
 
         Raises:
             TypeError: A single path or an unknown option was supplied.
@@ -110,17 +133,14 @@ class TraceOptions:
         if isinstance(source_roots, (str, bytes, os.PathLike)):
             raise TypeError("Pass source_roots as a sequence of directories")
         roots = tuple(pathlib.Path(root) for root in source_roots)
-        if type(heap_mib) is not int or not 0 < heap_mib < 2**31:
-            raise ValueError("heap_mib must be a positive 32-bit integer")
-        _validate_budgets(budgets)
+        _validate_overrides(budgets)
         object.__setattr__(self, "source_roots", roots)
-        object.__setattr__(self, "heap_mib", heap_mib)
         # Omitted attributes read their class defaults. Instance attributes
         # preserve an explicit choice even when it equals that default.
         for name, limit in budgets.items():
             object.__setattr__(self, name, limit)
 
-    def _resolve(self, defaults: _Budgets) -> TraceOptions:
+    def _resolve(self, defaults: _Overrides) -> TraceOptions:
         """Fills omitted limits without modifying the caller's overrides.
 
         Args:

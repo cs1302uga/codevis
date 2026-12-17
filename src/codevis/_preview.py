@@ -293,7 +293,7 @@ def _adapt(
             [str(pathlib.Path(p).resolve()) for p in job.options.source_roots]
         ),
         limits=json.dumps(
-            dict(limits, heapMiB=job.options.heap_mib), sort_keys=True
+            dict(limits, heapMiB=job.options.compiler_heap_mib), sort_keys=True
         ),
     )
     trace = dataclasses.replace(
@@ -346,7 +346,7 @@ def _engine(
     env = os.environ.copy()
     for key in ("CLASSPATH", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"):
         env.pop(key, None)
-    env["JAVA_TOOL_OPTIONS"] = f"-Xmx{options.heap_mib}m"
+    env["JAVA_TOOL_OPTIONS"] = f"-Xmx{options.compiler_heap_mib}m"
     notice = f"Picked up JAVA_TOOL_OPTIONS: {env['JAVA_TOOL_OPTIONS']}\n"
     return java, jar, roots, env, notice
 

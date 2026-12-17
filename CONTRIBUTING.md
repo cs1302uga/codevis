@@ -56,8 +56,8 @@ raise SystemExit(cli.main(tracer=_standalone.trace))' \
   trace Main.java --format modern -o run.json
 ```
 
-This internal path exercises fresh `trace` and `visualize` jobs. Keep the
-cache off and omit the preview's shared heap flag. Use the same inputs
+This internal path exercises `breakpoints`, `trace` and `visualize`.
+For fresh delivery, keep the cache off. Use the same inputs
 and limits for native, modern, SVG and PNG delivery. Check the v1 document
 against the submitted job, including final output, stopped runs and
 compile failures. Use an independent side effect to verify that refused
@@ -69,6 +69,12 @@ Python `None` with CLI zero on both commands for each limit. With reuse
 enabled, check that matching effective limits hit the same entry and
 that restoring a finite value forces a miss. Use a bounded guest and an
 external watchdog to test cancellation with the tracing deadline off.
+
+Check [JVM heaps](docs/preview.md#choose-jvm-heaps) with distinct role
+limits on both pinned JDKs. Compare the actual launches with the Python
+requests and CLI flags. Verify that `jvm-default` removes only the guest
+cap and discovery starts only the compiler. Check both spellings of the
+retired flag before any cache or destination access and after `--`.
 
 For [cached delivery](docs/java-results.md#deliver-a-cached-java-trace),
 use the same internal adapter with `JAVA_HOME` set to a pinned JDK and
