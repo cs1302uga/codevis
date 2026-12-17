@@ -11,6 +11,22 @@ before integration with a real tracer. Repeat these checks with the
 [standalone tracer](../CONTRIBUTING.md#java-tracer-development) to verify
 that its results carry the same meanings.
 
+## Deliver a fresh Java trace
+
+The [standalone integration check](../CONTRIBUTING.md#fresh-java-delivery)
+uses the same execution settings for native traces, modern JSON and
+images. The installed command still uses the [preview](preview.md).
+
+For a fresh standalone run, the root package keeps one adapted trace
+and the original job facts. Native delivery writes the trace. Modern
+delivery combines the two into a [v1 result](modern-java.md#modern-v1-result-envelopes).
+A failed compilation returns status 1 and a modern result with a null
+trace. A missed breakpoint can leave an empty sequence with useful output.
+
+If the writer refuses the result or delivery fails, the command reports
+status 3 and attempts [native recovery](adr/0002-rendering-eligibility-and-recovery.md#recovery)
+when a recording exists. Recovery never starts another guest.
+
 ## Export a saved Java trace
 
 Use the integrated `codevis` package when you want to save a native

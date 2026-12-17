@@ -256,6 +256,27 @@ def export_java(
         or hashlib.sha256(encoded).digest() != receipt._digest
     ):
         raise tracer.ExportError("Edited recording invalidates job counters")
+    return encode(trace, receipt._facts, format)
+
+
+def encode(
+    trace: core.Trace | None, facts: tracer.Result, format_name: str
+) -> bytes:
+    """Combines a native recording with the same job's display facts.
+
+    Args:
+        trace: Adapted or reloaded observations, absent before capture.
+        facts: Original result with the capture removed.
+        format_name: Requested v1 writer.
+
+    Returns:
+        One complete result envelope, including pre-guest failures.
+
+    Raises:
+        tracer.ExportError: The observations cannot be represented.
+    """
+    if trace is None:
+        return tracer.dumps(facts, format=format_name)
     cursor = trace.final_input
     recording = tracer.Capture(
         steps=tuple(map(_step, trace.steps)),
@@ -268,9 +289,9 @@ def export_java(
         multithread=trace.multithread,
     )
     outcome = trace.guest_outcome
-    result = receipt._facts._replace(
+    result = facts._replace(
         capture=recording,
         guest_outcome=(outcome.kind, outcome.exception_type),
         guest_exit_code=outcome.exit_code,
     )
-    return tracer.dumps(result, format=format)
+    return tracer.dumps(result, format=format_name)

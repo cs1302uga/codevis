@@ -9,6 +9,7 @@ from collections.abc import Callable, Sequence
 from typing import Literal, Protocol, cast
 
 import codevis_core as core
+import codevis_tracer_java as java
 
 type PathInput = str | os.PathLike[str]
 
@@ -237,6 +238,9 @@ class TraceResult:
         default=None, kw_only=True
     )
     _modern: bytes | None = dataclasses.field(default=None, repr=False)
+    _java_facts: java.Result | None = dataclasses.field(
+        default=None, repr=False, kw_only=True
+    )
 
 
 type Tracer = Callable[[Job], TraceResult]

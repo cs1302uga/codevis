@@ -35,7 +35,7 @@
           - "tests/test_release.py"
           - "tests/test_workspace.py"
           - "tests/integration/installed.py"
-          - "tests/test_preview*.py"  # Root wheel checks include saved Java exports.
+          - "tests/test_preview*.py"  # Fresh and saved Java exports.
           - "tests/test_workflow.py"
           - "packages/tracer-java/tests/test_standalone.py"  # Live JDK matrix.
           - "packages/tracer-java/tests/test_export.py"  # Result saves and display envelopes.

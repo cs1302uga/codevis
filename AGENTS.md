@@ -46,7 +46,9 @@ engine for breakpoint discovery and tracing. Start with the
   the installed suite on both pinned Temurin builds. Keep the concurrent
   label test on the default analysis timeout. Verify
   [standalone saves](docs/standalone-java.md#save-a-standalone-result)
-  after session close, including jobs without a capture. Check both
+  after session close, including jobs without a capture. Exercise
+  [fresh CLI delivery](CONTRIBUTING.md#fresh-java-delivery) through the
+  supplied tracer before changing the preview default. Check both
   [result envelopes](docs/standalone-java.md#version-1-result-envelopes)
   against independent inputs without rerunning the guest. Preserve
   [retained positions and stream prefixes](docs/standalone-java.md#single-stack-steps)
