@@ -298,6 +298,78 @@ class Envelope(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "reference"):
                 _export.envelope(result, format_name=format_name)
 
+    def test_lambda_fields(self) -> None:
+        """Distinguishes unreported, empty and observed lambda fields."""
+        result = _recording()
+        method = "int getAsInt() {\n    return n;\n}"
+        objects = {"7": ("lambda", "lambda", method, None)}
+        step = types.SimpleNamespace(
+            threads=(("1", (("0", "main", {}, "Run.java", 3),)),),
+            statics={"Run.fn": ("declared", "Object", True, ("ref", "7"))},
+            objects=objects,
+            visible_chunks=(1, 0),
+            input=("exact", 2, "utf16"),
+            cause=("line_step",),
+        )
+        result.capture.steps = (step,)
+        result.context.counters.update(
+            snapshotsCaptured=1, snapshotsRetained=1, retainedBytes=500
+        )
+        original = copy.deepcopy(result)
+        with mock.patch("subprocess.Popen", side_effect=AssertionError):
+            for format_name in (*_FORMATS, *_FORMATS[::-1]):
+                encoded = _export.envelope(result, format_name=format_name)
+                self.assertEqual(result, original)
+                trace = json.loads(encoded)["trace"]
+                if format_name == "modern":
+                    self.assertEqual(
+                        trace["steps"][0]["heap"]["7"],
+                        {
+                            "id": 7,
+                            "kind": "lambda",
+                            "type": "lambda",
+                            "sam": method,
+                            "fields": None,
+                            "value": None,
+                            "elements": None,
+                        },
+                    )
+                else:
+                    row = trace["trace"][0]
+                    self.assertEqual(row["heap"]["7"], ["JAVA_LAMBDA", method])
+                    self.assertEqual(row["heap_attrs"]["7"], {"type": "lambda"})
+
+            binding = ("declared", "Object", True, ("ref", "7"))
+            field = {
+                "name": "self",
+                "type": "Object",
+                "final": True,
+                "value": {"ref": 7},
+            }
+            for bindings, expected in (({}, []), ({"self": binding}, [field])):
+                objects["7"] = ("lambda", "lambda", method, bindings)
+                encoded = _export.envelope(result, format_name="modern")
+                record = json.loads(encoded)["trace"]["steps"][0]["heap"]["7"]
+                self.assertEqual(record["fields"], expected)
+                self.assertEqual(record["sam"], method)
+                with self.assertRaises(ValueError):
+                    _export.envelope(result, format_name="pytutor")
+
+            missing = ("declared", "Object", False, ("ref", "missing"))
+            for invalid in (
+                ("lambda", "", method, None),
+                ("lambda", "lambda", " \t", None),
+                ("lambda", "lambda", None, None),
+                ("lambda", "lambda", method),
+                ("lambda", "lambda", method, ()),
+                ("lambda", "lambda", method, {"other": missing}),
+                ("unavailable", "lambda"),
+            ):
+                objects["7"] = invalid
+                for format_name in _FORMATS:
+                    with self.assertRaises(ValueError):
+                        _export.envelope(result, format_name=format_name)
+
     def test_collection_references(self) -> None:
         """Keeps cycles and key identity without interpreting display text."""
         result = _recording()
@@ -796,6 +868,98 @@ class Envelope(unittest.TestCase):
 
 class Live(unittest.TestCase):
     """Checks the recorded facts of independent standalone jobs."""
+
+    def test_lambda_aliases(self) -> None:
+        """Keeps method text separate from a bound receiver across stops."""
+        source = """import java.util.function.*;
+public class Functions {
+    public static void main(String[] args) {
+        int add = args.length + 3;
+        IntUnaryOperator change = x -> x + add;
+        Object alias = change;
+        String title = "book";
+        IntSupplier bound = title::length;
+        System.out.print(change.applyAsInt(2));
+        System.out.print(bound.getAsInt());
+    }
+}
+"""
+        jobs = tuple(
+            java.Job.from_text(
+                source,
+                options=java.TraceOptions(
+                    breakpoints=(9, 10), max_snapshots=snapshot_limit
+                ),
+            )
+            for snapshot_limit in (None, 1)
+        )
+        with java.Session(java.SessionOptions(max_jvms=2)) as session:
+            results = session.trace_all(jobs)
+        method = "int applyAsInt(int x) {\n    return x + add;\n}"
+        for result, lines, reason in zip(
+            results, ([9, 10], [9]), (None, "snapshot_limit"), strict=True
+        ):
+            self.assertEqual(result.reason, reason, result.diagnostics)
+            assert result.capture is not None
+            bindings = result.capture.steps[0].threads[0][1][-1][2]
+            lambda_id = bindings["change"][3][1]
+            bound_id = bindings["bound"][3][1]
+            title_id = int(bindings["title"][3][1])
+            modern = json.loads(_export.envelope(result, format_name="modern"))
+            tutor = json.loads(_export.envelope(result, format_name="pytutor"))
+            for document in (modern, tutor):
+                self.assertIs(document["complete"], reason is None)
+                self.assertEqual(document["stopReason"], reason)
+                self.assertEqual(
+                    document["stdout"], "54" if reason is None else "5"
+                )
+            for line, row, legacy in zip(
+                lines,
+                modern["trace"]["steps"],
+                tutor["trace"]["trace"],
+                strict=True,
+            ):
+                self.assertEqual((row["line"], legacy["line"]), (line, line))
+                slots = {
+                    local["name"]: local["value"]
+                    for local in row["callStack"][-1]["locals"]
+                }
+                encoded = legacy["stack_to_render"][-1]["encoded_locals"]
+                for name, target in (
+                    ("change", int(lambda_id)),
+                    ("alias", int(lambda_id)),
+                    ("bound", int(bound_id)),
+                    ("title", title_id),
+                ):
+                    self.assertEqual(slots[name], {"ref": target})
+                    self.assertEqual(encoded[name], ["REF", target])
+                function = row["heap"][lambda_id]
+                self.assertEqual(function["kind"], "lambda")
+                self.assertEqual(function["sam"], method)
+                self.assertIsNone(function["fields"])
+                self.assertEqual(
+                    legacy["heap"][lambda_id], ["JAVA_LAMBDA", method]
+                )
+                receiver = row["heap"][bound_id]
+                self.assertEqual(receiver["kind"], "object")
+                self.assertIsNone(receiver["sam"])
+                (field,) = receiver["fields"]
+                self.assertEqual(field["name"], "arg$1")
+                self.assertEqual(field["type"], "java.lang.String")
+                self.assertIs(field["final"], True)
+                self.assertEqual(field["value"], {"ref": title_id})
+                self.assertEqual(
+                    legacy["heap_attrs"][bound_id],
+                    {"type": ["java.lang.String"]},
+                )
+                self.assertEqual(
+                    legacy["heap"][bound_id],
+                    [
+                        "INSTANCE",
+                        "java.util.function.IntSupplierλ",
+                        ["arg$1", ["REF", title_id]],
+                    ],
+                )
 
     def test_collection_order(self) -> None:
         """Exports each set and map in the order observed at that stop."""
