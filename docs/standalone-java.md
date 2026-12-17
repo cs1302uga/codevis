@@ -265,9 +265,17 @@ stores `17` in the heap record's `value` with `kind: "box"`. Python Tutor
 stores it in an instance field named `value` with primitive type `int`.
 Two distinct wrappers keep separate IDs even when their values are equal.
 
-Python Tutor always displays a string instance as `String`. Its
+By default, Python Tutor displays a string instance as `String`. Its
 `heap_attrs` entry keeps the recorded type, either `java.lang.String`
 or `String`. Modern v1 uses that recorded type on the heap entry itself.
+
+The internal envelope writer accepts `should_inline_strings=True` for
+Python Tutor. Each reference to a string becomes its text, including
+references in fields, arrays, sets and map keys or values. The writer
+leaves the type entries in `heap_attrs` and removes the string instances
+from `heap`. Two distinct strings with equal text now look identical.
+Keep the default to see which bindings share a string. The option leaves
+the typed result and modern output unchanged.
 
 For a [reconstructed lambda](#lambdas-and-method-references), modern v1
 stores the method text in `sam` with `kind: "lambda"`. Unreported fields

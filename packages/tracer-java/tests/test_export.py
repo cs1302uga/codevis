@@ -300,6 +300,56 @@ class Envelope(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "reference"):
                 _export.envelope(result, format_name=format_name)
 
+    def test_inline_strings(self) -> None:
+        """Resolves inline text only from the current snapshot."""
+        result = _recording()
+        step = types.SimpleNamespace(
+            threads=(("1", (("0", "main", {}, "Run.java", 3),)),),
+            statics={"Run.s": ("declared", "Object", True, ("ref", "text"))},
+            objects={"text": ("string", "String", "😀")},
+            visible_chunks=(1, 0),
+            input=("exact", 2, "utf16"),
+            cause=("line_step",),
+        )
+        result.capture.steps = (step,)
+        result.context.counters.update(
+            snapshotsCaptured=1, snapshotsRetained=1, retainedBytes=500
+        )
+        original = copy.deepcopy(result)
+        with mock.patch("subprocess.Popen", side_effect=AssertionError):
+            default = _export.envelope(result, format_name="pytutor")
+            encoded = _export.envelope(
+                result, format_name="pytutor", should_inline_strings=True
+            )
+            (row,) = json.loads(encoded)["trace"]["trace"]
+            self.assertEqual(row["globals"], {"Run.s": "😀"})
+            self.assertEqual(row["globals_attrs"]["Run.s"]["type"], "Object")
+            self.assertEqual(row["heap"], {})
+            (stored,) = json.loads(default)["trace"]["trace"]
+            self.assertEqual(row["heap_attrs"], stored["heap_attrs"])
+            self.assertEqual(
+                default, _export.envelope(result, format_name="pytutor")
+            )
+            self.assertEqual(result, original)
+            invalid_flag: Any = 1
+            with self.assertRaisesRegex(ValueError, "should_inline_strings"):
+                _export.envelope(
+                    result,
+                    format_name="pytutor",
+                    should_inline_strings=invalid_flag,
+                )
+
+            missing = copy.copy(step)
+            missing.objects = {}
+            result.capture.steps += (missing,)
+            result.context.counters.update(
+                snapshotsCaptured=2, snapshotsRetained=2
+            )
+            with self.assertRaisesRegex(ValueError, "reference"):
+                _export.envelope(
+                    result, format_name="pytutor", should_inline_strings=True
+                )
+
     def test_reader_evidence(self) -> None:
         """Reports only known input prefixes with an opaque reader."""
         result = _recording()
@@ -915,6 +965,95 @@ class Envelope(unittest.TestCase):
 
 class Live(unittest.TestCase):
     """Checks the recorded facts of independent standalone jobs."""
+
+    def test_inline_strings(self) -> None:
+        """Inlines strings through aliases and containers only on request."""
+        source = """import java.util.*;
+public class Words {
+    static String saved = new String("same");
+    String field = saved;
+    public static void main(String[] args) {
+        String first = saved;
+        Object alias = first;
+        String second = new String("same");
+        Object[] both = {first, second, null, ""};
+        Words holder = new Words();
+        LinkedHashSet<String> set = new LinkedHashSet<>();
+        set.add(first);
+        LinkedHashMap<String, String> map = new LinkedHashMap<>();
+        map.put(first, "value");
+        map.put("", null);
+        System.out.print(first == second);
+        System.out.print(first == alias);
+    }
+}
+"""
+        jobs = tuple(
+            java.Job.from_text(
+                source,
+                options=java.TraceOptions(
+                    breakpoints=(16, 17), max_snapshots=snapshot_limit
+                ),
+            )
+            for snapshot_limit in (None, 1)
+        )
+        with java.Session(java.SessionOptions(max_jvms=2)) as session:
+            results = session.trace_all(jobs)
+        for result, lines, reason in zip(
+            results, ([16, 17], [16]), (None, "snapshot_limit"), strict=True
+        ):
+            self.assertEqual(result.reason, reason, result.diagnostics)
+            original = copy.deepcopy(result)
+            inline = _export.envelope(
+                result, format_name="pytutor", should_inline_strings=True
+            )
+            default = _export.envelope(result, format_name="pytutor")
+            self.assertEqual(
+                _export.envelope(result, format_name="modern"),
+                _export.envelope(
+                    result, format_name="modern", should_inline_strings=True
+                ),
+            )
+            self.assertEqual(result, original)
+            document = json.loads(inline)
+            self.assertEqual(document["stopReason"], reason)
+            self.assertIs(document["complete"], reason is None)
+            for line, row, stored in zip(
+                lines,
+                document["trace"]["trace"],
+                json.loads(default)["trace"]["trace"],
+                strict=True,
+            ):
+                self.assertEqual(row["line"], line)
+                frame = row["stack_to_render"][-1]
+                slots = frame["encoded_locals"]
+                refs = stored["stack_to_render"][-1]["encoded_locals"]
+                self.assertEqual(refs["first"], refs["alias"])
+                self.assertNotEqual(refs["first"], refs["second"])
+                self.assertEqual(row["globals"]["Words.saved"], "same")
+                self.assertEqual(
+                    frame["locals_attrs"]["alias"]["type"], "java.lang.Object"
+                )
+                for name in ("first", "alias", "second"):
+                    self.assertEqual(slots[name], "same")
+                self.assertEqual(row["heap_attrs"], stored["heap_attrs"])
+                string_ids = {
+                    key
+                    for key, record in stored["heap"].items()
+                    if record[:2] == ["INSTANCE", "String"]
+                }
+                self.assertEqual(len(string_ids), 4)
+                self.assertEqual(
+                    row["heap"].keys(), stored["heap"].keys() - string_ids
+                )
+                for name, expected in (
+                    ("both", ["LIST", "same", "same", None, ""]),
+                    ("holder", ["INSTANCE", "Words", ["field", "same"]]),
+                    ("set", ["SET", "same"]),
+                    ("map", ["DICT", ["same", "value"], ["", None]]),
+                ):
+                    self.assertEqual(slots[name], refs[name])
+                    self.assertEqual(row["heap"][str(slots[name][1])], expected)
 
     def test_reader_aliases(self) -> None:
         """Preserves two reader identities and excludes unread input."""

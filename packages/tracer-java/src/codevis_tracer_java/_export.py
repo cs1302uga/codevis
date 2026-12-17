@@ -153,7 +153,11 @@ def _stream(stream: _model.Stream, name: str) -> str:
 
 
 def _payload(
-    context: _model.Context, capture: _model.Capture, format_name: str
+    context: _model.Context,
+    capture: _model.Capture,
+    format_name: str,
+    *,
+    should_inline_strings: bool,
 ) -> dict[str, Any]:
     """Builds the source header and preserves the recorded sequence.
 
@@ -161,6 +165,7 @@ def _payload(
         context: Source and input metadata for this recording.
         capture: Recording to export.
         format_name: Either modern or pytutor.
+        should_inline_strings: Whether Python Tutor slots show string text.
 
     Returns:
         A trace payload with the requested format's sequence field.
@@ -198,7 +203,10 @@ def _payload(
     }
     try:
         steps = _steps.sequence(
-            capture, context.stdin, is_modern=format_name == "modern"
+            capture,
+            context.stdin,
+            is_modern=format_name == "modern",
+            should_inline_strings=should_inline_strings,
         )
     except AttributeError as error:
         raise ValueError(f"steps missing field: {error.name}") from error
@@ -209,12 +217,15 @@ def _payload(
     return payload
 
 
-def _document(result: _model.Result, format_name: str) -> dict[str, Any]:
+def _document(
+    result: _model.Result, format_name: str, *, should_inline_strings: bool
+) -> dict[str, Any]:
     """Collects original job facts and one optional recording.
 
     Args:
         result: Recorded disposition and job context.
         format_name: Requested output format.
+        should_inline_strings: Whether Python Tutor slots show string text.
 
     Returns:
         The shared version 1 document.
@@ -266,7 +277,12 @@ def _document(result: _model.Result, format_name: str) -> dict[str, Any]:
     else:
         stdout = _stream(capture.stdout, "stdout")
         stderr = _stream(capture.stderr, "stderr")
-        payload = _payload(context, capture, format_name)
+        payload = _payload(
+            context,
+            capture,
+            format_name,
+            should_inline_strings=should_inline_strings,
+        )
         if result.phase != "trace":
             raise ValueError("capture outside trace phase")
         if capture.completeness not in ("complete", "incomplete", "unknown"):
@@ -319,12 +335,19 @@ def _document(result: _model.Result, format_name: str) -> dict[str, Any]:
     }
 
 
-def envelope(result: _model.Result, *, format_name: str) -> bytes:
+def envelope(
+    result: _model.Result,
+    *,
+    format_name: str,
+    should_inline_strings: bool = False,
+) -> bytes:
     """Serializes a version 1 result without launching a guest.
 
     Args:
         result: Job result or a structurally compatible record.
         format_name: Either modern or pytutor.
+        should_inline_strings: Show string text in Python Tutor slots, losing
+            visible string identity. Modern output always keeps references.
 
     Returns:
         Complete UTF-8 JSON bytes for the supported recording.
@@ -332,8 +355,12 @@ def envelope(result: _model.Result, *, format_name: str) -> bytes:
     Raises:
         ValueError: Required evidence is missing, invalid or unsupported.
     """
+    if type(should_inline_strings) is not bool:
+        raise ValueError("should_inline_strings")
     try:
-        document = _document(result, format_name)
+        document = _document(
+            result, format_name, should_inline_strings=should_inline_strings
+        )
     except AttributeError as error:
         raise ValueError(f"Missing field: {error.name}") from error
     return json.dumps(document, allow_nan=False).encode("utf-8")
