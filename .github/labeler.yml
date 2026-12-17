@@ -35,6 +35,7 @@
           - "tests/test_release.py"
           - "tests/test_workspace.py"
           - "tests/integration/installed.py"
+          - "tests/integration/java_publication.py"
           - "tests/test_preview*.py"  # Java delivery, JVM slots, limits and cache identity.
           - "tests/test_workflow.py"
           - "packages/tracer-java/tests/test_standalone.py"  # Live JDK matrix.
