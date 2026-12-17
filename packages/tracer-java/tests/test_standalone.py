@@ -281,6 +281,80 @@ class Admission(unittest.TestCase):
 class Live(unittest.TestCase):
     """Checks independent trusted guest runs and suspended observations."""
 
+    def test_missing_class_path(self) -> None:
+        """Reports the first missing dependency even if the guest ignores it."""
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            contextlib.chdir(folder),
+            java.Session(java.SessionOptions(max_jvms=1)) as session,
+        ):
+            entries = (pathlib.Path.cwd(), "./absent.jar", "later.jar")
+            library = pathlib.Path("lib")
+            library.touch()
+            wildcard = java.Job.from_text(
+                _SOURCE, options=java.TraceOptions(class_path=("lib/*",))
+            )
+            missing = java.Job.from_text(
+                _SOURCE, options=java.TraceOptions(class_path=entries)
+            )
+            oversized = java.Job.from_text(
+                _SOURCE,
+                options=java.TraceOptions(
+                    class_path=entries, max_source_bytes=1
+                ),
+            )
+            with mock.patch.object(
+                _supervisor, "Process", side_effect=AssertionError("launch")
+            ) as launch:
+                with self.assertRaises(java.DiscoveryError) as failure:
+                    session.breakpoints(missing)
+                single = session.trace(missing)
+                batched, stopped = session.trace_all((missing, oversized))
+                self.assertEqual(
+                    session.trace(wildcard).reason, "class_path_error"
+                )
+                launch.assert_not_called()
+            self.assertEqual(stopped.reason, "source_limit")
+            self.assertIsNone(stopped.context.class_path_error)
+            self.assertEqual(batched, single)
+            library.unlink()
+            library.mkdir()
+            failed, completed = session.trace_all((missing, wildcard))
+            for result in (failure.exception.result, single, failed):
+                self.assertEqual(result.status, "failed")
+                self.assertEqual(result.phase, "compile")
+                self.assertEqual(result.reason, "class_path_error")
+                self.assertIn("./absent.jar", " ".join(result.diagnostics))
+                self.assertIsNone(result.capture)
+                self.assertEqual(result.context.uncaptured_output, ("", ""))
+                self.assertIsNone(result.guest_outcome)
+                self.assertIsNone(result.guest_exit_code)
+                self.assertEqual(
+                    result.context.class_path_error,
+                    {
+                        "entry": "./absent.jar",
+                        "path": str(pathlib.Path.cwd() / "absent.jar"),
+                        "reason": "not_found",
+                    },
+                )
+                self.assertEqual(result.context.limits, _model.LIMITS)
+                self.assertEqual(
+                    result.context.counters,
+                    {
+                        "snapshotsCaptured": 0,
+                        "snapshotsRetained": 0,
+                        "retainedBytes": 0,
+                        "droppedSnapshots": 0,
+                        "elapsedMillis": 0,
+                        "stdoutBytes": None,
+                        "stderrBytes": None,
+                    },
+                )
+            self.assertEqual(completed.status, "completed")
+            self.assertIsNone(completed.context.class_path_error)
+            assert completed.capture
+            self.assertEqual("".join(completed.capture.stdout[0]), "22")
+
     def test_discovery(self) -> None:
         """Discovers line tables without loading submitted classes."""
         source = """public class Probe {

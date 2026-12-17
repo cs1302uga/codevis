@@ -6,6 +6,7 @@ import os
 import pathlib
 import posixpath
 import re
+import stat
 from collections.abc import Callable
 from typing import Any
 
@@ -492,6 +493,37 @@ def program(
     raise _model.StopError(
         "compile_error", "No matching main method in submitted sources"
     )
+
+
+def class_path_error(submission: Submission) -> dict[str, str] | None:
+    """Checks explicit dependencies that javac could silently ignore.
+
+    Args:
+        submission: Original job and its resolved class path.
+
+    Returns:
+        The first missing entry with both path spellings, or None.
+    """
+    options = submission.job.options
+    if options is None:
+        return None
+    entries = options.values.get("class_path", ())
+    for entry, path in zip(
+        entries, submission.options["class_path"], strict=True
+    ):
+        # The Java launcher expands a final wildcard to the directory's JARs.
+        target = path.parent if path.name == "*" else path
+        try:
+            mode = target.stat().st_mode
+            if path.name != "*" or stat.S_ISDIR(mode):
+                continue
+        except FileNotFoundError, NotADirectoryError:
+            pass
+        except OSError:
+            # Leave other filesystem errors to the compiler and launcher.
+            continue
+        return {"entry": str(entry), "path": str(path), "reason": "not_found"}
+    return None
 
 
 def classpath(sub: Submission, output: pathlib.Path) -> str:

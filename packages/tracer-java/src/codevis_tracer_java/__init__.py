@@ -294,6 +294,17 @@ class Session:
                     self._idle_workers.pop().close()
                 self._active += 1
             try:
+                path_error = _source.class_path_error(submission)
+                if self._closed.is_set():
+                    return _failure(_model.StopError("cancelled"), context)
+                if path_error is not None:
+                    return _failure(
+                        _model.StopError(
+                            "class_path_error",
+                            f"Missing class path entry: {path_error['entry']}",
+                        ),
+                        context._replace(class_path_error=path_error),
+                    )
                 with _workspace.directory() as work:
                     classes_dir = _run.compile_java(
                         submission, work, self._java, self._closed
