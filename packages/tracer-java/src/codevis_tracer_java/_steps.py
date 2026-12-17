@@ -1,13 +1,24 @@
-"""Project retained single-stack observations into Java version 1 steps."""
+"""Project retained observations into Java version 1 steps."""
 
 import math
 import struct
 from collections.abc import Iterable, Mapping
+from itertools import chain
 from typing import Any
 
 from codevis_tracer_java import _model
 
 type Row = dict[str, Any]
+
+_THREAD_STATES = (
+    "NEW",
+    "RUNNABLE",
+    "SLEEPING",
+    "BLOCKED",
+    "WAITING",
+    "TERMINATED",
+    "UNKNOWN",
+)
 
 
 def _numbers(identities: Iterable[str]) -> dict[str, int]:
@@ -246,6 +257,7 @@ class _Snapshot:
         objects: Mapping[str, tuple],
         number_by_object: dict[str, int],
         is_modern: bool,
+        is_multithread: bool,
     ) -> None:
         """Keeps only the object table visible at this step.
 
@@ -253,10 +265,12 @@ class _Snapshot:
             objects: Snapshot object records by original ID.
             number_by_object: Recording-wide heap numbers.
             is_modern: Whether to use modern reference records.
+            is_multithread: Whether the recording includes thread context.
         """
         self._objects = objects
         self._number_by_object = number_by_object
         self._is_modern = is_modern
+        self._is_multithread = is_multithread
 
     def _slot(self, slot: tuple) -> Any:
         """Encodes a scalar or reference without expanding its target.
@@ -335,6 +349,14 @@ class _Snapshot:
         for object_id, record in self._objects.items():
             number = self._number_by_object[object_id]
             key = str(number)
+            # Modern v1 represents opaque threads with no reported fields.
+            if self._is_multithread and record in (
+                ("unavailable", "java.lang.Thread"),
+                ("unavailable", "Thread"),
+                ("unavailable", "java.lang.VirtualThread"),
+                ("unavailable", "VirtualThread"),
+            ):
+                record = ("fields", record[1], {})
             if len(record) != 3:
                 raise ValueError("unsupported heap record")
             kind, label, contents = record
@@ -443,6 +465,82 @@ class _Snapshot:
             "is_zombie": False,
         }
 
+    def _stack(
+        self, calls: tuple[_model.Call, ...], number_by_call: dict[str, int]
+    ) -> list[Row]:
+        """Encodes one observed stack in calling order.
+
+        Args:
+            calls: Invocations from oldest to newest.
+            number_by_call: Recording-wide invocation numbers.
+
+        Returns:
+            Frames with only the newest invocation highlighted.
+
+        Raises:
+            ValueError: A frame cannot be represented.
+        """
+        return [
+            self._frame(call, number_by_call[call[0]], index == len(calls))
+            for index, call in enumerate(calls, 1)
+        ]
+
+    def _threads(
+        self, step: _model.Step, number_by_call: dict[str, int], position: int
+    ) -> tuple[tuple[_model.Call, ...], list[Row], Row]:
+        """Encodes all stacks in observation order and identifies the trigger.
+
+        Args:
+            step: One multithread observation.
+            number_by_call: Recording-wide invocation numbers.
+            position: One-based position in the retained sequence.
+
+        Returns:
+            Triggering calls, ordered threads and the triggering row.
+
+        Raises:
+            ValueError: Thread context is inconsistent or a frame is invalid.
+        """
+        triggering_thread_id = getattr(step, "triggering_thread_id", None)
+        details_by_thread = getattr(step, "thread_details", None)
+        calls_by_thread = dict(step.threads)
+        if (
+            len(calls_by_thread) != len(step.threads)
+            or not isinstance(triggering_thread_id, str)
+            or triggering_thread_id not in calls_by_thread
+            or not isinstance(details_by_thread, Mapping)
+            or details_by_thread.keys() != calls_by_thread.keys()
+        ):
+            raise ValueError(f"invalid multithread context at step {position}")
+        thread_by_id = {}
+        for thread_id, calls in step.threads:
+            match details_by_thread[thread_id]:
+                case (str(name), str(state)) if state in _THREAD_STATES:
+                    thread_by_id[thread_id] = {
+                        "id": self._number_by_object[thread_id],
+                        "name": name,
+                        "state": state,
+                        "callStack": self._stack(calls, number_by_call),
+                    }
+                case _:
+                    raise ValueError(
+                        f"invalid thread details at step {position}"
+                    )
+            if state == "TERMINATED" and calls:
+                raise ValueError(
+                    f"terminated thread has frames at step {position}"
+                )
+        if (
+            step.cause == ("thread_death",)
+            and details_by_thread[triggering_thread_id][1] != "TERMINATED"
+        ):
+            raise ValueError(f"invalid thread death at step {position}")
+        return (
+            calls_by_thread[triggering_thread_id],
+            list(thread_by_id.values()),
+            thread_by_id[triggering_thread_id],
+        )
+
     def state(
         self, step: _model.Step, number_by_call: dict[str, int], position: int
     ) -> Row:
@@ -459,14 +557,26 @@ class _Snapshot:
         Raises:
             ValueError: Invalid thread, cause, frame or heap evidence.
         """
-        if len(step.threads) != 1:
-            raise ValueError("single-stack step requires one thread")
-        ((_, calls),) = step.threads
+        threads = None
+        trigger_number = None
+        event = "step_line"
+        if not self._is_multithread:
+            if len(step.threads) != 1:
+                raise ValueError("single-stack step requires one thread")
+            ((_, calls),) = step.threads
+            stack = self._stack(calls, number_by_call)
+        else:
+            calls, threads, triggering_thread = self._threads(
+                step, number_by_call, position
+            )
+            stack = triggering_thread["callStack"]
+            trigger_number = triggering_thread["id"]
         cause = _cause(step.cause, calls, number_by_call)
-        stack = [
-            self._frame(call, number_by_call[call[0]], index == len(calls))
-            for index, call in enumerate(calls, 1)
-        ]
+        if threads is not None:
+            if cause.get("isEntry"):
+                event = "main_exit"
+            elif cause["kind"] in ("exception", "thread_start", "thread_death"):
+                event = cause["kind"]
         method, source_path, line = (
             (calls[-1][1], calls[-1][3], calls[-1][4])
             if calls
@@ -475,7 +585,7 @@ class _Snapshot:
         row: Row = {
             "file": source_path,
             "line": line,
-            "event": "step_line",
+            "event": event,
             **self._heap(),
         }
         statics = self._bindings(step.statics)
@@ -486,8 +596,8 @@ class _Snapshot:
                 callStack=stack,
                 statics=statics,
                 cause=cause,
-                threads=None,
-                triggeringThreadId=None,
+                threads=threads,
+                triggeringThreadId=trigger_number,
             )
         else:
             slots, attributes = _tutor_scope(statics)
@@ -520,24 +630,54 @@ def sequence(
     steps = capture.steps
     if not steps:
         return []
+    thread_ids: Iterable[str] = ()
     if capture.multithread:
-        raise ValueError("populated multithread recordings are unsupported")
+        for position, step in enumerate(steps, 1):
+            match getattr(step, "cause", None):
+                case None | ("unknown",):
+                    raise ValueError(f"unknown cause at step {position}")
+        thread_ids = (
+            thread_id for step in steps for thread_id, _ in step.threads
+        )
     number_by_call = _numbers(
         call[0] for step in steps for _, calls in step.threads for call in calls
     )
-    number_by_object = _numbers(key for step in steps for key in step.objects)
+    number_by_object = _numbers(
+        chain((key for step in steps for key in step.objects), thread_ids)
+    )
     stdin_bytes = stdin.encode("utf-16-le", "surrogatepass")
     rows = []
     returned_ids = set()
+    ended_threads = set()
+    has_entry_returned = False
     previous_stdout_count = previous_stderr_count = 0
     for position, step in enumerate(steps, 1):
-        snapshot = _Snapshot(step.objects, number_by_object, is_modern)
+        snapshot = _Snapshot(
+            step.objects, number_by_object, is_modern, capture.multithread
+        )
         row = snapshot.state(step, number_by_call, position)
-        calls = step.threads[0][1]
-        if any(call[0] in returned_ids for call in calls):
-            raise ValueError(f"returned invocation reused at step {position}")
+        active_ids = set()
+        for thread_id, calls in step.threads:
+            if thread_id in ended_threads:
+                raise ValueError(f"dead thread reused at step {position}")
+            for call_id, *_ in calls:
+                if call_id in returned_ids:
+                    raise ValueError(
+                        f"returned invocation reused at step {position}"
+                    )
+                if capture.multithread and call_id in active_ids:
+                    raise ValueError(f"duplicate invocation at step {position}")
+                active_ids.add(call_id)
+        if capture.multithread and step.cause == ("thread_death",):
+            ended_threads.add(step.triggering_thread_id)
         if step.cause[0] == "method_exit":
             returned_ids.add(step.cause[1])
+            if capture.multithread and step.cause[2]:
+                if has_entry_returned:
+                    raise ValueError(
+                        f"repeated entry return at step {position}"
+                    )
+                has_entry_returned = True
         stdout_count, stderr_count = step.visible_chunks
         row.update(
             stdout=_prefix(capture.stdout[0], stdout_count),
