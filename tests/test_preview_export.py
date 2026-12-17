@@ -4,6 +4,7 @@ import contextlib
 import dataclasses
 import io
 import json
+import os
 import pathlib
 import sys
 import tempfile
@@ -346,6 +347,181 @@ class FreshExport(unittest.TestCase):
                     trace.snapshot(1).input, core.InputCursor(*bound)
                 )
                 self.assertEqual(trace.output("stdout"), "a�")
+
+
+class StandaloneReuse(unittest.TestCase):
+    """Checks real cache decisions with a synthetic JDK and observed sources."""
+
+    def setUp(self) -> None:
+        """Creates a private toolchain and forbids any child process."""
+        self.root = pathlib.Path(
+            self.enterContext(tempfile.TemporaryDirectory())
+        )
+        self.enterContext(
+            mock.patch("subprocess.Popen", side_effect=AssertionError)
+        )
+        self.enterContext(
+            mock.patch.dict(
+                os.environ, {"JAVA_HOME": str(self.root)}, clear=True
+            )
+        )
+        for name in (
+            "release",
+            "bin/java",
+            "bin/javac",
+            "bin/java.exe",
+            "bin/javac.exe",
+            "lib/modules",
+            "lib/server/libjvm.so",
+            "lib/server/libjvm.dylib",
+            "bin/server/jvm.dll",
+            "producer.py",
+            "adapter.py",
+        ):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"original")
+        self.producer = self.root / "producer.py"
+        self.adapter = self.root / "adapter.py"
+        self.enterContext(
+            mock.patch.object(
+                _standalone, "_producer", return_value=[self.producer]
+            )
+        )
+        self.enterContext(
+            mock.patch.object(_standalone, "__file__", str(self.adapter))
+        )
+        session = self.enterContext(mock.patch.object(tracer, "Session"))
+        self.submit = session.return_value.__enter__.return_value.trace
+        self.submit.return_value = _job()
+        self.source = self.root / "Demo.java"
+        code = self.submit.return_value.context.code
+        assert code is not None
+        self.source.write_bytes(code.encode())
+        self.job = codevis.Job.from_file(self.source)
+
+    def _trace(self, job: codevis.Job) -> codevis.TraceResult:
+        """Requests reuse through a new integrated session.
+
+        Args:
+            job: Explicit or discovery-based submission.
+
+        Returns:
+            Result with its cache decision and diagnostics.
+        """
+        return codevis.trace(
+            job, tracer=_standalone.trace, cache="reuse", cache_dir=self.root
+        )
+
+    def test_identity(self) -> None:
+        """Builds, runtime bytes and environment invalidate earlier hits."""
+        first = self._trace(self.job)
+        self.assertIsNotNone(first.cache_identity)
+        self.assertFalse(first.cached)
+        self.assertTrue(self._trace(self.job).cached)
+        self.submit.assert_called_once()
+        for artifact in (
+            self.producer,
+            self.adapter,
+            self.root / "lib/modules",
+        ):
+            with self.subTest(artifact=artifact.name):
+                artifact.write_bytes(b"modified")
+                self.assertFalse(self._trace(self.job).cached)
+                self.assertTrue(self._trace(self.job).cached)
+        os.environ["EXAMPLE"] = "changed"
+        self.assertFalse(self._trace(self.job).cached)
+        self.assertTrue(self._trace(self.job).cached)
+        self.assertEqual(self.submit.call_count, 5)
+
+    def test_changed_build(self) -> None:
+        """Replacing a build during execution prevents publication."""
+        replacement = self.root / "replacement"
+        replacement.write_bytes(self.producer.read_bytes())
+
+        def replace_build(request: tracer.Job) -> tracer.Result:
+            """Swaps the producer file after the initial verification.
+
+            Args:
+                request: Standalone job prepared for execution.
+
+            Returns:
+                A successful recording with matching source text.
+            """
+            self.assertEqual(request.paths, self.job.files)
+            replacement.replace(self.producer)
+            return _job()
+
+        self.submit.side_effect = replace_build
+        result = self._trace(self.job)
+        self.assertIsNotNone(result.trace)
+        self.assertIsNone(result.cache_identity)
+        self.assertIn("Cache write skipped", str(result.diagnostics))
+        self.assertFalse(codevis.inspect_cache(self.root))
+
+    def test_consumed_sources(self) -> None:
+        """Restoring a dependency cannot disguise a different submission."""
+        dependency = self.root / "Helper.java"
+        original = "class Helper {}\r\n"
+        dependency.write_bytes(original.encode())
+        job = codevis.Job.from_files((self.source, dependency))
+        result = _job()
+        assert result.context.sources is not None
+        sources = {**result.context.sources, "Helper.java": original}
+        changed = {**sources, "Helper.java": original.replace("\r\n", "\n")}
+        self.submit.return_value = result._replace(
+            context=result.context._replace(sources=changed)
+        )
+        mismatch = self._trace(job)
+        self.assertIsNotNone(mismatch.trace)
+        self.assertIsNone(mismatch.cache_identity)
+        self.assertIn("Cache write skipped", str(mismatch.diagnostics))
+        self.assertFalse(codevis.inspect_cache(self.root))
+
+        self.submit.return_value = result._replace(
+            context=result.context._replace(sources=sources)
+        )
+        self.assertFalse(self._trace(job).cached)
+        self.assertTrue(self._trace(job).cached)
+        dependency.write_bytes(changed["Helper.java"].encode())
+        self.assertFalse(self._trace(job).cached)
+        self.assertEqual(self.submit.call_count, 3)
+
+    def test_single_submission(self) -> None:
+        """Single-file markers use the original text, including separators."""
+        result = _job()
+        assert result.context.code is not None
+        bundle = "// --- Demo.java ---\n" + result.context.code
+        self.submit.return_value = result._replace(
+            context=result.context._replace(code=bundle)
+        )
+        job = codevis.Job.from_text(bundle)
+        self.assertFalse(self._trace(job).cached)
+        self.assertTrue(self._trace(job).cached)
+        self.source.write_bytes(bundle.encode())
+        self.assertFalse(self._trace(self.job).cached)
+        self.assertTrue(self._trace(self.job).cached)
+        self.assertEqual(self.submit.call_count, 2)
+
+    def test_bypass(self) -> None:
+        """Discovery and unverified tools execute without trusting a hit."""
+        self.assertIsNotNone(self._trace(self.job).cache_identity)
+        discovery = dataclasses.replace(
+            self.job, options=codevis.TraceOptions(source_roots=(self.root,))
+        )
+        self.assertIn("Cache bypassed", str(self._trace(discovery).diagnostics))
+        with mock.patch.dict(os.environ, {"JDK_JAVAC_OPTIONS": "@extra"}):
+            self.assertIn(
+                "Cache bypassed", str(self._trace(self.job).diagnostics)
+            )
+        self.producer.unlink()
+        self.assertIn("Cache bypassed", str(self._trace(self.job).diagnostics))
+        with mock.patch.object(
+            _standalone, "prepare", side_effect=AssertionError
+        ):
+            fresh = codevis.trace(self.job, tracer=_standalone.trace)
+        self.assertIsNone(fresh.cache_identity)
+        self.assertEqual(self.submit.call_count, 5)
 
 
 class CachedExport(unittest.TestCase):

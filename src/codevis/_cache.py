@@ -16,7 +16,7 @@ from typing import Literal
 import codevis_tracer_java as java
 from codevis_core import GuestOutcome, native
 
-from codevis import _jobs, _preview
+from codevis import _jobs, _preview, _standalone
 
 if os.name == "nt":
     import msvcrt
@@ -357,6 +357,8 @@ def _prepare(
         identity, execute = _preview.prepare(
             job, should_identify=root is not None
         )
+    elif tracer is _standalone.trace and root is not None:
+        identity, execute = _standalone.prepare(job)
     else:
         execute = functools.partial(tracer, job)
         if root is None:
