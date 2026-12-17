@@ -3347,6 +3347,28 @@ public class Mixed {
                 result.capture.final_input, ("upper_bound", 9, "byte")
             )
 
+    def test_input_rewind(self) -> None:
+        """A rewind after the last hit invalidates only the final cursor."""
+        source = """import java.io.*;
+import java.nio.charset.StandardCharsets;
+public class Rewind {
+    public static void main(String[] args) throws Exception {
+        var reader = new BufferedReader(
+            new InputStreamReader(System.in, StandardCharsets.UTF_8));
+        reader.readLine();
+        new FileInputStream(FileDescriptor.in).getChannel().position(0);
+    }
+}
+"""
+        result = java.trace(
+            source, stdin="a\nb", options=java.TraceOptions(breakpoints=(8,))
+        )
+        self.assertEqual(result.status, "completed", result.diagnostics)
+        assert result.capture
+        (step,) = result.capture.steps
+        self.assertEqual(step.input, ("exact", 2, "utf16"))
+        self.assertEqual(result.capture.final_input, ("unknown", None, None))
+
     def test_input_bound(self) -> None:
         """Keeps buffered byte bounds separate from logical reads."""
         source = """public class Fetch {

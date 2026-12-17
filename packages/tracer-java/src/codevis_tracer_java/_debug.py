@@ -27,7 +27,6 @@ class Recording:
         exception: Observed uncaught exception type.
         exit_due_seconds: Fallback expiry on the monotonic clock.
         has_started: Whether the VM start event arrived.
-        has_suspended_input: Whether the pending line confirms the last read.
     """
 
     def __init__(
@@ -44,7 +43,8 @@ class Recording:
             program: Compiled submitted code.
             options: Effective settings.
             visible: Measures retained output before each commit.
-            input_cursor: Measures standard input while the guest is suspended.
+            input_cursor: Samples the stream offset during suspension and
+                after guest cleanup while the input file is still open.
             stdin: Original standard input text for verifying reader positions.
         """
         self._program = program
@@ -76,7 +76,7 @@ class Recording:
         self.exception: str | None = None
         self.exit_due_seconds: float | None = None
         self.has_started = False
-        self.has_suspended_input = False
+        self._has_suspended_input = False
 
     def _wait(self) -> None:
         """Starts at most one exit allowance when timeout is disabled."""
@@ -283,14 +283,14 @@ class Recording:
                 self._reader_id, self._reader_class_id, self._input_units
             )
             if position_units == self._position_units:
-                self.has_suspended_input = True
+                self._has_suspended_input = True
             else:
                 self._stop_reader()
         step = _model.Step(
             tuple(threads),
             frames.statics(),
             frames.objects,
-            self.input_cursor(),
+            self._input_cursor(),
             self._visible(),
             cause,
             str(triggering_thread_id) if self._multi else None,
@@ -327,9 +327,29 @@ class Recording:
             self.steps.pop(replaced_step, None)
             self._latest[key] = (self.captured, snapshot_bytes)
         self.steps[self.captured] = step
-        self.has_suspended_input = False
+        self._has_suspended_input = False
 
-    def input_cursor(self) -> _model.Cursor:
+    def final_input(
+        self, *, is_interrupted: bool, has_disconnected: bool
+    ) -> _model.Cursor:
+        """Samples input after guest cleanup while the input file is open.
+
+        Args:
+            is_interrupted: Whether tracing stopped before normal completion.
+            has_disconnected: Whether losing the debugger connection could
+                have resumed the guest before cleanup.
+
+        Returns:
+            The final cursor. An interrupted capture can keep an exact
+            position only if a suspended line still confirms the last read.
+        """
+        if is_interrupted and (
+            has_disconnected or not self._has_suspended_input
+        ):
+            return self._byte_bound()
+        return self._input_cursor()
+
+    def _input_cursor(self) -> _model.Cursor:
         """Reports a verified reader position or the underlying byte bound.
 
         Returns:

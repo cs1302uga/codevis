@@ -654,12 +654,9 @@ class Guest:
                     _finish(process)
                     self.stdout.drain(process.stdout)
                     self.stderr.drain(process.stderr)
-            # A disconnect can resume the guest before cleanup.
-            final_input = (
-                recording.input_cursor()
-                if reason is None
-                or (recording.has_suspended_input and not has_disconnected)
-                else self._input_cursor()
+            final_input = recording.final_input(
+                is_interrupted=reason is not None,
+                has_disconnected=has_disconnected,
             )
         stdout = self.stdout.finish()
         stderr = self.stderr.finish()
